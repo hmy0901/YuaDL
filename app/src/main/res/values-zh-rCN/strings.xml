@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YuaDL</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">首页</string>
+    <string name="nav_downloads">下载</string>
+    <string name="nav_history">历史</string>
+    <string name="nav_settings">设置</string>
+
+    <!-- Platforms -->
+    <string name="platform_douyin">抖音</string>
+    <string name="platform_weibo">微博</string>
+    <string name="platform_unknown">未知平台</string>
+
+    <!-- Common Actions -->
+    <string name="action_paste">粘贴</string>
+    <string name="action_clear">清除</string>
+    <string name="action_parse">开始解析</string>
+    <string name="action_download_best">一键最高画质下载</string>
+    <string name="action_download_all">批量下载全部</string>
+    <string name="action_choose_quality">选择画质</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">续传</string>
+    <string name="action_retry">重试</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_play">播放</string>
+    <string name="action_share">分享</string>
+    <string name="action_delete">删除</string>
+    <string name="action_back">返回</string>
+    <string name="action_confirm">确定</string>
+    <string name="action_save">保存</string>
+    <string name="action_save_login">保存登录状态</string>
+    <string name="action_sign_in">登录账号</string>
+    <string name="action_sign_out">退出并清除</string>
+    <string name="action_clear_finished">清除已完成</string>
+    <string name="action_check_update">立即检查更新</string>
+    <string name="action_download_install">下载并安装</string>
+
+    <!-- Home -->
+    <string name="home_input_label">粘贴抖音或微博链接、分享文本（支持多行批量）</string>
+    <string name="home_input_placeholder">支持 v.douyin.com、douyin.com/video、weibo.com、video.weibo.com、t.cn 短链接…</string>
+    <string name="home_parsing">正在解析媒体来源并实测流媒体头…</string>
+    <string name="home_empty_hint">粘贴链接或从抖音／微博分享到 YuaDL 即可开始高画质无损下载</string>
+    <string name="home_supported_platforms">第一阶段支持：中国版抖音（非 TikTok）与微博，直接下载平台原始流不转码。</string>
+    <string name="home_parse_results">解析结果（%1$d 项）</string>
+    <string name="home_duplicate_title">已下载过相同视频</string>
+    <string name="home_duplicate_message">历史记录中已有“%1$s”，是否仍要重新下载？</string>
+    <string name="home_enqueued_snackbar">已加入下载队列</string>
+    <string name="home_already_in_queue">此项目已在下载队列中</string>
+
+    <!-- Quality & Metadata -->
+    <string name="meta_unknown">未知</string>
+    <string name="meta_probed">实测</string>
+    <string name="meta_declared">声明</string>
+    <string name="meta_no_watermark">无水印</string>
+    <string name="meta_has_watermark">含水印</string>
+    <string name="meta_watermark_unknown">水印未知</string>
+    <string name="meta_recommended">推荐最佳</string>
+    <string name="meta_sheet_title">选择下载画质与编码</string>
+    <string name="meta_verified_badge">已验证完整</string>
+    <string name="meta_resolution">分辨率</string>
+    <string name="meta_bitrate">码率</string>
+    <string name="meta_codec">编码</string>
+    <string name="meta_hdr">动态范围</string>
+    <string name="meta_size">大小</string>
+    <string name="meta_duration">时长</string>
+
+    <!-- Downloads -->
+    <string name="downloads_empty">当前没有下载任务</string>
+    <string name="status_queued">等待中</string>
+    <string name="status_downloading">下载中</string>
+    <string name="status_paused">已暂停</string>
+    <string name="status_muxing">无损封装中</string>
+    <string name="status_verifying">完整性验证中</string>
+    <string name="status_completed">已完成</string>
+    <string name="status_failed">失败</string>
+    <string name="status_cancelled">已取消</string>
+    <string name="downloads_recoverable_temp">已保留临时文件，可直接重试恢复</string>
+
+    <!-- History -->
+    <string name="history_search_hint">搜索标题、作者或链接…</string>
+    <string name="history_empty">暂无下载历史记录</string>
+    <string name="history_delete_title">删除历史项目</string>
+    <string name="history_delete_message">请选择删除方式：“%1$s”</string>
+    <string name="history_delete_record_only">仅删除记录（保留视频文件）</string>
+    <string name="history_delete_record_and_file">同时删除记录与视频文件</string>
+
+    <!-- Settings -->
+    <string name="settings_section_quality">画质与编码偏好</string>
+    <string name="settings_default_quality">默认目标画质</string>
+    <string name="settings_codec_pref">编码偏好</string>
+    <string name="settings_section_storage">存储与下载</string>
+    <string name="settings_storage_location">存储位置</string>
+    <string name="settings_storage_mediastore">系统相册（Movies/YuaDL）</string>
+    <string name="settings_storage_saf">自定义文件夹（SAF）</string>
+    <string name="settings_pick_saf">选择 SAF 文件夹</string>
+    <string name="settings_filename_template">文件名格式模板</string>
+    <string name="settings_concurrent">同时下载数量：%1$d</string>
+    <string name="settings_wifi_only">仅在 Wi-Fi 环境下下载</string>
+    <string name="settings_section_accounts">平台账号登录（本地 Keystore 加密）</string>
+    <string name="settings_account_signed_in">已本地加密登录</string>
+    <string name="settings_account_guest">未登录（访客模式）</string>
+    <string name="settings_account_note">凭证仅通过 Android Keystore 加密保存于本地，绝不上传或写入日志。</string>
+    <string name="settings_section_appearance">外观与语言</string>
+    <string name="settings_language">应用语言</string>
+    <string name="settings_theme">主题模式</string>
+    <string name="settings_dynamic_color">Material You 动态配色</string>
+    <string name="settings_section_updates">应用更新（GitHub Releases）</string>
+    <string name="settings_update_channel">更新通道</string>
+    <string name="settings_auto_update">启动时自动检查更新</string>
+    <string name="settings_private_pat">私有仓库只读 Token（可选）</string>
+    <string name="settings_private_pat_hint">若仓库为 Private，可填入仅具 Contents/Releases 只读权限的个人 PAT（本地 Keystore 加密），或改用手动安装 APK。</string>
+    <string name="settings_pat_configured">已本地加密配置只读 Token</string>
+    <string name="settings_pat_empty">未配置（公开仓库或手动更新）</string>
+    <string name="settings_section_about">关于 YuaDL</string>
+
+    <!-- Quality / Codec / Theme / Channel Labels -->
+    <string name="quality_best">最高可用画质</string>
+    <string name="quality_4k">上限 4K</string>
+    <string name="quality_2k">上限 2K</string>
+    <string name="quality_1080p">上限 1080p</string>
+    <string name="quality_720p">上限 720p</string>
+    <string name="quality_datasaver">省流量（≤540p）</string>
+    <string name="codec_auto">自动综合最佳</string>
+    <string name="codec_modern">优先 HEVC / AV1</string>
+    <string name="codec_h264">优先 H.264 兼容</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色</string>
+    <string name="theme_dark">深色</string>
+    <string name="lang_zh_tw">繁體中文</string>
+    <string name="lang_zh_cn">简体中文</string>
+    <string name="lang_en">English</string>
+    <string name="lang_system">跟随系统</string>
+    <string name="channel_stable">Stable（仅正式版）</string>
+    <string name="channel_beta">Beta（接收测试版与正式版）</string>
+
+    <!-- Login -->
+    <string name="login_screen_title">登录%1$s</string>
+    <string name="login_no_cookies_found">尚未检测到登录 Cookie，请先完成登录再保存</string>
+    <string name="login_saved_success">已通过 Android Keystore 加密保存登录会话</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_downloads">视频下载进度</string>
+    <string name="notification_channel_downloads_desc">显示后台视频下载进度、速度与剩余时间</string>
+    <string name="notification_downloading_title">YuaDL 正在下载视频</string>
+
+    <!-- Updates -->
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_up_to_date">已是最新版本（%1$s）</string>
+    <string name="update_waiting_stable">当前测试版高于最新正式版，将等待更新的正式版而不降级</string>
+    <string name="update_available_title">发现新版本：%1$s</string>
+    <string name="update_downloading">正在下载 APK 并校验 SHA-256…</string>
+    <string name="update_verifying_signature">正在校验 Package ID 与 APK 签名…</string>
+    <string name="update_installer_launched">已启动系统安装确认界面，更新后将保留设置与记录</string>
+</resources>

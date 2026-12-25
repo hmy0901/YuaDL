@@ -1,0 +1,82 @@
+package com.hmy0901.yuadl.core.database
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(
+    tableName = "download_tasks",
+    indices = [
+        Index(value = ["status"]),
+        Index(value = ["platform", "itemId", "formatId"])
+    ]
+)
+data class DownloadTaskEntity(
+    @PrimaryKey val taskId: String,
+    val platform: String,
+    val itemId: String,
+    val formatId: String,
+    val sourceUrl: String,
+    val canonicalUrl: String,
+    val title: String,
+    val authorName: String,
+    val coverUrl: String?,
+    val formatLabel: String,
+    val qualityTier: String,
+    val videoUrl: String,
+    val audioUrl: String?,
+    val backupUrlsJson: String,
+    val headersJson: String,
+    val deliveryType: String,
+    val watermarkStatus: String,
+    val targetFileName: String,
+    val tempFilePath: String,
+    val outputUriOrPath: String?,
+    val status: String,
+    val downloadedBytes: Long,
+    val totalBytes: Long?,
+    val speedBytesPerSec: Long,
+    val etaSeconds: Long?,
+    val errorMessage: String?,
+    val recoverableVideoTempPath: String?,
+    val recoverableAudioTempPath: String?,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long
+)
+
+@Entity(
+    tableName = "download_history",
+    indices = [
+        Index(value = ["platform", "itemId"]),
+        Index(value = ["completedAtEpochMs"])
+    ]
+)
+data class HistoryEntity(
+    @PrimaryKey val id: String,
+    val platform: String,
+    val itemId: String,
+    val formatId: String,
+    val sourceUrl: String,
+    val canonicalUrl: String,
+    val title: String,
+    val authorName: String,
+    val coverUrl: String?,
+    val fileName: String,
+    val contentUri: String?,
+    val filePath: String?,
+    val fileSizeBytes: Long,
+    val durationMs: Long?,
+    val width: Int?,
+    val height: Int?,
+    val fps: Double?,
+    val videoCodec: String,
+    val audioCodec: String,
+    val videoBitrateBps: Long?,
+    val audioBitrateBps: Long?,
+    val totalBitrateBps: Long?,
+    val dynamicRange: String,
+    val container: String?,
+    val watermarkStatus: String,
+    val metadataVerified: Boolean,
+    val completedAtEpochMs: Long
+)

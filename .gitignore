@@ -1,0 +1,42 @@
+# Gradle & build outputs
+.gradle/
+build/
+**/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# Signing keys, secrets, tokens, cookies (NEVER commit!)
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+keystore.properties
+signing.properties
+secrets.properties
+*.pat
+*.cookies
+cookies.txt
+
+# Research & media samples (kept outside Git)
+research/
+samples/
+release-artifacts/
+*.mp4
+*.m4a
+*.mkv
+*.ts
+*.part
+*.tmp
+*.apk
+!dist/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db

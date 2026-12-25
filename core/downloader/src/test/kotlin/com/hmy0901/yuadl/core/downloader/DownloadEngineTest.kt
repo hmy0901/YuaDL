@@ -1,0 +1,174 @@
+package com.hmy0901.yuadl.core.downloader
+
+import com.hmy0901.yuadl.core.media.LosslessStreamMuxer
+import com.hmy0901.yuadl.core.media.MuxResult
+import com.hmy0901.yuadl.core.model.DeclaredMediaMetadata
+import com.hmy0901.yuadl.core.model.MediaFormat
+import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.Platform
+import com.hmy0901.yuadl.core.model.StreamDeliveryType
+import com.hmy0901.yuadl.core.model.VideoCodec
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class DownloadEngineTest {
+
+    @Test
+    fun formatsFilenameAndSanitizesIllegalCharacters() {
+        val item = MediaItem(
+            id = "4967273022359838",
+            platform = Platform.WEIBO,
+            sourceUrl = "https://weibo.com/0/4967273022359838",
+            canonicalUrl = "https://weibo.com/0/4967273022359838",
+            title = "City/Walk: 4K*Test? <Video>",
+            authorName = "Studio:Test",
+            extractedAtEpochMs = 1735100000000L
+        )
+        val fmt = MediaFormat(
+            id = "f1",
+            formatLabel = "4K",
+            videoUrl = "https://cdn/v.mp4",
+            declared = DeclaredMediaMetadata(3840, 2160, 60.0, VideoCodec.HEVC, container = "mp4")
+        )
+        val name = FilenameFormatter.formatFilename(item, fmt, "{platform}_{author}_{title}_{quality}_{codec}_{fps}")
+        assertFalse(name.contains("/"))
+        assertFalse(name.contains(":"))
+        assertFalse(name.contains("*"))
+        assertFalse(name.contains("?"))
+        assertTrue(name.endsWith(".mp4"))
+        assertTrue(name.contains("weibo"))
+        assertTrue(name.contains("4K"))
+        assertTrue(name.contains("hevc"))
+        assertTrue(name.contains("60fps"))
+    }
+
+    @Test
+    fun resumesViaHttp206EvenWithoutAcceptRangesHeader() = runBlocking {
+        val payload = ByteArray(256 * 1024) { (it % 251).toByte() }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")
+                if (range != null && range.startsWith("bytes=")) {
+                    val start = range.removePrefix("bytes=").substringBefore("-").toInt()
+                    val slice = payload.copyOfRange(start, payload.size)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Range", "bytes $start-${payload.size - 1}/${payload.size}")
+                        .setBody(Buffer().write(slice))
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(payload))
+            }
+        }
+        server.start()
+        val tempDir = Files.createTempDirectory("yuadl_dl_resume").toFile()
+        try {
+            val dest = File(tempDir, "video.mp4")
+            val part = File(tempDir, "video.mp4.yuadl.part")
+            // Pre-populate first 64 KB simulating a paused/interrupted download
+            part.writeBytes(payload.copyOfRange(0, 65_536))
+
+            val engine = DownloadEngine()
+            val fmt = MediaFormat(
+                id = "t1",
+                formatLabel = "Test",
+                videoUrl = server.url("/video.mp4").toString(),
+                declared = DeclaredMediaMetadata(fileSizeBytes = payload.size.toLong())
+            )
+            val res = engine.downloadFormat(fmt, dest, tempDir, verifyIntegrity = false)
+            assertTrue("Expected Completed, got $res", res is DownloadResult.Completed)
+            assertArrayEquals(payload, dest.readBytes())
+            assertFalse(part.exists())
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failsOverToBackupUrlWhenPrimaryReturns500() = runBlocking {
+        val payload = "backup-video-bytes-0123456789".repeat(1000).toByteArray()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.path == "/primary.mp4") {
+                    MockResponse().setResponseCode(500)
+                } else {
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
+                }
+            }
+        }
+        server.start()
+        val tempDir = Files.createTempDirectory("yuadl_dl_backup").toFile()
+        try {
+            val dest = File(tempDir, "backup.mp4")
+            val engine = DownloadEngine(maxRetries = 1)
+            val fmt = MediaFormat(
+                id = "t2",
+                formatLabel = "Failover",
+                videoUrl = server.url("/primary.mp4").toString(),
+                backupUrls = listOf(server.url("/backup.mp4").toString())
+            )
+            val res = engine.downloadFormat(fmt, dest, tempDir, verifyIntegrity = false)
+            assertTrue(res is DownloadResult.Completed)
+            assertArrayEquals(payload, dest.readBytes())
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun preservesTempFilesForRecoveryWhenSeparateAvMuxFails() = runBlocking {
+        val videoBytes = ByteArray(16_384) { 0x11 }
+        val audioBytes = ByteArray(8_192) { 0x22 }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/v.mp4" -> MockResponse().setResponseCode(200).setBody(Buffer().write(videoBytes))
+                "/a.m4a" -> MockResponse().setResponseCode(200).setBody(Buffer().write(audioBytes))
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val tempDir = Files.createTempDirectory("yuadl_dl_muxfail").toFile()
+        try {
+            val failingMuxer = object : LosslessStreamMuxer {
+                override suspend fun remuxLossless(videoInput: File, audioInput: File, outputFile: File): MuxResult =
+                    MuxResult.Failure("Simulated MediaMuxer error")
+            }
+            val engine = DownloadEngine(muxer = failingMuxer)
+            val dest = File(tempDir, "muxed.mp4")
+            val fmt = MediaFormat(
+                id = "sep1",
+                formatLabel = "Separate AV",
+                videoUrl = server.url("/v.mp4").toString(),
+                audioUrl = server.url("/a.m4a").toString(),
+                deliveryType = StreamDeliveryType.SEPARATE_AV
+            )
+            val res = engine.downloadFormat(fmt, dest, tempDir, verifyIntegrity = false)
+            assertTrue("Expected MuxFailedRecoverable, got $res", res is DownloadResult.MuxFailedRecoverable)
+            val muxFail = res as DownloadResult.MuxFailedRecoverable
+            assertTrue("Video temp file must remain intact", muxFail.videoTempFile.exists())
+            assertTrue("Audio temp file must remain intact", muxFail.audioTempFile.exists())
+            assertEquals(videoBytes.size.toLong(), muxFail.videoTempFile.length())
+            assertEquals(audioBytes.size.toLong(), muxFail.audioTempFile.length())
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+}
