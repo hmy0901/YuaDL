@@ -154,11 +154,12 @@
     <string name="settings_dynamic_color">Material You 动态配色</string>
     <string name="settings_section_updates">应用更新（GitHub Releases）</string>
     <string name="settings_update_channel">更新通道</string>
-    <string name="settings_auto_update">启动时自动检查更新</string>
-    <string name="settings_private_pat">私有仓库只读 Token（可选）</string>
-    <string name="settings_private_pat_hint">若仓库为 Private，可填入仅具 Contents/Releases 只读权限的个人 PAT（本地 Keystore 加密；跨域下载附件时绝不转发凭证），或改用手动安装 APK。</string>
-    <string name="settings_pat_configured">已本地加密配置只读 Token</string>
-    <string name="settings_pat_empty">未配置（公开仓库或手动更新）</string>
+    <string name="settings_auto_update">启动时自动检查更新（每 6 小时）</string>
+    <string name="settings_advanced_update_options">高级设置（可选 GitHub PAT 备用）</string>
+    <string name="settings_private_pat">GitHub 只读 Token（可选备用）</string>
+    <string name="settings_private_pat_hint">默认使用公开 GitHub Releases API 免填 Token；仅当公开 API 额度受限或使用私有分支时才会作为备用（本地 Keystore 加密，跨域重定向绝不转发凭证），未配置不影响使用。</string>
+    <string name="settings_pat_configured">已本地加密配置备用 Token</string>
+    <string name="settings_pat_empty">未配置（默认使用公开 API，免登录）</string>
     <string name="settings_section_about">关于 YuaDL</string>
     <string name="about_version">版本：v%1$s（版本号 %2$d）</string>
     <string name="about_package_id">包名：%1$s</string>
@@ -207,6 +208,7 @@
     <string name="update_downloading">正在下载 APK 并校验 SHA-256…</string>
     <string name="update_verifying_signature">正在校验包名与 APK 签名…</string>
     <string name="update_installer_launched">已完成 SHA-256 与签名校验，已启动系统安装确认界面</string>
+    <string name="update_rate_limited">GitHub 公开 API 请求频率已达上限，请稍后重试，或在“高级设置”中可选配置只读 PAT 作为备用。</string>
     <string name="update_private_auth_missing">仓库当前为私有状态（HTTP %1$s）。请在上方设置仅具只读权限的 GitHub PAT，或手动下载 APK 安装。</string>
     <string name="update_private_auth_invalid">已配置的 GitHub PAT 无效、已过期或缺少 Releases 读取权限（HTTP %1$s）。</string>
     <string name="update_error_checksum_mismatch">SHA-256 校验不符，已删除文件并中止安装（安全保护）</string>

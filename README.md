@@ -6,7 +6,7 @@
 
 ---
 
-## 核心特色（`v0.1.0-beta.2`）
+## 核心特色（`v0.1.0-beta.3`）
 
 - **高畫質免登入解析引擎（真實平台 FFprobe 驗證）**
   - **抖音（Douyin）**：支援完整連結、短網址（`v.douyin.com`）、`modal_id`、純影片 ID、分享文字與多行批次；自動在 `www.iesdouyin.com` 與 `m.douyin.com` 之間備援，並行探測 `default` / `1080p` / `720p` / `540p` / `4k` 等所有去浮水印公開檔位。透過 **`ratio=default` 原流來源（`/tos-cn-v-` Master）** 與尾端 `moov` HTTP Range 實測，免登入即可解鎖 **4K UHD / 2K 60fps 10-bit HEVC / 1080p60 HEVC** 原始串流，同時保留同解析度不同編碼／幀率／碼率選項並徹底避開 `ratio=1080p → 576p` 靜默降級。亦保留可選本地 Keystore 加密登入以存取自有帳號介面。
@@ -18,8 +18,10 @@
   - **原圖封面下載與安全直連複製**：支援一鍵下載原圖封面至相簿 `Pictures/YuaDL` 或 SAF；支援複製公開影片直連並提醒時效性，且透過 `SafeDirectUrlPolicy` 嚴格阻擋含 Cookie、Token、PAT 或個人識別參數的敏感連結。
 - **完整繁體中文化與現代原生自適應介面**
   - 預設繁體中文（含明確 `values-zh-rTW` 資源與四套語系鍵值 100% 一致性測試），內建簡體中文與 English 切換；完整支援 Edge-to-Edge、手機（`NavigationBar`）／平板（`NavigationRail` + 雙欄）自適應排版與 Material You 動態色彩。
-- **App 內安全自動更新（GitHub Releases）**
-  - 支援 Stable / Beta 雙通道、嚴格 SemVer + 單調遞增 `versionCode`（不降級）、跨網域重導向時自動剝除 `Authorization` 標頭（保護私有倉庫 PAT 不外洩至附件 CDN）、強制驗證 **SHA-256、Package ID 與 APK 簽章一致性**，經 Android `PackageInstaller` 由使用者確認安裝並保留歷史與設定。
+- **App 內安全自動更新（GitHub Releases 公開優先）**
+  - **預設使用公開 GitHub Releases API，完全免填 PAT**：啟動時依 6 小時間隔與 ETag／快取自動檢查，並保留手動立即檢查與 Stable／Beta 雙通道（嚴格 SemVer + 單調遞增 `versionCode` 不降級）。
+  - 僅於公開 API 遇權限或速率限制時才啟用「進階設定」中的選填唯讀 PAT 備援；網路中斷或 5xx 異常自動重試而不誤切 PAT；優先透過公開 Release Asset 下載並保留跨網域重導向 `Authorization` 剝除機制。
+  - 強制驗證 **SHA-256、Package ID 與 APK 簽章一致性**，經 Android `PackageInstaller` 由使用者確認安裝，原地升級完整保留設定、歷史與登入資訊。
 
 ---
 
