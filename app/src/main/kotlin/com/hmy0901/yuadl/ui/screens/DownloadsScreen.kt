@@ -148,8 +148,13 @@ private fun DownloadTaskCard(
                 )
             }
 
+            val platformLabel = when (task.platform.uppercase()) {
+                "DOUYIN" -> stringResource(R.string.platform_douyin)
+                "WEIBO" -> stringResource(R.string.platform_weibo)
+                else -> stringResource(R.string.platform_unknown)
+            }
             Text(
-                text = "${task.platform} · ${task.formatLabel}",
+                text = "$platformLabel · ${task.formatLabel}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -168,7 +173,7 @@ private fun DownloadTaskCard(
                 val speedStr = UiFormatters.formatSpeed(task.speedBytesPerSec)
                 val etaStr = UiFormatters.formatEta(task.etaSeconds)
                 Text(
-                    text = "$dlStr / $totStr · $speedStr · ETA $etaStr",
+                    text = "$dlStr / $totStr · $speedStr · ${stringResource(R.string.meta_eta, etaStr)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

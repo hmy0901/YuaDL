@@ -34,6 +34,83 @@ class StorageExporter(private val context: Context) {
         }
     }
 
+    suspend fun exportCoverImage(
+        imageBytes: ByteArray,
+        mimeType: String,
+        desiredFileName: String,
+        settings: AppSettings
+    ): ExportedMediaLocation = withContext(Dispatchers.IO) {
+        if (settings.storageMode == StorageLocationMode.SAF_CUSTOM && !settings.safTreeUri.isNullOrBlank()) {
+            exportImageBytesToSaf(imageBytes, mimeType, desiredFileName, Uri.parse(settings.safTreeUri))
+        } else {
+            exportImageBytesToMediaStore(imageBytes, mimeType, desiredFileName)
+        }
+    }
+
+    private fun exportImageBytesToMediaStore(
+        imageBytes: ByteArray,
+        mimeType: String,
+        desiredFileName: String
+    ): ExportedMediaLocation {
+        val resolver = context.contentResolver
+        val relativePath = "${Environment.DIRECTORY_PICTURES}/YuaDL"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, desiredFileName)
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Failed to create MediaStore image entry for $desiredFileName")
+        try {
+            resolver.openOutputStream(itemUri)?.use { out ->
+                out.write(imageBytes)
+                out.flush()
+            } ?: throw IOException("Failed to open image output stream for $itemUri")
+            val publishValues = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            resolver.update(itemUri, publishValues, null, null)
+            return ExportedMediaLocation(
+                contentUri = itemUri.toString(),
+                filePath = "$relativePath/$desiredFileName",
+                finalFileName = desiredFileName
+            )
+        } catch (e: Exception) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw e
+        }
+    }
+
+    private fun exportImageBytesToSaf(
+        imageBytes: ByteArray,
+        mimeType: String,
+        desiredFileName: String,
+        treeUri: Uri
+    ): ExportedMediaLocation {
+        val dir = DocumentFile.fromTreeUri(context, treeUri)
+            ?: throw IOException("Cannot access selected SAF directory")
+        val baseName = desiredFileName.substringBeforeLast('.')
+        val ext = desiredFileName.substringAfterLast('.', "jpg")
+        var candidate = desiredFileName
+        var counter = 1
+        while (dir.findFile(candidate) != null && counter < 999) {
+            candidate = "${baseName}_($counter).$ext"
+            counter++
+        }
+        val doc = dir.createFile(mimeType, candidate)
+            ?: throw IOException("Failed to create cover image $candidate in SAF directory")
+        context.contentResolver.openOutputStream(doc.uri)?.use { out ->
+            out.write(imageBytes)
+            out.flush()
+        } ?: throw IOException("Failed to open SAF output stream for ${doc.uri}")
+        return ExportedMediaLocation(
+            contentUri = doc.uri.toString(),
+            filePath = doc.name ?: candidate,
+            finalFileName = doc.name ?: candidate
+        )
+    }
+
     private fun exportToMediaStore(sourceFile: File, desiredFileName: String): ExportedMediaLocation {
         val resolver = context.contentResolver
         val relativePath = "${Environment.DIRECTORY_MOVIES}/YuaDL"

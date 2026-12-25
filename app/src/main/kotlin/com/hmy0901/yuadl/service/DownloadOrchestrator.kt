@@ -3,6 +3,7 @@ package com.hmy0901.yuadl.service
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.core.database.DownloadTaskDao
 import com.hmy0901.yuadl.core.database.DownloadTaskEntity
 import com.hmy0901.yuadl.core.database.HistoryDao
@@ -275,7 +276,7 @@ class DownloadOrchestrator(
             taskDao.updateStatusAndError(
                 taskId = taskId,
                 status = DownloadStatus.PAUSED.name,
-                errorMessage = "Paused: Wi-Fi only mode is enabled",
+                errorMessage = context.getString(R.string.error_wifi_only_paused),
                 recVideo = task.recoverableVideoTempPath,
                 recAudio = task.recoverableAudioTempPath,
                 updatedAt = System.currentTimeMillis()
@@ -286,6 +287,9 @@ class DownloadOrchestrator(
 
         val backupUrls = runCatching { json.decodeFromString<List<String>>(task.backupUrlsJson) }.getOrDefault(emptyList())
         val headers = runCatching { json.decodeFromString<Map<String, String>>(task.headersJson) }.getOrDefault(emptyMap())
+        val requestedResMatch = RESOLUTION_REGEX.find(task.formatLabel)
+        val reqWidth = requestedResMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val reqHeight = requestedResMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
         val format = MediaFormat(
             id = task.formatId,
             formatLabel = task.formatLabel,
@@ -295,7 +299,11 @@ class DownloadOrchestrator(
             deliveryType = runCatching { StreamDeliveryType.valueOf(task.deliveryType) }.getOrDefault(StreamDeliveryType.PROGRESSIVE_MP4),
             httpHeaders = headers,
             watermarkStatus = runCatching { WatermarkStatus.valueOf(task.watermarkStatus) }.getOrDefault(WatermarkStatus.UNKNOWN),
-            declared = DeclaredMediaMetadata(fileSizeBytes = task.totalBytes)
+            declared = DeclaredMediaMetadata(
+                width = reqWidth,
+                height = reqHeight,
+                fileSizeBytes = task.totalBytes
+            )
         )
 
         val stagingDest = File(task.tempFilePath)
@@ -389,12 +397,26 @@ class DownloadOrchestrator(
                     taskDao.updateStatusAndError(
                         taskId = taskId,
                         status = DownloadStatus.FAILED.name,
-                        errorMessage = "Export failed (staging file preserved): ${e.message}",
+                        errorMessage = context.getString(R.string.error_export_failed, e.message ?: "IO"),
                         recVideo = result.outputFile.absolutePath,
                         recAudio = null,
                         updatedAt = now
                     )
                 }
+            }
+            is DownloadResult.QualityMismatchDetected -> {
+                taskDao.updateStatusAndError(
+                    taskId = taskId,
+                    status = DownloadStatus.FAILED.name,
+                    errorMessage = context.getString(
+                        R.string.error_quality_mismatch,
+                        result.expectedResolution,
+                        result.actualResolution
+                    ),
+                    recVideo = result.outputFile.absolutePath,
+                    recAudio = null,
+                    updatedAt = now
+                )
             }
             is DownloadResult.Paused -> {
                 taskDao.updateProgress(
@@ -416,7 +438,7 @@ class DownloadOrchestrator(
                 taskDao.updateStatusAndError(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = "Insufficient storage: need ${needMb}MB, available ${availMb}MB",
+                    errorMessage = context.getString(R.string.error_insufficient_storage, needMb, availMb),
                     recVideo = null,
                     recAudio = null,
                     updatedAt = now
@@ -426,17 +448,22 @@ class DownloadOrchestrator(
                 taskDao.updateStatusAndError(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = "Mux failed (temp files preserved for retry): ${result.reason}",
+                    errorMessage = context.getString(R.string.error_mux_failed, result.reason),
                     recVideo = result.videoTempFile.absolutePath,
                     recAudio = result.audioTempFile.absolutePath,
                     updatedAt = now
                 )
             }
             is DownloadResult.Failed -> {
+                val localizedReason = if (result.reason.startsWith("Media integrity verification failed")) {
+                    context.getString(R.string.error_integrity_failed)
+                } else {
+                    result.reason
+                }
                 taskDao.updateStatusAndError(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = result.reason,
+                    errorMessage = localizedReason,
                     recVideo = result.recoverableTempFile?.absolutePath,
                     recAudio = null,
                     updatedAt = now
@@ -463,5 +490,9 @@ class DownloadOrchestrator(
 
     suspend fun clearCompletedTasks() {
         taskDao.clearFinished()
+    }
+
+    companion object {
+        private val RESOLUTION_REGEX = Regex("""(\d{3,4})x(\d{3,4})""")
     }
 }

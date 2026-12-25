@@ -41,6 +41,7 @@ import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.core.model.CodecPreference
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.QualityPreference
+import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import com.hmy0901.yuadl.core.updater.ReleaseUpdateInfo
 import com.hmy0901.yuadl.settings.AppLanguage
@@ -57,6 +58,7 @@ fun SettingsScreen(
     settings: AppSettings,
     accountStatus: AccountStatusState,
     updateState: UpdateUiState,
+    onSelectionStrategyChange: (SelectionStrategy) -> Unit,
     onQualityChange: (QualityPreference) -> Unit,
     onCodecChange: (CodecPreference) -> Unit,
     onSelectMediaStore: () -> Unit,
@@ -89,6 +91,21 @@ fun SettingsScreen(
         // 1. Quality & Codec
         item {
             SettingsCard(title = stringResource(R.string.settings_section_quality)) {
+                Text(stringResource(R.string.settings_selection_strategy), style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        SelectionStrategy.HIGHEST_OVERALL to R.string.strategy_overall,
+                        SelectionStrategy.HIGHEST_VIDEO_BITRATE to R.string.strategy_video_bitrate,
+                        SelectionStrategy.HIGHEST_COMPATIBILITY to R.string.strategy_compatibility
+                    ).forEach { (strategy, resId) ->
+                        FilterChip(
+                            selected = settings.selectionStrategy == strategy,
+                            onClick = { onSelectionStrategyChange(strategy) },
+                            label = { Text(stringResource(resId)) }
+                        )
+                    }
+                }
+                HorizontalDivider()
                 Text(stringResource(R.string.settings_default_quality), style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val items = listOf(
@@ -327,10 +344,22 @@ fun SettingsScreen(
         // 6. About
         item {
             SettingsCard(title = stringResource(R.string.settings_section_about)) {
-                Text("YuaDL v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.titleSmall)
-                Text("Package ID: ${BuildConfig.APPLICATION_ID}", style = MaterialTheme.typography.bodySmall)
-                Text("License: ${BuildConfig.APP_LICENSE}", style = MaterialTheme.typography.bodySmall)
-                Text("Repository: github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    stringResource(R.string.about_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    stringResource(R.string.about_package_id, BuildConfig.APPLICATION_ID),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    stringResource(R.string.about_license, BuildConfig.APP_LICENSE),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    stringResource(R.string.about_repository, "github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}"),
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }

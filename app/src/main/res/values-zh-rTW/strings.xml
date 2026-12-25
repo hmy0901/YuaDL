@@ -1,0 +1,222 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YuaDL</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">首頁</string>
+    <string name="nav_downloads">下載</string>
+    <string name="nav_history">歷史</string>
+    <string name="nav_settings">設定</string>
+
+    <!-- Platforms -->
+    <string name="platform_douyin">抖音</string>
+    <string name="platform_weibo">微博</string>
+    <string name="platform_unknown">未知平台</string>
+
+    <!-- Common Actions -->
+    <string name="action_paste">貼上</string>
+    <string name="action_clear">清除</string>
+    <string name="action_parse">開始解析</string>
+    <string name="action_download_best">一鍵最高畫質下載</string>
+    <string name="action_download_all">批次下載全部</string>
+    <string name="action_choose_quality">選擇畫質</string>
+    <string name="action_download_cover">下載封面</string>
+    <string name="action_copy_direct_url">複製直連</string>
+    <string name="action_download_this">下載此畫質</string>
+    <string name="action_pause">暫停</string>
+    <string name="action_resume">續傳</string>
+    <string name="action_retry">重試</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_play">播放</string>
+    <string name="action_share">分享</string>
+    <string name="action_delete">刪除</string>
+    <string name="action_back">返回</string>
+    <string name="action_confirm">確定</string>
+    <string name="action_save">儲存</string>
+    <string name="action_save_login">儲存登入狀態</string>
+    <string name="action_sign_in">登入帳號</string>
+    <string name="action_sign_out">登出並清除</string>
+    <string name="action_clear_finished">清除已完成</string>
+    <string name="action_check_update">立即檢查更新</string>
+    <string name="action_download_install">下載並安裝</string>
+
+    <!-- Home -->
+    <string name="home_input_label">貼上抖音或微博網址、分享文字（支援多行批次）</string>
+    <string name="home_input_placeholder">支援 v.douyin.com、douyin.com/video、weibo.com、video.weibo.com、t.cn 短網址…</string>
+    <string name="home_parsing">正在解析媒體來源並實測串流標頭…</string>
+    <string name="home_empty_hint">貼上網址或從抖音／微博分享到 YuaDL，即可免登入優先偵測高畫質原流並無損下載</string>
+    <string name="home_supported_platforms">支援中國版抖音（非 TikTok）與微博，直接下載平台原始串流，絕不轉碼或偽造畫質。</string>
+    <string name="home_parse_results">解析結果（%1$d 筆）</string>
+    <string name="home_duplicate_title">已下載過相同影片</string>
+    <string name="home_duplicate_message">歷史紀錄中已有「%1$s」，是否仍要重新下載？</string>
+    <string name="home_enqueued_snackbar">已加入下載佇列</string>
+    <string name="home_already_in_queue">此項目已在下載佇列中</string>
+    <string name="home_cover_saved">已儲存原圖封面：%1$s</string>
+    <string name="home_cover_failed">封面下載失敗：%1$s</string>
+    <string name="home_direct_url_copied">已複製影片直連（提醒：CDN 連結具時效性，過期需重新解析）</string>
+    <string name="home_direct_url_blocked">基於安全保護，含登入工作階段或敏感參數的連結不提供直接複製</string>
+    <string name="home_strategy_label">挑選策略</string>
+
+    <!-- Auth Context & Quality Metadata -->
+    <string name="auth_anonymous">免登入</string>
+    <string name="auth_authenticated">已登入</string>
+    <string name="meta_unknown">未知</string>
+    <string name="meta_probed">實測</string>
+    <string name="meta_declared">宣告</string>
+    <string name="meta_estimated">估算</string>
+    <string name="meta_master_badge">原流 Master</string>
+    <string name="meta_no_watermark">無浮水印</string>
+    <string name="meta_has_watermark">含浮水印</string>
+    <string name="meta_watermark_unknown">浮水印未知</string>
+    <string name="meta_recommended">推薦最佳</string>
+    <string name="meta_sheet_title">選擇下載畫質與編碼</string>
+    <string name="meta_verified_badge">已驗證完整</string>
+    <string name="meta_resolution">解析度</string>
+    <string name="meta_bitrate">總碼率</string>
+    <string name="meta_video_bitrate">視訊碼率</string>
+    <string name="meta_audio_bitrate">音訊碼率</string>
+    <string name="meta_origin_bitrate">來源上傳總碼率（僅供參考，非可下載串流）：%1$s</string>
+    <string name="meta_codec">編碼</string>
+    <string name="meta_bit_depth">%1$d-bit</string>
+    <string name="meta_hdr">動態範圍</string>
+    <string name="meta_size">大小</string>
+    <string name="meta_duration">時長</string>
+    <string name="meta_eta">剩餘 %1$s</string>
+    <string name="meta_short_lived_hint">時效連結</string>
+
+    <!-- Extraction Notices -->
+    <string name="notice_master_discovered">已免登入偵測到抖音原始高畫質來源（%1$s）</string>
+    <string name="notice_master_discovered_generic">已免登入偵測到抖音原始高畫質來源</string>
+    <string name="notice_login_may_unlock">此影片目前未提供免登入原流，如需嘗試更多碼率檔位可在設定中登入帳號</string>
+    <string name="notice_fallback_share_used">已登入介面未回傳完整資料，已自動切換為公開分享介面並偵測原流</string>
+    <string name="notice_watermark_free_unavailable">平台未提供無浮水印版本</string>
+    <string name="notice_multi_video_detected">偵測到此貼文包含 %1$s 支影片</string>
+    <string name="notice_some_unprobed">部分串流無法於下載前遠端實測標頭，完整規格將於下載完成後驗證</string>
+    <string name="notice_partial_moov">高碼率原流標頭較大，已於低流量範圍內實測解析度與編碼</string>
+
+    <!-- Extraction & Download Errors -->
+    <string name="error_no_valid_url">未偵測到有效的抖音或微博網址</string>
+    <string name="error_unsupported_tiktok">目前不支援 TikTok，YuaDL 僅支援中國版抖音與微博</string>
+    <string name="error_unsupported_url">不支援此網址格式，請輸入中國版抖音或微博連結</string>
+    <string name="error_login_required">平台要求登入帳號後才能存取此內容（%1$s）</string>
+    <string name="error_content_unavailable">影片可能已刪除、設為私密或僅含圖片</string>
+    <string name="error_access_restricted">此內容受平台權限限制，無法下載</string>
+    <string name="error_rate_limited">平台目前限制存取頻率，請稍後再試</string>
+    <string name="error_network">網路連線異常，請確認網路狀態後重試</string>
+    <string name="error_parse_failed">解析頁面資料失敗，可能是平台版面暫時異常或觸發驗證</string>
+    <string name="error_wifi_only_paused">已暫停：已啟用僅在 Wi-Fi 環境下下載</string>
+    <string name="error_export_failed">匯出至相簿／資料夾失敗（暫存檔已保留）：%1$s</string>
+    <string name="error_insufficient_storage">儲存空間不足：需要約 %1$d MB，目前僅剩 %2$d MB</string>
+    <string name="error_mux_failed">無損封裝失敗（音視訊暫存檔已保留，可重試）：%1$s</string>
+    <string name="error_quality_mismatch">偵測到畫質降級：預期 %1$s，實測為 %2$s（已保留下載檔供檢查，未靜默覆蓋）</string>
+    <string name="error_integrity_failed">檔案完整性驗證失敗（容器結構異常，暫存檔已保留）</string>
+
+    <!-- Downloads -->
+    <string name="downloads_empty">目前沒有下載任務</string>
+    <string name="status_queued">等待中</string>
+    <string name="status_downloading">下載中</string>
+    <string name="status_paused">已暫停</string>
+    <string name="status_muxing">無損封裝中</string>
+    <string name="status_verifying">完整性驗證中</string>
+    <string name="status_completed">已完成</string>
+    <string name="status_failed">失敗</string>
+    <string name="status_cancelled">已取消</string>
+    <string name="downloads_recoverable_temp">已保留暫存檔，可直接重試恢復</string>
+
+    <!-- History -->
+    <string name="history_search_hint">搜尋標題、作者或網址…</string>
+    <string name="history_empty">尚無下載歷史紀錄</string>
+    <string name="history_delete_title">刪除歷史項目</string>
+    <string name="history_delete_message">請選擇刪除方式：「%1$s」</string>
+    <string name="history_delete_record_only">僅刪除紀錄（保留影片檔）</string>
+    <string name="history_delete_record_and_file">同時刪除紀錄與影片檔</string>
+
+    <!-- Settings -->
+    <string name="settings_section_quality">品質與挑選策略</string>
+    <string name="settings_selection_strategy">預設挑選策略</string>
+    <string name="settings_default_quality">預設畫質上限</string>
+    <string name="settings_codec_pref">編碼偏好</string>
+    <string name="settings_section_storage">儲存與下載</string>
+    <string name="settings_storage_location">儲存位置</string>
+    <string name="settings_storage_mediastore">系統相簿（Movies/YuaDL 與 Pictures/YuaDL）</string>
+    <string name="settings_storage_saf">自訂資料夾（SAF）</string>
+    <string name="settings_pick_saf">選擇 SAF 資料夾</string>
+    <string name="settings_filename_template">檔名格式範本</string>
+    <string name="settings_concurrent">同時下載數量：%1$d</string>
+    <string name="settings_wifi_only">僅在 Wi-Fi 環境下下載</string>
+    <string name="settings_section_accounts">平台帳號登入（本地 Keystore 加密）</string>
+    <string name="settings_account_signed_in">已本地加密登入</string>
+    <string name="settings_account_guest">未登入（免登入模式）</string>
+    <string name="settings_account_note">預設即可免登入使用。若您自願登入自有帳號，憑證僅透過 Android Keystore 加密儲存於本機，絕不上傳或寫入日誌。</string>
+    <string name="settings_section_appearance">外觀與語言</string>
+    <string name="settings_language">應用程式語言</string>
+    <string name="settings_theme">主題模式</string>
+    <string name="settings_dynamic_color">Material You 動態色彩</string>
+    <string name="settings_section_updates">應用程式更新（GitHub Releases）</string>
+    <string name="settings_update_channel">更新通道</string>
+    <string name="settings_auto_update">啟動時自動檢查更新</string>
+    <string name="settings_private_pat">私有倉庫唯讀 Token（選填）</string>
+    <string name="settings_private_pat_hint">若倉庫為 Private，可填入僅具 Contents/Releases 唯讀權限之個人 PAT（本地 Keystore 加密；跨網域下載附件時絕不轉發憑證），或改採手動安裝 APK。</string>
+    <string name="settings_pat_configured">已本地加密設定唯讀 Token</string>
+    <string name="settings_pat_empty">未設定（公開倉庫或手動更新）</string>
+    <string name="settings_section_about">關於 YuaDL</string>
+    <string name="about_version">版本：v%1$s（版本碼 %2$d）</string>
+    <string name="about_package_id">套件名稱：%1$s</string>
+    <string name="about_license">授權條款：%1$s</string>
+    <string name="about_repository">原始碼倉庫：%1$s</string>
+
+    <!-- Strategy / Quality / Codec / Theme / Channel Labels -->
+    <string name="strategy_overall">綜合最高品質</string>
+    <string name="strategy_video_bitrate">最高視訊碼率</string>
+    <string name="strategy_compatibility">最高相容性（H.264）</string>
+    <string name="quality_best">最高可用畫質</string>
+    <string name="quality_4k">上限 4K</string>
+    <string name="quality_2k">上限 2K</string>
+    <string name="quality_1080p">上限 1080p</string>
+    <string name="quality_720p">上限 720p</string>
+    <string name="quality_datasaver">省流量（≤540p）</string>
+    <string name="codec_auto">自動綜合最佳</string>
+    <string name="codec_modern">優先 HEVC / AV1</string>
+    <string name="codec_h264">優先 H.264 相容</string>
+    <string name="theme_system">跟隨系統</string>
+    <string name="theme_light">淺色</string>
+    <string name="theme_dark">深色</string>
+    <string name="lang_zh_tw">繁體中文</string>
+    <string name="lang_zh_cn">簡體中文</string>
+    <string name="lang_en">English</string>
+    <string name="lang_system">跟隨系統</string>
+    <string name="channel_stable">Stable（僅正式版）</string>
+    <string name="channel_beta">Beta（接收測試版與正式版）</string>
+
+    <!-- Login -->
+    <string name="login_screen_title">登入%1$s</string>
+    <string name="login_no_cookies_found">尚未偵測到登入 Cookie，請先完成登入再儲存</string>
+    <string name="login_saved_success">已透過 Android Keystore 加密儲存登入工作階段</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_downloads">影片下載進度</string>
+    <string name="notification_channel_downloads_desc">顯示背景影片下載進度、速度與剩餘時間</string>
+    <string name="notification_downloading_title">YuaDL 正在下載影片</string>
+    <string name="notification_progress_content">%1$d%% · %2$s · 剩餘 %3$s（共 %4$d 項）</string>
+
+    <!-- Updates -->
+    <string name="update_checking">正在檢查更新…</string>
+    <string name="update_up_to_date">已是最新版本（%1$s）</string>
+    <string name="update_waiting_stable">目前測試版高於最新正式版，將等待更新的正式版而不降級</string>
+    <string name="update_available_title">發現新版本：%1$s</string>
+    <string name="update_downloading">正在下載 APK 並驗證 SHA-256…</string>
+    <string name="update_verifying_signature">正在驗證套件名稱與 APK 簽章…</string>
+    <string name="update_installer_launched">已完成 SHA-256 與簽章驗證，已啟動系統安裝確認介面</string>
+    <string name="update_private_auth_missing">倉庫目前為私有狀態（HTTP %1$s）。請於上方設定僅具唯讀權限的 GitHub PAT，或手動下載 APK 安裝。</string>
+    <string name="update_private_auth_invalid">已設定的 GitHub PAT 無效、已過期或缺少 Releases 讀取權限（HTTP %1$s）。</string>
+    <string name="update_error_checksum_mismatch">SHA-256 驗證不符，已刪除檔案並中止安裝（安全保護）</string>
+    <string name="update_error_checksum_missing">此版本未提供可驗證的 SHA-256 雜湊值，已拒絕安裝</string>
+    <string name="update_error_generic">更新失敗：%1$s</string>
+    <string name="update_verify_corrupt">APK 檔案遺失或已損毀</string>
+    <string name="update_verify_parse_failed">無法讀取 APK 封裝資訊</string>
+    <string name="update_verify_pkg_mismatch">套件名稱不符，已拒絕安裝</string>
+    <string name="update_verify_downgrade">目標版本碼未高於目前版本，已阻止降級安裝</string>
+    <string name="update_verify_signer_missing">無法讀取 APK 簽章憑證</string>
+    <string name="update_verify_signer_mismatch">APK 簽章憑證與目前已安裝的 YuaDL 不符，已基於安全理由中止安裝</string>
+    <string name="update_verify_installer_failed">啟動系統安裝程式失敗：%1$s</string>
+</resources>
