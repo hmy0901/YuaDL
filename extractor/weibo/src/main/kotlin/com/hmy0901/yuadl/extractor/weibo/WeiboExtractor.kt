@@ -432,7 +432,9 @@ class WeiboExtractor(
             }
 
             val delivery = if (container == "m3u8") StreamDeliveryType.HLS_M3U8 else StreamDeliveryType.PROGRESSIVE_MP4
-            val qualityDesc = playInfo["quality_desc"]?.asStringOrNull().orEmpty()
+            val qualityDesc = playInfo["quality_desc"]?.asStringOrNull()
+                ?: meta?.get("quality_label")?.asStringOrNull()
+                ?: ""
             val displayLabel = buildWeiboLabel(width, height, fps, vcodec, dynamicRange, qualityDesc, label)
 
             seenAssets[dedupKey] = formats.size
@@ -469,11 +471,16 @@ class WeiboExtractor(
         val extraKeys = listOf(
             "mp4_4k_mp4",
             "mp4_2160p_mp4",
+            "av1_mp4_2160p",
+            "hevc_mp4_2160p",
             "mp4_2k_mp4",
             "mp4_1440p_mp4",
+            "av1_mp4_1080p",
+            "hevc_mp4_1080p",
             "hevc_mp4_hd",
             "h265_mp4_hd",
             "hevc_mp4_720p",
+            "h265_mp4_ld",
             "mp4_1080p_mp4",
             "mp4_720p_mp4",
             "mp4_hd_mp4",

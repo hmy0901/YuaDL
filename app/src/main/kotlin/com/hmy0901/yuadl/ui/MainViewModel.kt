@@ -1,6 +1,7 @@
 package com.hmy0901.yuadl.ui
 
 import android.app.Application
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.hmy0901.yuadl.BuildConfig
@@ -131,7 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun appStr(resId: Int, vararg args: Any): String =
-        getApplication<Application>().getString(resId, *args)
+        ContextCompat.getContextForLanguage(getApplication()).getString(resId, *args)
 
     fun updateInputText(text: String) {
         _homeState.value = _homeState.value.copy(inputText = text)
@@ -387,6 +388,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMaxConcurrent(count: Int) = viewModelScope.launch { container.settingsRepository.setMaxConcurrentDownloads(count) }
     fun setWifiOnly(enabled: Boolean) = viewModelScope.launch { container.settingsRepository.setWifiOnlyDownloads(enabled) }
     fun setLanguage(lang: AppLanguage) = viewModelScope.launch { container.settingsRepository.setAppLanguage(lang) }
+    fun syncLanguageFromSystem(lang: AppLanguage) {
+        if (settings.value.appLanguage != lang) {
+            viewModelScope.launch { container.settingsRepository.setAppLanguage(lang) }
+        }
+    }
     fun setThemeMode(mode: ThemeMode) = viewModelScope.launch { container.settingsRepository.setThemeMode(mode) }
     fun setDynamicColor(enabled: Boolean) = viewModelScope.launch { container.settingsRepository.setDynamicColor(enabled) }
     fun setUpdateChannel(channel: UpdateChannel) = viewModelScope.launch { container.settingsRepository.setUpdateChannel(channel) }

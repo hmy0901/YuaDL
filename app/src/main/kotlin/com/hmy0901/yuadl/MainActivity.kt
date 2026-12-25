@@ -102,7 +102,9 @@ class MainActivity : AppCompatActivity() {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        handleShareIntent(intent)
+        if (savedInstanceState == null) {
+            handleShareIntent(intent)
+        }
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -131,6 +133,14 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Keep in-app preference synchronized when user changes language in Android System Settings
+        val appLocales = AppCompatDelegate.getApplicationLocales()
+        val activeTag = if (appLocales.isEmpty) "" else appLocales.toLanguageTags().substringBefore(',')
+        viewModel.syncLanguageFromSystem(AppLanguage.fromLanguageTag(activeTag))
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.R
 import kotlinx.coroutines.Dispatchers
@@ -32,10 +33,13 @@ sealed class InstallDispatchResult {
  */
 class AndroidApkInstaller(private val context: Context) {
 
+    private fun locStr(resId: Int, vararg args: Any): String =
+        ContextCompat.getContextForLanguage(context).getString(resId, *args)
+
     @Suppress("DEPRECATION")
     suspend fun verifyDownloadedApk(apkFile: File): ApkVerifyResult = withContext(Dispatchers.IO) {
         if (!apkFile.exists() || apkFile.length() < 1024L) {
-            return@withContext ApkVerifyResult.Invalid(context.getString(R.string.update_verify_corrupt))
+            return@withContext ApkVerifyResult.Invalid(locStr(R.string.update_verify_corrupt))
         }
 
         val pm = context.packageManager
@@ -45,15 +49,15 @@ class AndroidApkInstaller(private val context: Context) {
             pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
         } else {
             pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-        } ?: return@withContext ApkVerifyResult.Invalid(context.getString(R.string.update_verify_parse_failed))
+        } ?: return@withContext ApkVerifyResult.Invalid(locStr(R.string.update_verify_parse_failed))
 
         if (archiveInfo.packageName != BuildConfig.APPLICATION_ID) {
-            return@withContext ApkVerifyResult.Invalid(context.getString(R.string.update_verify_pkg_mismatch))
+            return@withContext ApkVerifyResult.Invalid(locStr(R.string.update_verify_pkg_mismatch))
         }
 
         val apkVersionCode = archiveInfo.longVersionCode
         if (apkVersionCode <= BuildConfig.VERSION_CODE.toLong()) {
-            return@withContext ApkVerifyResult.Invalid(context.getString(R.string.update_verify_downgrade))
+            return@withContext ApkVerifyResult.Invalid(locStr(R.string.update_verify_downgrade))
         }
 
         val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -65,10 +69,10 @@ class AndroidApkInstaller(private val context: Context) {
         val installedSigners = extractSignerDigests(installedInfo.signingInfo)
         val archiveSigners = extractSignerDigests(archiveInfo.signingInfo)
         if (installedSigners.isEmpty() || archiveSigners.isEmpty()) {
-            return@withContext ApkVerifyResult.Invalid(context.getString(R.string.update_verify_signer_missing))
+            return@withContext ApkVerifyResult.Invalid(locStr(R.string.update_verify_signer_missing))
         }
         val commonSigner = installedSigners.intersect(archiveSigners).firstOrNull()
-            ?: return@withContext ApkVerifyResult.Invalid(context.getString(R.string.update_verify_signer_mismatch))
+            ?: return@withContext ApkVerifyResult.Invalid(locStr(R.string.update_verify_signer_mismatch))
 
         ApkVerifyResult.Valid(
             packageName = archiveInfo.packageName,
@@ -112,7 +116,7 @@ class AndroidApkInstaller(private val context: Context) {
             InstallDispatchResult.DispatchedForUserConfirmation
         } catch (e: Exception) {
             InstallDispatchResult.Error(
-                context.getString(R.string.update_verify_installer_failed, e.message ?: "unknown")
+                locStr(R.string.update_verify_installer_failed, e.message ?: "unknown")
             )
         }
     }

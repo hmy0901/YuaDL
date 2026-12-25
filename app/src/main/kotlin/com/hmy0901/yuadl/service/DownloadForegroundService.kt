@@ -93,14 +93,15 @@ class DownloadForegroundService : Service() {
             this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val locCtx = ContextCompat.getContextForLanguage(this)
         val speedText = formatSpeed(summary.totalSpeedBytesPerSec)
         val etaText = summary.minEtaSeconds?.let { formatEta(it) } ?: "--"
         val title = if (summary.currentTitle.isNotBlank()) {
             summary.currentTitle
         } else {
-            getString(R.string.notification_downloading_title)
+            locCtx.getString(R.string.notification_downloading_title)
         }
-        val contentText = getString(
+        val contentText = locCtx.getString(
             R.string.notification_progress_content,
             summary.progressPercent,
             speedText,
@@ -125,17 +126,16 @@ class DownloadForegroundService : Service() {
         const val ACTION_STOP = "com.hmy0901.yuadl.ACTION_STOP_FGS"
 
         fun ensureNotificationChannel(context: Context) {
+            val locCtx = ContextCompat.getContextForLanguage(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                val ch = NotificationChannel(
-                    CHANNEL_ID,
-                    context.getString(R.string.notification_channel_downloads),
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = context.getString(R.string.notification_channel_downloads_desc)
-                }
-                nm.createNotificationChannel(ch)
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                locCtx.getString(R.string.notification_channel_downloads),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = locCtx.getString(R.string.notification_channel_downloads_desc)
             }
+            nm.createNotificationChannel(ch)
         }
 
         fun startOrUpdate(context: Context) {

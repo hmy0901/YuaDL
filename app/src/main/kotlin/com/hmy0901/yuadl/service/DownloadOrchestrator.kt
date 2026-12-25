@@ -3,6 +3,7 @@ package com.hmy0901.yuadl.service
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.core.content.ContextCompat
 import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.core.database.DownloadTaskDao
 import com.hmy0901.yuadl.core.database.DownloadTaskEntity
@@ -268,6 +269,9 @@ class DownloadOrchestrator(
         DownloadRecoveryWorker.scheduleImmediate(context)
     }
 
+    private fun locStr(resId: Int, vararg args: Any): String =
+        ContextCompat.getContextForLanguage(context).getString(resId, *args)
+
     private suspend fun executeTask(taskId: String, handle: DownloadControlHandle) {
         val task = taskDao.getById(taskId) ?: return
         val settings = settingsRepository.settingsFlow.first()
@@ -276,7 +280,7 @@ class DownloadOrchestrator(
             taskDao.updateStatusAndError(
                 taskId = taskId,
                 status = DownloadStatus.PAUSED.name,
-                errorMessage = context.getString(R.string.error_wifi_only_paused),
+                errorMessage = locStr(R.string.error_wifi_only_paused),
                 recVideo = task.recoverableVideoTempPath,
                 recAudio = task.recoverableAudioTempPath,
                 updatedAt = System.currentTimeMillis()
@@ -397,7 +401,7 @@ class DownloadOrchestrator(
                     taskDao.updateStatusAndError(
                         taskId = taskId,
                         status = DownloadStatus.FAILED.name,
-                        errorMessage = context.getString(R.string.error_export_failed, e.message ?: "IO"),
+                        errorMessage = locStr(R.string.error_export_failed, e.message ?: "IO"),
                         recVideo = result.outputFile.absolutePath,
                         recAudio = null,
                         updatedAt = now
@@ -408,7 +412,7 @@ class DownloadOrchestrator(
                 taskDao.updateStatusAndError(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = context.getString(
+                    errorMessage = locStr(
                         R.string.error_quality_mismatch,
                         result.expectedResolution,
                         result.actualResolution
@@ -438,7 +442,7 @@ class DownloadOrchestrator(
                 taskDao.updateStatusAndError(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = context.getString(R.string.error_insufficient_storage, needMb, availMb),
+                    errorMessage = locStr(R.string.error_insufficient_storage, needMb, availMb),
                     recVideo = null,
                     recAudio = null,
                     updatedAt = now
@@ -448,7 +452,7 @@ class DownloadOrchestrator(
                 taskDao.updateStatusAndError(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = context.getString(R.string.error_mux_failed, result.reason),
+                    errorMessage = locStr(R.string.error_mux_failed, result.reason),
                     recVideo = result.videoTempFile.absolutePath,
                     recAudio = result.audioTempFile.absolutePath,
                     updatedAt = now
@@ -456,7 +460,7 @@ class DownloadOrchestrator(
             }
             is DownloadResult.Failed -> {
                 val localizedReason = if (result.reason.startsWith("Media integrity verification failed")) {
-                    context.getString(R.string.error_integrity_failed)
+                    locStr(R.string.error_integrity_failed)
                 } else {
                     result.reason
                 }

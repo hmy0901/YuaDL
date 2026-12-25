@@ -3,6 +3,23 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.4] - 2026-12-25 (`versionCode: 10004`)
+
+### Research & Improvements (P0)
+- **Weibo Highest-Quality Deep Research (140 Live Posts + 4 Public Endpoints)**:
+  - Audited `weibo.com/ajax/statuses/show`, `m.weibo.cn/statuses/show`, `weibo.com/tv/api/component`, and `h5.video.weibo.com/api/component` across 140 live video posts from 9 high-production creators (incl. `origin_total_bitrate` up to `80.91 Mbps`).
+  - Empirically confirmed that unlike Douyin's anonymous `/tos-cn-v-` master bucket, Weibo serves only server-transcoded signed CDN MP4s (`/o0/<id>.mp4` protected by `ssig`); `origin_total_bitrate` is upload telemetry with no legally downloadable anonymous raw-upload URL, and all 140 scanned anonymous posts exposed H.264 (`avc1`) SDR streams up to **4K 60fps (`10.24–10.60 Mbps`)** and **4K 30fps (`15.11 Mbps`)** (`0` anonymous HEVC/AV1/HDR streams found; signed-in VIP/HDR/HEVC differences remain pending real-device user-account testing).
+  - Hardened `WeiboExtractor` to inspect `hevc_mp4_2160p`, `hevc_mp4_1080p`, `h265_mp4_ld`, `av1_mp4_2160p`, `av1_mp4_1080p`, and `meta.quality_label`, while preserving distinct same-resolution encodes (`mp4_hd` vs `mp4_hd_mini` / future HEVC+HDR vs H.264).
+  - Re-verified new Weibo 4K60 (`5309402815136304`, `5359738250595157`), same-res multi-bitrate (`5338655200907501`), and Douyin anonymous 4K HEVC (`7371419627584326947`) downloads via FFprobe, FFmpeg 0-error decode, SHA-256 bit-exact match, and `streamhash`.
+
+### Added & Improved (P1)
+- **Native Per-App Language Switching (`minSdk 31`–Android 17)**:
+  - Added **介面語言** (`Follow System` default, `繁體中文`, `简体中文`, `English`) powered by Android's native Per-app Language API (`AppCompatDelegate.setApplicationLocales` + `android:localeConfig` + `AppLocalesMetadataHolderService` with `autoStoreLocales=true`).
+  - Synchronizes bidirectionally with Android System Settings → App Languages (`onResume`), applies automatically without manual restart, preserves `MainViewModel` parsed results (guarding `savedInstanceState == null` on Share Intent), keeps background downloads uninterrupted, and uses `ContextCompat.getContextForLanguage` across ViewModel, `DownloadOrchestrator`, `DownloadForegroundService`, and `AndroidApkInstaller`.
+  - Added automated unit test enforcing **zero Simplified Chinese wording leakage** in `values/strings.xml` and `values-zh-rTW/strings.xml`.
+
+---
+
 ## [0.1.0-beta.3] - 2026-12-25 (`versionCode: 10003`)
 
 ### Changed & Improved

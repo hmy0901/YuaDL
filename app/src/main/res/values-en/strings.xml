@@ -149,7 +149,7 @@
     <string name="settings_account_guest">Not signed in (Anonymous)</string>
     <string name="settings_account_note">Works anonymously by default. Optional sign-in credentials are encrypted locally via Android Keystore and never uploaded or logged.</string>
     <string name="settings_section_appearance">Appearance &amp; Language</string>
-    <string name="settings_language">App Language</string>
+    <string name="settings_language">Interface Language</string>
     <string name="settings_theme">Theme</string>
     <string name="settings_dynamic_color">Material You Dynamic Color</string>
     <string name="settings_section_updates">App Updates (GitHub Releases)</string>

@@ -226,6 +226,60 @@ class WeiboExtractorTest {
     }
 
     @Test
+    fun preservesSameResolutionDistinctCodecAndBitrateStreams() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "ok": 1,
+                  "idstr": "5338655200907501",
+                  "text_raw": "Same-res multi-bitrate & codec test",
+                  "user": {"idstr": "1749127163", "screen_name": "Creator"},
+                  "page_info": {
+                    "media_info": {
+                      "video_title": "Multi-stream same resolution",
+                      "playback_list": [
+                        {
+                          "play_info": {
+                            "type": 1, "mime": "video/mp4", "label": "mp4_2160p60_hevc",
+                            "url": "https://f.video.weibocdn.com/o0/hevc4k60.mp4?template=3840x2160.23.0",
+                            "width": 3840, "height": 2160, "fps": 60, "video_codecs": "hvc1.1.6.L153",
+                            "audio_codecs": "mp4a.40.5", "bitrate": 12000000, "size": 30000000, "watermark": "none", "color_transfer": "smpte2084"
+                          }
+                        },
+                        {
+                          "play_info": {
+                            "type": 1, "mime": "video/mp4", "label": "mp4_2160p60",
+                            "url": "https://f.video.weibocdn.com/o0/h2644k60.mp4?template=3840x2160.23.0",
+                            "width": 3840, "height": 2160, "fps": 60, "video_codecs": "avc1.640034",
+                            "audio_codecs": "mp4a.40.5", "bitrate": 10600000, "size": 27000000, "watermark": "none", "color_transfer": "bt709"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val extractor = WeiboExtractor(enableRemoteHeaderProbe = false, weiboBaseUrl = base, passportBaseUrl = base)
+            val res = extractor.extract("https://weibo.com/1749127163/5338655200907501")
+            assertTrue(res is ExtractionResult.Success)
+            val formats = (res as ExtractionResult.Success).items.single().formats
+            assertEquals("Both 4K60 streams with different codecs/HDR must be preserved", 2, formats.size)
+            assertEquals(VideoCodec.HEVC, formats[0].effectiveVideoCodec)
+            assertEquals(DynamicRange.HDR10, formats[0].effectiveDynamicRange)
+            assertEquals(VideoCodec.H264, formats[1].effectiveVideoCodec)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun liveWeiboExtractionFivePlusVideosIncluding4k60AndMixMedia() = runBlocking {
         assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
         val extractor = WeiboExtractor()
