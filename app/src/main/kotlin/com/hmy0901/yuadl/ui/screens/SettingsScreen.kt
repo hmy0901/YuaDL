@@ -242,10 +242,10 @@ fun SettingsScreen(
                 Text(stringResource(R.string.settings_language), style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(
+                        AppLanguage.SYSTEM to R.string.lang_system,
                         AppLanguage.TRADITIONAL_CHINESE to R.string.lang_zh_tw,
                         AppLanguage.SIMPLIFIED_CHINESE to R.string.lang_zh_cn,
-                        AppLanguage.ENGLISH to R.string.lang_en,
-                        AppLanguage.SYSTEM to R.string.lang_system
+                        AppLanguage.ENGLISH to R.string.lang_en
                     ).forEach { (lang, resId) ->
                         FilterChip(
                             selected = settings.appLanguage == lang,

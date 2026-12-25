@@ -1,7 +1,7 @@
-# YuaDL Quality Benchmark Report (`v0.1.0-beta.2`)
+# YuaDL Quality Benchmark Report (`v0.1.0-beta.4`)
 
 **Date**: 2026-12-25  
-**Version Tested**: `v0.1.0-beta.2` (`versionCode = 10002`)  
+**Version Tested**: `v0.1.0-beta.4` (`versionCode = 10004`, building on verified `v0.1.0-beta.2` baseline)  
 **Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), `yt-dlp 2026.12.12`, YuaDL `MediaInspector` (`Mp4HeaderParser`)
 
 ---
@@ -48,7 +48,12 @@
 | **`1034:4797699866951785`** *(TV OID)* | `mp4_1080p` | **1920×1080** | 30.0 | H.264 High (`bt709`) | **1,143 kbps** | AAC 128 kbps / 44.1 kHz | 11.57 MiB (`12.13 MB`) | Has Watermark *(declared)* | **Pass (0 err)** | **Exact Match** (`fd2a79a6...`) |
 | **`4189191225395228`** *(m.weibo.cn)* | `mp4_hd` | **480×480** | 30.0 | H.264 High | **215 kbps** *(declared 0 → probed!)* | AAC 48 kbps / 44.1 kHz | 1.73 MiB (`1.81 MB`) | Unknown | **Pass (0 err)** | **Exact Match** (`17f407a0...`) |
 
-**Additional Live Weibo Regression Verified**:
+**Additional Live Weibo Regression & Beta.4 Deep Research Verified**:
+- **140-Post / 4-Endpoint Empirical Audit (`v0.1.0-beta.4`)**: Compared `weibo.com/ajax/statuses/show`, `m.weibo.cn/statuses/show`, `weibo.com/tv/api/component`, and `h5.video.weibo.com/api/component` across 140 live video posts from 9 high-production creators.
+  - `m.weibo.cn/statuses/show` returned lower quality (`playback_list` empty, only legacy `stream_url`/`stream_url_hd`); `ajax/statuses/show`, `tv/api/component`, and `h5.video.weibo.com/api/component` all served identical `/o0/<id>.mp4` CDN objects.
+  - All 140 anonymous posts exposed `avc1` (H.264 High) SDR streams (`0` anonymous HEVC/AV1/HDR10/HLG/10-bit streams observed; `h265_mp4_hd`/`h265_mp4_ld`/`hevc_mp4_720p` keys were empty `""`).
+  - **`origin_total_bitrate` Proven Non-Downloadable Anonymously**: Even on `5309402815136304` (`origin_total_bitrate = 80.91 Mbps`), Weibo serves up to `mp4_2160p60` (`3840×2160` 60fps H.264 High, `10,223 kbps`, `7.09 MiB`, FFmpeg decode **0 errors**, CDN **bit-exact SHA-256** `3ed67b1fc4ad...`, streamhash `38e6a709...`). Modifying `template=origin` on the `ssig`-signed CDN URL still serves the exact same `/o0/<id>.mp4` object; no legal anonymous raw-upload URL exists.
+  - **Same-Resolution Multi-Bitrate Preservation**: Confirmed on `5338655200907501` (`640×288` 24fps `mp4_hd` `203 kbps` vs `mp4_hd_mini` `175 kbps`, FFmpeg decode **0 errors**, CDN **bit-exact SHA-256** `6e77c3ab9ce2...`).
 - **`5379056023372977`**: Extracted & probed **3840×2160 50fps**, H.264, `7,313 kbps` video bitrate, `/large/` cover upgraded.
 - **`5120561132606436` (`mix_media_info`)**: All **9 videos** extracted cleanly with probed metadata and `/large/` covers.
 - **`http://t.cn/A6WTpbEu`**: Short link redirect → `passport.weibo.com/visitor/visitor?...&url=` unwrap → **3840×2160 30fps 15.0 Mbps** extracted cleanly!

@@ -40,5 +40,32 @@ class UiFormattersTest {
         assertEquals("values-zh-rTW must match values/strings.xml keys exactly", defaultKeys, zhTwKeys)
         assertEquals("values-zh-rCN must match values/strings.xml keys exactly", defaultKeys, zhCnKeys)
         assertEquals("values-en must match values/strings.xml keys exactly", defaultKeys, enKeys)
+
+        // Ensure Traditional Chinese resources contain zero Simplified Chinese wording leakage
+        val simplifiedTerms = listOf("视频", "链接", "设置", "界面", "保存", "队列", "记录", "网络", "支持", "登录", "账号", "应用", "文件", "分辨率", "默认", "码率", "缓存", "校验", "包名", "协议", "隐私", "只读", "批量", "粘贴")
+        listOf("values/strings.xml", "values-zh-rTW/strings.xml").forEach { rel ->
+            val lines = File(resRoot, rel).readLines()
+            lines.forEachIndexed { idx, line ->
+                if (!line.contains("lang_zh_cn")) {
+                    simplifiedTerms.forEach { term ->
+                        assertTrue(
+                            "Found Simplified Chinese term '$term' in $rel:${idx + 1}: $line",
+                            !line.contains(term)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun appLanguageTagMappingHandlesSystemAndRegionalTags() {
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.SYSTEM, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag(""))
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.SYSTEM, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag(null))
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.TRADITIONAL_CHINESE, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag("zh-TW"))
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.TRADITIONAL_CHINESE, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag("zh-Hant-TW"))
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.SIMPLIFIED_CHINESE, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag("zh-CN"))
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.SIMPLIFIED_CHINESE, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag("zh-Hans-CN"))
+        assertEquals(com.hmy0901.yuadl.settings.AppLanguage.ENGLISH, com.hmy0901.yuadl.settings.AppLanguage.fromLanguageTag("en-US"))
     }
 }

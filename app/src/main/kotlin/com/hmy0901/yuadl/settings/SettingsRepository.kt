@@ -26,10 +26,26 @@ enum class ThemeMode {
 }
 
 enum class AppLanguage(val tag: String) {
+    SYSTEM(""),
     TRADITIONAL_CHINESE("zh-TW"),
     SIMPLIFIED_CHINESE("zh-CN"),
-    ENGLISH("en"),
-    SYSTEM("")
+    ENGLISH("en");
+
+    companion object {
+        fun fromLanguageTag(rawTag: String?): AppLanguage {
+            val t = rawTag?.trim().orEmpty()
+            if (t.isEmpty()) return SYSTEM
+            val lower = t.lowercase()
+            return when {
+                lower.startsWith("zh-tw") || lower.startsWith("zh-hk") || lower.startsWith("zh-mo") || lower.contains("hant") ->
+                    TRADITIONAL_CHINESE
+                lower.startsWith("zh-cn") || lower.startsWith("zh-sg") || lower.contains("hans") || lower == "zh" ->
+                    SIMPLIFIED_CHINESE
+                lower.startsWith("en") -> ENGLISH
+                else -> SYSTEM
+            }
+        }
+    }
 }
 
 enum class StorageLocationMode {
@@ -46,7 +62,7 @@ data class AppSettings(
     val filenameTemplate: String = FilenameFormatter.DEFAULT_TEMPLATE,
     val maxConcurrentDownloads: Int = 3,
     val wifiOnlyDownloads: Boolean = false,
-    val appLanguage: AppLanguage = AppLanguage.TRADITIONAL_CHINESE,
+    val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val updateChannel: UpdateChannel = UpdateChannel.BETA,
@@ -82,7 +98,7 @@ class SettingsRepository(private val context: Context) {
             filenameTemplate = p[Keys.FILENAME_TEMPLATE]?.takeIf { it.isNotBlank() } ?: FilenameFormatter.DEFAULT_TEMPLATE,
             maxConcurrentDownloads = (p[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 6),
             wifiOnlyDownloads = p[Keys.WIFI_ONLY] ?: false,
-            appLanguage = enumOrDefault(p[Keys.LANGUAGE], AppLanguage.TRADITIONAL_CHINESE),
+            appLanguage = enumOrDefault(p[Keys.LANGUAGE], AppLanguage.SYSTEM),
             themeMode = enumOrDefault(p[Keys.THEME], ThemeMode.SYSTEM),
             dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
             updateChannel = enumOrDefault(p[Keys.UPDATE_CHANNEL], UpdateChannel.BETA),

@@ -149,7 +149,7 @@
     <string name="settings_account_guest">未登录（免登录模式）</string>
     <string name="settings_account_note">默认即可免登录使用。若您自愿登录自有账号，凭证仅通过 Android Keystore 加密保存于本地，绝不上传或写入日志。</string>
     <string name="settings_section_appearance">外观与语言</string>
-    <string name="settings_language">应用语言</string>
+    <string name="settings_language">界面语言</string>
     <string name="settings_theme">主题模式</string>
     <string name="settings_dynamic_color">Material You 动态配色</string>
     <string name="settings_section_updates">应用更新（GitHub Releases）</string>
