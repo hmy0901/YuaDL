@@ -29,13 +29,17 @@ YuaDL is licensed under **AGPL-3.0-only**. All runtime dependencies included in 
 | Android Gradle Plugin | 8.10.1 | Apache-2.0 | Build system |
 | KSP (Kotlin Symbol Processing) | 2.1.21-2.0.1 | Apache-2.0 | Room annotation processing |
 | JUnit 4 | 4.13.2 | EPL-1.0 | Unit testing |
-| OkHttp MockWebServer | 4.12.0 | Apache-2.0 | HTTP protocol & extractor testing |
+| OkHttp MockWebServer | 4.12.0 | Apache-2.0 | HTTP protocol, extractor & updater testing |
 | Kotlinx Coroutines Test | 1.9.0 | Apache-2.0 | Coroutine unit testing |
 | AndroidX Room Testing | 2.8.5 | Apache-2.0 | Database migration testing |
 
-## Out-of-Repo QA / Benchmark Tools (Not Linked or Distributed)
+## Out-of-Repo QA / Research References (Not Linked, Copied, or Distributed)
 
-| Tool | Version | License | Usage |
+| Project / Tool | Version / Date Audited | License | Usage Boundary |
 | :--- | :--- | :--- | :--- |
-| `yt-dlp` | 2026.12.12 | Unlicense | Isolated research comparison only |
-| `FFmpeg` / `FFprobe` (BtbN static build) | 2026-12-24 (LGPL) | LGPL-2.1+ / LGPL-3.0 | Offline media stream & quality verification |
+| `yt-dlp` | 2026.12.12 | Unlicense | Isolated benchmark comparison only (`/data/Antigravity/YuaDL-research`) |
+| `FFmpeg` / `FFprobe` (BtbN static build) | 2026-12-24 (LGPL) | LGPL-2.1+ / LGPL-3.0 | Offline media stream, decode & hash verification |
+| `30466/weibo-core` | Audited 2026-12-25 | AGPL-3.0 | Public Weibo endpoint & field reference only; zero code copied |
+| `Evil0ctal/Douyin_TikTok_Download_API` | Audited 2026-12-25 | Apache-2.0 | Public Douyin endpoint behavior reference only; zero code copied |
+| `JoeanAmier/TikTokDownloader` | Audited 2026-12-25 | GPL-3.0 | License & capability audit only; zero code copied |
+| `Johnserf-Seed/f2` | Audited 2026-12-25 | Apache-2.0 | License & capability audit only; zero code copied |

@@ -4,18 +4,23 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.hmy0901.yuadl.BuildConfig
+import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.YuaApplication
 import com.hmy0901.yuadl.auth.PlatformLoginActivity
 import com.hmy0901.yuadl.core.database.DownloadTaskEntity
 import com.hmy0901.yuadl.core.database.HistoryEntity
+import com.hmy0901.yuadl.core.downloader.FilenameFormatter
 import com.hmy0901.yuadl.core.model.CodecPreference
 import com.hmy0901.yuadl.core.model.ExtractionResult
+import com.hmy0901.yuadl.core.model.ExtractorError
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.QualityPreference
+import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import com.hmy0901.yuadl.core.network.ShareTextUrlExtractor
+import com.hmy0901.yuadl.core.network.YuaHttpClientFactory
 import com.hmy0901.yuadl.core.selector.MediaFormatSelector
 import com.hmy0901.yuadl.core.updater.ReleaseUpdateInfo
 import com.hmy0901.yuadl.core.updater.UpdateCheckResult
@@ -37,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.io.File
 
 data class ParseErrorItem(
@@ -122,6 +128,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun appStr(resId: Int, vararg args: Any): String =
+        getApplication<Application>().getString(resId, *args)
+
     fun updateInputText(text: String) {
         _homeState.value = _homeState.value.copy(inputText = text)
     }
@@ -136,6 +145,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissDuplicatePrompt() {
         _homeState.value = _homeState.value.copy(duplicatePrompt = null)
+    }
+
+    fun showDirectUrlSnackbar(isSafe: Boolean) {
+        _homeState.value = _homeState.value.copy(
+            snackbarMessage = if (isSafe) "direct_url_copied" else "direct_url_blocked"
+        )
     }
 
     fun handleIncomingShareText(sharedText: String) {
@@ -160,16 +175,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (parsedUrls.isEmpty()) {
                 _homeState.value = _homeState.value.copy(
                     isParsing = false,
-                    parseErrors = listOf(ParseErrorItem(raw.take(80), "No valid Douyin or Weibo URL detected."))
+                    parseErrors = listOf(ParseErrorItem(raw.take(80), appStr(R.string.error_no_valid_url)))
                 )
                 return@launch
             }
 
             val currentSettings = settings.value
-            val selectionConfig = MediaFormatSelector.SelectionConfig(
-                qualityPreference = currentSettings.qualityPreference,
-                codecPreference = currentSettings.codecPreference
-            )
+            val selectionConfig = buildSelectionConfig(currentSettings)
 
             val results = withContext(Dispatchers.IO) {
                 parsedUrls.map { parsed ->
@@ -200,7 +212,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is ExtractionResult.Failure -> {
-                        errors += ParseErrorItem(srcUrl, res.error.message)
+                        errors += ParseErrorItem(srcUrl, localizeExtractorError(res.error))
                     }
                 }
             }
@@ -214,10 +226,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun buildSelectionConfig(s: AppSettings) = MediaFormatSelector.SelectionConfig(
+        strategy = s.selectionStrategy,
+        qualityPreference = s.qualityPreference,
+        codecPreference = s.codecPreference
+    )
+
+    private fun rerankParsedItems(updatedSettings: AppSettings) {
+        val currentItems = _homeState.value.parsedItems
+        if (currentItems.isEmpty()) return
+        val config = buildSelectionConfig(updatedSettings)
+        val newSelected = mutableMapOf<String, String>()
+        val reranked = currentItems.map { item ->
+            val ranked = container.formatSelector.rankFormats(item.formats, config)
+            ranked.firstOrNull()?.let { newSelected[itemKey(item)] = it.id }
+            item.copy(formats = ranked)
+        }
+        _homeState.value = _homeState.value.copy(
+            parsedItems = reranked,
+            selectedFormatIds = newSelected
+        )
+    }
+
     fun selectFormatForItem(item: MediaItem, formatId: String) {
         val updated = _homeState.value.selectedFormatIds.toMutableMap()
         updated[itemKey(item)] = formatId
         _homeState.value = _homeState.value.copy(selectedFormatIds = updated)
+    }
+
+    fun downloadCover(item: MediaItem) {
+        val coverUrl = item.coverUrl?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val referer = when (item.platform) {
+                        Platform.WEIBO -> "https://weibo.com/"
+                        Platform.DOUYIN -> "https://www.douyin.com/"
+                        Platform.UNKNOWN -> ""
+                    }
+                    val reqBuilder = Request.Builder()
+                        .url(coverUrl)
+                        .header("User-Agent", YuaHttpClientFactory.DESKTOP_CHROME_UA)
+                        .get()
+                    if (referer.isNotBlank()) reqBuilder.header("Referer", referer)
+
+                    val (bytes, contentType) = container.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
+                        val data = resp.body?.bytes() ?: error("Empty image body")
+                        if (data.isEmpty()) error("Empty image body")
+                        data to ct
+                    }
+
+                    val (mime, ext) = when {
+                        contentType.contains("png", true) || coverUrl.contains(".png", true) -> "image/png" to "png"
+                        contentType.contains("webp", true) || coverUrl.contains(".webp", true) -> "image/webp" to "webp"
+                        else -> "image/jpeg" to "jpg"
+                    }
+                    val safeTitle = FilenameFormatter.sanitizePart(item.title, 48).ifBlank { item.id }
+                    val platformTag = item.platform.name.lowercase()
+                    val fileName = "${platformTag}_${safeTitle}_${item.id}_cover.$ext"
+                    container.storageExporter.exportCoverImage(bytes, mime, fileName, settings.value)
+                }
+            }
+            outcome.onSuccess { exported ->
+                _homeState.value = _homeState.value.copy(
+                    snackbarMessage = "cover_saved:${exported.finalFileName}"
+                )
+            }.onFailure { err ->
+                _homeState.value = _homeState.value.copy(
+                    snackbarMessage = "cover_failed:${err.message ?: "IO"}"
+                )
+            }
+        }
     }
 
     fun downloadItem(item: MediaItem, explicitFormat: MediaFormat? = null, allowDuplicate: Boolean = false) {
@@ -283,8 +364,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Settings controls
-    fun setQualityPreference(pref: QualityPreference) = viewModelScope.launch { container.settingsRepository.setQualityPreference(pref) }
-    fun setCodecPreference(pref: CodecPreference) = viewModelScope.launch { container.settingsRepository.setCodecPreference(pref) }
+    fun setSelectionStrategy(strategy: SelectionStrategy) {
+        viewModelScope.launch { container.settingsRepository.setSelectionStrategy(strategy) }
+        rerankParsedItems(settings.value.copy(selectionStrategy = strategy))
+    }
+
+    fun setQualityPreference(pref: QualityPreference) {
+        viewModelScope.launch { container.settingsRepository.setQualityPreference(pref) }
+        rerankParsedItems(settings.value.copy(qualityPreference = pref))
+    }
+
+    fun setCodecPreference(pref: CodecPreference) {
+        viewModelScope.launch { container.settingsRepository.setCodecPreference(pref) }
+        rerankParsedItems(settings.value.copy(codecPreference = pref))
+    }
+
     fun setStorageMediaStore() = viewModelScope.launch { container.settingsRepository.setStorageMediaStore() }
     fun setStorageSafUri(uri: String) = viewModelScope.launch { container.settingsRepository.setStorageSafUri(uri) }
     fun setFilenameTemplate(tpl: String) = viewModelScope.launch { container.settingsRepository.setFilenameTemplate(tpl) }
@@ -347,11 +441,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is UpdateCheckResult.PrivateRepoAuthRequired -> {
                     if (silentIfUpToDate) UpdateUiState.Idle
-                    else UpdateUiState.AuthRequired(res.message)
+                    else UpdateUiState.AuthRequired(localizePrivateRepoAuth(res.message))
                 }
                 is UpdateCheckResult.Error -> {
                     if (silentIfUpToDate) UpdateUiState.Idle
-                    else UpdateUiState.Error(res.message)
+                    else UpdateUiState.Error(appStr(R.string.update_error_generic, res.message))
                 }
             }
         }
@@ -371,7 +465,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     when (val install = container.apkInstaller.installVerifiedApk(dl.apkFile)) {
                         is InstallDispatchResult.DispatchedForUserConfirmation -> {
                             _updateState.value = UpdateUiState.ReadyForInstaller(
-                                "SHA-256 & signing verified (${dl.sha256Hex.take(12)}…). System installer opened."
+                                appStr(R.string.update_installer_launched)
                             )
                         }
                         is InstallDispatchResult.Error -> {
@@ -381,15 +475,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 is UpdateDownloadResult.ChecksumMismatch -> {
-                    _updateState.value = UpdateUiState.Error(
-                        "SHA-256 mismatch! Expected ${dl.expected.take(12)}…, got ${dl.actual.take(12)}…"
-                    )
+                    _updateState.value = UpdateUiState.Error(appStr(R.string.update_error_checksum_mismatch))
                 }
                 is UpdateDownloadResult.ChecksumUnavailable -> {
-                    _updateState.value = UpdateUiState.Error(dl.message)
+                    _updateState.value = UpdateUiState.Error(appStr(R.string.update_error_checksum_missing))
                 }
                 is UpdateDownloadResult.Failed -> {
-                    _updateState.value = UpdateUiState.Error(dl.message)
+                    _updateState.value = UpdateUiState.Error(appStr(R.string.update_error_generic, dl.message))
                 }
             }
         }
@@ -397,6 +489,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissUpdateDialog() {
         _updateState.value = UpdateUiState.Idle
+    }
+
+    private fun localizeExtractorError(error: ExtractorError): String = when (error) {
+        is ExtractorError.InvalidInput -> appStr(R.string.error_no_valid_url)
+        is ExtractorError.UnsupportedUrl -> {
+            if (error.message.contains("tiktok", ignoreCase = true)) {
+                appStr(R.string.error_unsupported_tiktok)
+            } else {
+                appStr(R.string.error_unsupported_url)
+            }
+        }
+        is ExtractorError.LoginRequired -> {
+            val platformName = when (error.platform) {
+                Platform.DOUYIN -> appStr(R.string.platform_douyin)
+                Platform.WEIBO -> appStr(R.string.platform_weibo)
+                Platform.UNKNOWN -> appStr(R.string.platform_unknown)
+            }
+            appStr(R.string.error_login_required, platformName)
+        }
+        is ExtractorError.ContentUnavailable -> appStr(R.string.error_content_unavailable)
+        is ExtractorError.AccessRestricted -> appStr(R.string.error_access_restricted)
+        is ExtractorError.RateLimited -> appStr(R.string.error_rate_limited)
+        is ExtractorError.NetworkError -> appStr(R.string.error_network)
+        is ExtractorError.ParseError -> appStr(R.string.error_parse_failed)
+    }
+
+    private fun localizePrivateRepoAuth(raw: String): String = when {
+        raw.startsWith("PRIVATE_REPO_NO_TOKEN:") ->
+            appStr(R.string.update_private_auth_missing, raw.substringAfter(':'))
+        raw.startsWith("PRIVATE_REPO_INVALID_TOKEN:") ->
+            appStr(R.string.update_private_auth_invalid, raw.substringAfter(':'))
+        else -> raw
     }
 
     companion object {

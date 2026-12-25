@@ -1,6 +1,7 @@
 package com.hmy0901.yuadl.core.model
 
 import kotlinx.serialization.Serializable
+import java.net.URI
 
 @Serializable
 enum class Platform {
@@ -10,9 +11,16 @@ enum class Platform {
 }
 
 @Serializable
+enum class AuthContext {
+    ANONYMOUS,
+    AUTHENTICATED
+}
+
+@Serializable
 enum class ValueSource {
     PROBED,
     DECLARED,
+    ESTIMATED,
     UNKNOWN
 }
 
@@ -97,6 +105,7 @@ data class DeclaredMediaMetadata(
     val fps: Double? = null,
     val videoCodec: VideoCodec = VideoCodec.UNKNOWN,
     val rawVideoCodec: String? = null,
+    val videoBitDepth: Int? = null,
     val audioCodec: AudioCodec = AudioCodec.UNKNOWN,
     val rawAudioCodec: String? = null,
     val videoBitrateBps: Long? = null,
@@ -117,11 +126,13 @@ data class ProbedMediaMetadata(
     val fps: Double? = null,
     val videoCodec: VideoCodec = VideoCodec.UNKNOWN,
     val rawVideoCodec: String? = null,
+    val videoBitDepth: Int? = null,
     val audioCodec: AudioCodec = AudioCodec.UNKNOWN,
     val rawAudioCodec: String? = null,
     val videoBitrateBps: Long? = null,
     val audioBitrateBps: Long? = null,
     val totalBitrateBps: Long? = null,
+    val totalBitrateIsEstimated: Boolean = false,
     val dynamicRange: DynamicRange = DynamicRange.UNKNOWN,
     val colorPrimaries: Int? = null,
     val colorTransfer: Int? = null,
@@ -133,6 +144,9 @@ data class ProbedMediaMetadata(
     val audioChannels: Int? = null,
     val hasVideoTrack: Boolean = false,
     val hasAudioTrack: Boolean = false,
+    val supportsRangeResume: Boolean? = null,
+    val resourceEtag: String? = null,
+    val isPartialHeaderProbe: Boolean = false,
     val isIntegrityValid: Boolean = false,
     val integrityDetails: String? = null
 )
@@ -151,7 +165,9 @@ data class MediaFormat(
     val probed: ProbedMediaMetadata? = null,
     val qualityScore: Double = 0.0,
     val isRecommended: Boolean = false,
+    val isMasterSource: Boolean = false,
     val requiresLogin: Boolean = false,
+    val urlExpiresAtEpochSec: Long? = null,
     val sourceNote: String? = null
 ) {
     val effectiveWidth: Int? get() = probed?.width ?: declared.width
@@ -174,6 +190,9 @@ data class MediaFormat(
     val effectiveVideoCodec: VideoCodec
         get() = probed?.videoCodec?.takeIf { it != VideoCodec.UNKNOWN }
             ?: declared.videoCodec
+
+    val effectiveVideoBitDepth: Int?
+        get() = probed?.videoBitDepth ?: declared.videoBitDepth
 
     val videoCodecSource: ValueSource
         get() = when {
@@ -201,6 +220,13 @@ data class MediaFormat(
         get() = probed?.videoBitrateBps?.takeIf { it > 0 }
             ?: declared.videoBitrateBps?.takeIf { it > 0 }
 
+    val videoBitrateSource: ValueSource
+        get() = when {
+            (probed?.videoBitrateBps ?: 0L) > 0L -> ValueSource.PROBED
+            (declared.videoBitrateBps ?: 0L) > 0L -> ValueSource.DECLARED
+            else -> ValueSource.UNKNOWN
+        }
+
     val effectiveAudioBitrateBps: Long?
         get() = probed?.audioBitrateBps?.takeIf { it > 0 }
             ?: declared.audioBitrateBps?.takeIf { it > 0 }
@@ -211,8 +237,10 @@ data class MediaFormat(
 
     val bitrateSource: ValueSource
         get() = when {
-            (probed?.totalBitrateBps ?: 0) > 0 || (probed?.videoBitrateBps ?: 0) > 0 -> ValueSource.PROBED
-            (declared.totalBitrateBps ?: 0) > 0 || (declared.videoBitrateBps ?: 0) > 0 -> ValueSource.DECLARED
+            (probed?.videoBitrateBps ?: 0L) > 0L -> ValueSource.PROBED
+            (probed?.totalBitrateBps ?: 0L) > 0L ->
+                if (probed?.totalBitrateIsEstimated == true) ValueSource.ESTIMATED else ValueSource.PROBED
+            (declared.totalBitrateBps ?: 0L) > 0L || (declared.videoBitrateBps ?: 0L) > 0L -> ValueSource.DECLARED
             else -> ValueSource.UNKNOWN
         }
 
@@ -222,7 +250,6 @@ data class MediaFormat(
     val effectiveDurationMs: Long?
         get() = probed?.durationMs?.takeIf { it > 0 } ?: declared.durationMs?.takeIf { it > 0 }
 
-    /** Short edge (e.g., 1080 for 1080x1920 or 1920x1080, 2160 for 3840x2160). */
     val shortEdge: Int?
         get() {
             val w = effectiveWidth ?: return null
@@ -230,7 +257,6 @@ data class MediaFormat(
             return minOf(w, h)
         }
 
-    /** Long edge (e.g., 1920 for 1080x1920, 3840 for 3840x2160). */
     val longEdge: Int?
         get() {
             val w = effectiveWidth ?: return null
@@ -259,6 +285,66 @@ data class MediaFormat(
             val h = effectiveHeight
             return if (w != null && h != null) "${w}x${h}" else "Unknown"
         }
+
+    val isDirectUrlSafeToCopy: Boolean
+        get() = SafeDirectUrlPolicy.evaluate(videoUrl, httpHeaders).isSafe
+}
+
+data class DirectUrlSafetyResult(
+    val isSafe: Boolean,
+    val isShortLived: Boolean,
+    val reason: String? = null
+)
+
+/**
+ * Inspects a media URL before exposing "Copy Direct Link" to prevent accidental leakage
+ * of cookies, auth tokens, PATs, or personal user identifiers.
+ */
+object SafeDirectUrlPolicy {
+    private val blockedQueryKeys = setOf(
+        "cookie", "sessionid", "sid_tt", "session_id", "sub", "subp",
+        "access_token", "auth_token", "authorization", "token", "pat",
+        "secret", "password", "uifid", "uid", "user_id", "sec_uid", "sec_user_id"
+    )
+    private val expiryQueryKeys = setOf("expires", "x-expires", "dy_q", "ssig")
+
+    fun evaluate(url: String, headers: Map<String, String> = emptyMap()): DirectUrlSafetyResult {
+        if (url.isBlank() || (!url.startsWith("https://", true) && !url.startsWith("http://", true))) {
+            return DirectUrlSafetyResult(isSafe = false, isShortLived = false, reason = "INVALID_URL")
+        }
+        // Reject if request headers carry user auth/cookies (indicates session-bound URL)
+        val hasSensitiveHeader = headers.keys.any { k ->
+            val l = k.lowercase()
+            l == "cookie" || l == "authorization" || l == "x-auth-token"
+        }
+        if (hasSensitiveHeader) {
+            return DirectUrlSafetyResult(isSafe = false, isShortLived = true, reason = "REQUIRES_SESSION_AUTH")
+        }
+        val uri = runCatching { URI(url) }.getOrNull()
+            ?: return DirectUrlSafetyResult(isSafe = false, isShortLived = false, reason = "MALFORMED_URL")
+        if (!uri.userInfo.isNullOrBlank()) {
+            return DirectUrlSafetyResult(isSafe = false, isShortLived = false, reason = "CONTAINS_USERINFO")
+        }
+
+        val query = uri.rawQuery.orEmpty()
+        var shortLived = false
+        if (query.isNotEmpty()) {
+            query.split('&').forEach { pair ->
+                val key = pair.substringBefore('=').lowercase()
+                if (key in blockedQueryKeys) {
+                    return DirectUrlSafetyResult(isSafe = false, isShortLived = true, reason = "CONTAINS_SENSITIVE_PARAM")
+                }
+                if (key in expiryQueryKeys) {
+                    shortLived = true
+                }
+            }
+        }
+        val host = uri.host?.lowercase().orEmpty()
+        if (host.contains("douyinvod.com") || host.contains("zjcdn.com") || host.contains("weibocdn.com")) {
+            shortLived = true
+        }
+        return DirectUrlSafetyResult(isSafe = true, isShortLived = shortLived)
+    }
 }
 
 @Serializable
@@ -267,19 +353,23 @@ enum class ExtractionNoticeCode {
     FALLBACK_SHARE_ENDPOINT_USED,
     WATERMARK_FREE_UNAVAILABLE,
     MULTI_VIDEO_POST_DETECTED,
-    SOME_FORMATS_UNPROBED
+    SOME_FORMATS_UNPROBED,
+    MASTER_STREAM_DISCOVERED,
+    PARTIAL_MOOV_PROBED
 }
 
 @Serializable
 data class ExtractionNotice(
     val code: ExtractionNoticeCode,
-    val message: String
+    val message: String,
+    val detailArg: String? = null
 )
 
 @Serializable
 data class MediaItem(
     val id: String,
     val platform: Platform,
+    val authContext: AuthContext = AuthContext.ANONYMOUS,
     val sourceUrl: String,
     val canonicalUrl: String,
     val title: String,
@@ -289,10 +379,18 @@ data class MediaItem(
     val coverUrl: String? = null,
     val durationMs: Long? = null,
     val createdAtEpochSec: Long? = null,
+    val originTotalBitrateBps: Long? = null,
     val formats: List<MediaFormat> = emptyList(),
     val notices: List<ExtractionNotice> = emptyList(),
     val extractedAtEpochMs: Long = System.currentTimeMillis()
 )
+
+@Serializable
+enum class SelectionStrategy {
+    HIGHEST_OVERALL,
+    HIGHEST_VIDEO_BITRATE,
+    HIGHEST_COMPATIBILITY
+}
 
 @Serializable
 enum class QualityPreference {

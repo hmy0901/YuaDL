@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,9 +22,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
@@ -38,6 +39,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -59,14 +61,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.hmy0901.yuadl.R
+import com.hmy0901.yuadl.core.model.AuthContext
+import com.hmy0901.yuadl.core.model.DynamicRange
+import com.hmy0901.yuadl.core.model.ExtractionNotice
+import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
 import com.hmy0901.yuadl.core.model.Platform
+import com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy
+import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.ui.HomeUiState
@@ -77,17 +86,32 @@ import com.hmy0901.yuadl.ui.components.UiFormatters
 @Composable
 fun HomeScreen(
     state: HomeUiState,
+    selectionStrategy: SelectionStrategy,
     isExpandedScreen: Boolean,
     onInputChange: (String) -> Unit,
     onParseClick: () -> Unit,
     onClearClick: () -> Unit,
+    onStrategyChange: (SelectionStrategy) -> Unit,
     onSelectFormat: (MediaItem, String) -> Unit,
     onDownloadItem: (MediaItem, MediaFormat?) -> Unit,
+    onDownloadCover: (MediaItem) -> Unit,
+    onDirectUrlCopied: (Boolean) -> Unit,
     onDownloadAll: () -> Unit,
     onConfirmDuplicateDownload: () -> Unit,
     onDismissDuplicate: () -> Unit
 ) {
     var pickerItem by remember { mutableStateOf<MediaItem?>(null) }
+    val clipboard = LocalClipboardManager.current
+
+    val copyDirectUrlSafely: (MediaFormat) -> Unit = { fmt ->
+        val safety = SafeDirectUrlPolicy.evaluate(fmt.videoUrl, fmt.httpHeaders)
+        if (safety.isSafe) {
+            clipboard.setText(AnnotatedString(fmt.videoUrl))
+            onDirectUrlCopied(true)
+        } else {
+            onDirectUrlCopied(false)
+        }
+    }
 
     if (isExpandedScreen) {
         // Two-pane tablet layout (Galaxy Tab S9 / large screens)
@@ -104,9 +128,11 @@ fun HomeScreen(
             ) {
                 InputPanel(
                     state = state,
+                    selectionStrategy = selectionStrategy,
                     onInputChange = onInputChange,
                     onParseClick = onParseClick,
-                    onClearClick = onClearClick
+                    onClearClick = onClearClick,
+                    onStrategyChange = onStrategyChange
                 )
             }
             Box(
@@ -118,6 +144,8 @@ fun HomeScreen(
                     state = state,
                     onOpenPicker = { pickerItem = it },
                     onDownloadItem = onDownloadItem,
+                    onDownloadCover = onDownloadCover,
+                    onCopyDirectUrl = copyDirectUrlSafely,
                     onDownloadAll = onDownloadAll
                 )
             }
@@ -132,9 +160,11 @@ fun HomeScreen(
             item {
                 InputPanel(
                     state = state,
+                    selectionStrategy = selectionStrategy,
                     onInputChange = onInputChange,
                     onParseClick = onParseClick,
-                    onClearClick = onClearClick
+                    onClearClick = onClearClick,
+                    onStrategyChange = onStrategyChange
                 )
             }
             if (state.parseErrors.isNotEmpty()) {
@@ -156,7 +186,9 @@ fun HomeScreen(
                         item = item,
                         selectedFormat = selectedFmt,
                         onChooseQuality = { pickerItem = item },
-                        onDownloadBest = { onDownloadItem(item, selectedFmt) }
+                        onDownloadBest = { onDownloadItem(item, selectedFmt) },
+                        onDownloadCover = { onDownloadCover(item) },
+                        onCopyDirectUrl = { selectedFmt?.let(copyDirectUrlSafely) }
                     )
                 }
             } else if (!state.isParsing && state.parseErrors.isEmpty()) {
@@ -166,20 +198,22 @@ fun HomeScreen(
     }
 
     pickerItem?.let { item ->
-        val selectedId = state.selectedFormatIds[MainViewModel.itemKey(item)] ?: item.formats.firstOrNull()?.id
+        val latestItem = state.parsedItems.firstOrNull { MainViewModel.itemKey(it) == MainViewModel.itemKey(item) } ?: item
+        val selectedId = state.selectedFormatIds[MainViewModel.itemKey(latestItem)] ?: latestItem.formats.firstOrNull()?.id
         ModalBottomSheet(onDismissRequest = { pickerItem = null }) {
             FormatPickerSheetContent(
-                item = item,
+                item = latestItem,
                 selectedFormatId = selectedId,
                 onSelect = { fmt ->
-                    onSelectFormat(item, fmt.id)
+                    onSelectFormat(latestItem, fmt.id)
                     pickerItem = null
                 },
                 onSelectAndDownload = { fmt ->
-                    onSelectFormat(item, fmt.id)
-                    onDownloadItem(item, fmt)
+                    onSelectFormat(latestItem, fmt.id)
+                    onDownloadItem(latestItem, fmt)
                     pickerItem = null
-                }
+                },
+                onCopyDirectUrl = copyDirectUrlSafely
             )
         }
     }
@@ -203,18 +237,21 @@ fun HomeScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InputPanel(
     state: HomeUiState,
+    selectionStrategy: SelectionStrategy,
     onInputChange: (String) -> Unit,
     onParseClick: () -> Unit,
-    onClearClick: () -> Unit
+    onClearClick: () -> Unit,
+    onStrategyChange: (SelectionStrategy) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
                 text = stringResource(R.string.home_input_label),
@@ -255,6 +292,27 @@ private fun InputPanel(
                     Text(stringResource(R.string.action_clear))
                 }
             }
+            Text(
+                text = stringResource(R.string.home_strategy_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(
+                    SelectionStrategy.HIGHEST_OVERALL to R.string.strategy_overall,
+                    SelectionStrategy.HIGHEST_VIDEO_BITRATE to R.string.strategy_video_bitrate,
+                    SelectionStrategy.HIGHEST_COMPATIBILITY to R.string.strategy_compatibility
+                ).forEach { (strategy, resId) ->
+                    FilterChip(
+                        selected = selectionStrategy == strategy,
+                        onClick = { onStrategyChange(strategy) },
+                        label = { Text(stringResource(resId)) }
+                    )
+                }
+            }
             Button(
                 onClick = onParseClick,
                 enabled = state.inputText.isNotBlank() && !state.isParsing,
@@ -286,6 +344,8 @@ private fun ResultsPanel(
     state: HomeUiState,
     onOpenPicker: (MediaItem) -> Unit,
     onDownloadItem: (MediaItem, MediaFormat?) -> Unit,
+    onDownloadCover: (MediaItem) -> Unit,
+    onCopyDirectUrl: (MediaFormat) -> Unit,
     onDownloadAll: () -> Unit
 ) {
     LazyColumn(
@@ -309,7 +369,9 @@ private fun ResultsPanel(
                     item = item,
                     selectedFormat = selectedFmt,
                     onChooseQuality = { onOpenPicker(item) },
-                    onDownloadBest = { onDownloadItem(item, selectedFmt) }
+                    onDownloadBest = { onDownloadItem(item, selectedFmt) },
+                    onDownloadCover = { onDownloadCover(item) },
+                    onCopyDirectUrl = { selectedFmt?.let(onCopyDirectUrl) }
                 )
             }
         } else if (!state.isParsing && state.parseErrors.isEmpty()) {
@@ -346,11 +408,11 @@ private fun MediaItemCard(
     item: MediaItem,
     selectedFormat: MediaFormat?,
     onChooseQuality: () -> Unit,
-    onDownloadBest: () -> Unit
+    onDownloadBest: () -> Unit,
+    onDownloadCover: () -> Unit,
+    onCopyDirectUrl: () -> Unit
 ) {
     val unknown = stringResource(R.string.meta_unknown)
-    val probedLabel = stringResource(R.string.meta_probed)
-    val declaredLabel = stringResource(R.string.meta_declared)
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -376,20 +438,31 @@ private fun MediaItemCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(6.dp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
+                        TintedPill(
                             text = when (item.platform) {
                                 Platform.DOUYIN -> stringResource(R.string.platform_douyin)
                                 Platform.WEIBO -> stringResource(R.string.platform_weibo)
                                 Platform.UNKNOWN -> stringResource(R.string.platform_unknown)
                             },
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                            isPrimary = false
                         )
+                        TintedPill(
+                            text = when (item.authContext) {
+                                AuthContext.ANONYMOUS -> stringResource(R.string.auth_anonymous)
+                                AuthContext.AUTHENTICATED -> stringResource(R.string.auth_authenticated)
+                            },
+                            isPrimary = item.authContext == AuthContext.ANONYMOUS
+                        )
+                        if (selectedFormat?.isMasterSource == true) {
+                            TintedPill(
+                                text = stringResource(R.string.meta_master_badge),
+                                isPrimary = true
+                            )
+                        }
                     }
                     Text(
                         text = item.title,
@@ -412,18 +485,36 @@ private fun MediaItemCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val resSrc = when (selectedFormat.resolutionSource) {
-                        ValueSource.PROBED -> probedLabel
-                        ValueSource.DECLARED -> declaredLabel
-                        ValueSource.UNKNOWN -> unknown
+                    val resSrc = valueSourceLabel(selectedFormat.resolutionSource)
+                    val resDisplay = if (selectedFormat.effectiveWidth != null && selectedFormat.effectiveHeight != null) {
+                        "${selectedFormat.resolutionText} ($resSrc)"
+                    } else {
+                        unknown
                     }
-                    MetaBadge("${selectedFormat.resolutionText} ($resSrc)")
+                    MetaBadge(resDisplay)
                     MetaBadge(UiFormatters.formatFps(selectedFormat.effectiveFps, unknown))
-                    MetaBadge(selectedFormat.effectiveVideoCodec.displayName)
-                    if (selectedFormat.effectiveDynamicRange.name != "UNKNOWN") {
-                        MetaBadge(selectedFormat.effectiveDynamicRange.name)
+                    MetaBadge(
+                        if (selectedFormat.effectiveVideoCodec.name == "UNKNOWN") unknown
+                        else selectedFormat.effectiveVideoCodec.displayName
+                    )
+                    selectedFormat.effectiveVideoBitDepth?.takeIf { it >= 10 }?.let { depth ->
+                        MetaBadge(stringResource(R.string.meta_bit_depth, depth))
                     }
-                    MetaBadge(UiFormatters.formatBitrate(selectedFormat.effectiveTotalBitrateBps, unknown))
+                    dynamicRangeLabel(selectedFormat.effectiveDynamicRange)?.let { dr ->
+                        MetaBadge(dr)
+                    }
+                    // Strictly separate verified video bitrate vs container total bitrate
+                    val brText = if (selectedFormat.effectiveVideoBitrateBps != null) {
+                        val vSrc = valueSourceLabel(selectedFormat.videoBitrateSource)
+                        "${stringResource(R.string.meta_video_bitrate)} ${UiFormatters.formatBitrate(selectedFormat.effectiveVideoBitrateBps, unknown)} ($vSrc)"
+                    } else {
+                        val tSrc = valueSourceLabel(selectedFormat.bitrateSource)
+                        "${stringResource(R.string.meta_bitrate)} ${UiFormatters.formatBitrate(selectedFormat.effectiveTotalBitrateBps, unknown)} ($tSrc)"
+                    }
+                    MetaBadge(brText)
+                    selectedFormat.effectiveAudioBitrateBps?.let { abr ->
+                        MetaBadge("${selectedFormat.effectiveAudioCodec.displayName} ${UiFormatters.formatBitrate(abr, unknown)}")
+                    }
                     MetaBadge(UiFormatters.formatFileSize(selectedFormat.effectiveFileSizeBytes, unknown))
                     MetaBadge(
                         when (selectedFormat.watermarkStatus) {
@@ -433,6 +524,17 @@ private fun MediaItemCard(
                         }
                     )
                 }
+            }
+
+            if (item.originTotalBitrateBps != null) {
+                Text(
+                    text = stringResource(
+                        R.string.meta_origin_bitrate,
+                        UiFormatters.formatBitrate(item.originTotalBitrateBps, unknown)
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             item.notices.forEach { notice ->
@@ -447,7 +549,7 @@ private fun MediaItemCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text(text = notice.message, style = MaterialTheme.typography.bodySmall)
+                        Text(text = localizeNotice(notice), style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -474,7 +576,42 @@ private fun MediaItemCard(
                     Text(stringResource(R.string.action_download_best))
                 }
             }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                if (!item.coverUrl.isNullOrBlank()) {
+                    TextButton(onClick = onDownloadCover) {
+                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_download_cover))
+                    }
+                }
+                if (selectedFormat != null) {
+                    TextButton(onClick = onCopyDirectUrl) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_copy_direct_url))
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun TintedPill(text: String, isPrimary: Boolean) {
+    Surface(
+        color = if (isPrimary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(6.dp)
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isPrimary) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
+        )
     }
 }
 
@@ -493,15 +630,50 @@ private fun MetaBadge(text: String) {
 }
 
 @Composable
+private fun valueSourceLabel(source: ValueSource): String = when (source) {
+    ValueSource.PROBED -> stringResource(R.string.meta_probed)
+    ValueSource.DECLARED -> stringResource(R.string.meta_declared)
+    ValueSource.ESTIMATED -> stringResource(R.string.meta_estimated)
+    ValueSource.UNKNOWN -> stringResource(R.string.meta_unknown)
+}
+
+private fun dynamicRangeLabel(dr: DynamicRange): String? = when (dr) {
+    DynamicRange.SDR -> "SDR"
+    DynamicRange.HDR10 -> "HDR10"
+    DynamicRange.HLG -> "HLG"
+    DynamicRange.DOLBY_VISION -> "Dolby Vision"
+    DynamicRange.HDR_GENERIC -> "HDR"
+    DynamicRange.UNKNOWN -> null
+}
+
+@Composable
+private fun localizeNotice(notice: ExtractionNotice): String = when (notice.code) {
+    ExtractionNoticeCode.MASTER_STREAM_DISCOVERED -> {
+        if (!notice.detailArg.isNullOrBlank()) {
+            stringResource(R.string.notice_master_discovered, notice.detailArg!!)
+        } else {
+            stringResource(R.string.notice_master_discovered_generic)
+        }
+    }
+    ExtractionNoticeCode.LOGIN_MAY_UNLOCK_HIGHER_QUALITY -> stringResource(R.string.notice_login_may_unlock)
+    ExtractionNoticeCode.FALLBACK_SHARE_ENDPOINT_USED -> stringResource(R.string.notice_fallback_share_used)
+    ExtractionNoticeCode.WATERMARK_FREE_UNAVAILABLE -> stringResource(R.string.notice_watermark_free_unavailable)
+    ExtractionNoticeCode.MULTI_VIDEO_POST_DETECTED ->
+        stringResource(R.string.notice_multi_video_detected, notice.detailArg ?: "2+")
+    ExtractionNoticeCode.SOME_FORMATS_UNPROBED -> stringResource(R.string.notice_some_unprobed)
+    ExtractionNoticeCode.PARTIAL_MOOV_PROBED -> stringResource(R.string.notice_partial_moov)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun FormatPickerSheetContent(
     item: MediaItem,
     selectedFormatId: String?,
     onSelect: (MediaFormat) -> Unit,
-    onSelectAndDownload: (MediaFormat) -> Unit
+    onSelectAndDownload: (MediaFormat) -> Unit,
+    onCopyDirectUrl: (MediaFormat) -> Unit
 ) {
     val unknown = stringResource(R.string.meta_unknown)
-    val probedLabel = stringResource(R.string.meta_probed)
-    val declaredLabel = stringResource(R.string.meta_declared)
 
     Column(
         modifier = Modifier
@@ -541,13 +713,16 @@ private fun FormatPickerSheetContent(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Icon(Icons.Default.HighQuality, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Text(
                                     text = fmt.formatLabel,
                                     style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (fmt.isRecommended) {
@@ -558,22 +733,36 @@ private fun FormatPickerSheetContent(
                                 )
                             }
                         }
-                        val srcTag = when (fmt.resolutionSource) {
-                            ValueSource.PROBED -> probedLabel
-                            ValueSource.DECLARED -> declaredLabel
-                            ValueSource.UNKNOWN -> unknown
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (fmt.isMasterSource) {
+                                TintedPill(stringResource(R.string.meta_master_badge), isPrimary = true)
+                            }
+                            fmt.effectiveVideoBitDepth?.takeIf { it >= 10 }?.let { depth ->
+                                TintedPill(stringResource(R.string.meta_bit_depth, depth), isPrimary = false)
+                            }
                         }
+                        val resSrc = valueSourceLabel(fmt.resolutionSource)
+                        val resText = if (fmt.effectiveWidth != null && fmt.effectiveHeight != null) {
+                            "${fmt.resolutionText} ($resSrc)"
+                        } else unknown
+                        val vCodecText = if (fmt.effectiveVideoCodec.name == "UNKNOWN") unknown else fmt.effectiveVideoCodec.displayName
+                        val aCodecText = if (fmt.effectiveAudioCodec.name == "UNKNOWN") unknown else fmt.effectiveAudioCodec.displayName
                         Text(
-                            text = "${stringResource(R.string.meta_resolution)}: ${fmt.resolutionText} ($srcTag) · ${UiFormatters.formatFps(fmt.effectiveFps, unknown)} · ${fmt.effectiveVideoCodec.displayName} / ${fmt.effectiveAudioCodec.displayName}",
+                            text = "${stringResource(R.string.meta_resolution)}: $resText · ${UiFormatters.formatFps(fmt.effectiveFps, unknown)} · $vCodecText / $aCodecText",
                             style = MaterialTheme.typography.bodySmall
                         )
+                        val vBrSrc = valueSourceLabel(fmt.videoBitrateSource)
+                        val tBrSrc = valueSourceLabel(fmt.bitrateSource)
                         Text(
-                            text = "${stringResource(R.string.meta_bitrate)}: ${UiFormatters.formatBitrate(fmt.effectiveTotalBitrateBps, unknown)} (V: ${UiFormatters.formatBitrate(fmt.effectiveVideoBitrateBps, unknown)} / A: ${UiFormatters.formatBitrate(fmt.effectiveAudioBitrateBps, unknown)})",
+                            text = "${stringResource(R.string.meta_video_bitrate)}: ${UiFormatters.formatBitrate(fmt.effectiveVideoBitrateBps, unknown)} ($vBrSrc) · " +
+                                "${stringResource(R.string.meta_audio_bitrate)}: ${UiFormatters.formatBitrate(fmt.effectiveAudioBitrateBps, unknown)} · " +
+                                "${stringResource(R.string.meta_bitrate)}: ${UiFormatters.formatBitrate(fmt.effectiveTotalBitrateBps, unknown)} ($tBrSrc)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        val drText = dynamicRangeLabel(fmt.effectiveDynamicRange) ?: unknown
                         Text(
-                            text = "${stringResource(R.string.meta_hdr)}: ${fmt.effectiveDynamicRange.name} · ${fmt.effectiveContainer ?: unknown} · ${stringResource(R.string.meta_size)}: ${UiFormatters.formatFileSize(fmt.effectiveFileSizeBytes, unknown)} · ${
+                            text = "${stringResource(R.string.meta_hdr)}: $drText · ${fmt.effectiveContainer ?: unknown} · ${stringResource(R.string.meta_size)}: ${UiFormatters.formatFileSize(fmt.effectiveFileSizeBytes, unknown)} · ${
                                 when (fmt.watermarkStatus) {
                                     WatermarkStatus.NO_WATERMARK -> stringResource(R.string.meta_no_watermark)
                                     WatermarkStatus.HAS_WATERMARK -> stringResource(R.string.meta_has_watermark)
@@ -585,12 +774,17 @@ private fun FormatPickerSheetContent(
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
                         ) {
+                            TextButton(onClick = { onCopyDirectUrl(fmt) }) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.action_copy_direct_url))
+                            }
                             TextButton(onClick = { onSelectAndDownload(fmt) }) {
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.nav_downloads))
+                                Text(stringResource(R.string.action_download_this))
                             }
                         }
                     }

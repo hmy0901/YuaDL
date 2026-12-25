@@ -2,7 +2,7 @@
 
 ## 1. Design Principles
 
-1. **Engine-First Quality**: Direct platform CDN downloads with zero re-encoding, zero upscaling, zero frame interpolation, and honest separation of **Probed (實測)** vs **Declared (宣告)** stream metadata.
+1. **Engine-First Quality (Anonymous by Default)**: Direct platform CDN downloads with zero re-encoding, zero upscaling, zero frame interpolation, and honest separation of **Probed (`實測`)**, **Declared (`宣告`)**, **Estimated (`估算`)**, and **Unknown (`未知`)** metadata. Works anonymously by default while retaining optional local-encrypted user login.
 2. **Clean Multi-Module Isolation**: All extraction, format ranking, ISO BMFF media inspection, streaming downloads, and update verification logic live in pure Kotlin/JVM Gradle modules so they can be unit-tested and live-verified independently of Android UI.
 3. **Lightweight Native Android Implementation**: No WebView UI shell, no third-party parsing backend, and no bloated FFmpeg binary bundled in the APK. Stream-copy remuxing uses Android's built-in `MediaExtractor` + `MediaMuxer` (API 31+), and remote/local inspection combines a pure-Kotlin ISO BMFF box parser (`Mp4HeaderParser`) with Android's `MediaExtractor` + `MediaMetadataRetriever`.
 4. **Android 12–17 Compliance**: Mandatory Edge-to-Edge (`enableEdgeToEdge` + `WindowInsets.safeDrawing`), unrestricted large-screen resizability (`sw >= 600dp` adaptive `NavigationRail` + two-pane UI for tablets like Galaxy Tab S9), and `dataSync` Foreground Service with `onTimeout` graceful handoff to `WorkManager`.
@@ -11,17 +11,17 @@
 
 ```mermaid
 flowchart TD
-    app[":app (Compose M3 UI, Services, MediaStore/SAF, PackageInstaller)"]
+    app[":app (Compose M3 UI, Services, MediaStore/SAF, Cover Export, PackageInstaller)"]
     douyin[":extractor:douyin (DouyinExtractor)"]
     weibo[":extractor:weibo (WeiboExtractor)"]
-    selector[":core:selector (MediaFormatSelector)"]
-    downloader[":core:downloader (DownloadEngine)"]
+    selector[":core:selector (MediaFormatSelector — 3 Strategies)"]
+    downloader[":core:downloader (DownloadEngine + QualityMismatch Guard)"]
     media[":core:media (MediaInspector, Mp4HeaderParser, LosslessStreamMuxer)"]
-    updater[":core:updater (UpdateManager, SemVer)"]
+    updater[":core:updater (UpdateManager, SemVer, Cross-Host Auth Strip)"]
     security[":core:security (AndroidKeystoreVault)"]
-    database[":core:database (Room DB + Schemas)"]
+    database[":core:database (Room DB v1 + Exported Schemas)"]
     network[":core:network (OkHttp, ShareTextUrlExtractor, RedirectResolver)"]
-    model[":core:model (MediaItem, MediaFormat, Probed/Declared Metadata)"]
+    model[":core:model (MediaItem, MediaFormat, SafeDirectUrlPolicy)"]
 
     app --> douyin
     app --> weibo
@@ -58,35 +58,46 @@ flowchart TD
     network --> model
 ```
 
-## 3. Core Engines & Data Flow
+## 3. Core Engines & Data Flow (`v0.1.0-beta.2`)
 
 ### 3.1 `DouyinExtractor` (`:extractor:douyin`)
-- Supports full URLs (`douyin.com/video/...`, `iesdouyin.com/share/video/...`, `modal_id=...`), short URLs (`v.douyin.com/...`), and raw share text. Explicitly rejects TikTok URLs in Phase 1.
-- **Authenticated path (optional user login)**: Calls `https://www.douyin.com/aweme/v1/web/aweme/detail/` with user's Keystore-encrypted session cookies to extract all `video.bit_rate[]` tiers (including HEVC/H.265, 60fps, HDR, 2K/4K when provided by Douyin), filtering out width=0 audio-only entries.
-- **Public share fallback**: Parses `window._ROUTER_DATA` from `iesdouyin.com/share/video/{id}/`, resolves watermark-free `aweme/v1/play/` 302 redirects (`ratio=1080p` and `ratio=720p`), deduplicates identical CDN asset paths, and runs **remote HTTP Range `moov` header probing** via `MediaInspector`. This detects and defeats Douyin's silent `ratio=1080p -> 576p` server-side downgrade by measuring real resolution, codec, FPS, and bitrate before download.
+- Supports full URLs (`douyin.com/video/...`, `iesdouyin.com/share/video/...`, `m.douyin.com/share/video/...`, `modal_id=...`), short URLs (`v.douyin.com/...`), raw 15–22 digit IDs, and raw share text. Explicitly rejects TikTok URLs.
+- **Anonymous High-Quality Discovery (Default, `AuthContext.ANONYMOUS`)**:
+  - Fetches `window._ROUTER_DATA` from `www.iesdouyin.com/share/video/{id}/` with automatic fallback to `m.douyin.com/share/video/{id}/` whenever `iesdouyin.com` returns an empty shell without `_ROUTER_DATA`.
+  - Resolves all public watermark-free `/aweme/v1/play/?video_id={uri}&ratio={ratio}&line=0` candidates in parallel across `default`, `1080p`, `720p`, `540p`, and `4k` using lightweight `Range: bytes=0-0` redirect resolution (discarding HTTP 4xx/5xx ratios without triggering full-stream downloads).
+  - **`ratio=default` Master Bucket (`/tos-cn-v-`)**: Unlocks Douyin's unauthenticated high-quality master streams — verified live up to **4K UHD (`3840×2160` / `2160×3840`) 10-bit HEVC**, **2K QHD (`1440×2560`) 60fps 10-bit HEVC (32.64 Mbps)**, and **1080p 60fps HEVC/H.264** — marked `isMasterSource = true`.
+  - Deduplicates strictly by verified CDN object path (`normalizeAssetKey`), merging identical mirrors into `backupUrls` while **preserving distinct same-resolution encodes** (e.g., 1080p60 HEVC vs 1080p30 H.264).
+  - Probes every unique CDN object via `MediaInspector.probeRemoteMp4`, defeating Douyin's silent `ratio=1080p -> 576p` downgrade.
+- **Authenticated Path (Optional User Sign-In, `AuthContext.AUTHENTICATED`)**:
+  - Calls `/aweme/v1/web/aweme/detail/` with Keystore-encrypted session cookies to parse `video.bit_rate[]` (incl. `video_extra`, `HDR_type`, `HDR_bit`, filtering `width=0` audio-only tracks) and merges any distinct `ratio=default` master stream not already listed.
 
 ### 3.2 `WeiboExtractor` (`:extractor:weibo`)
 - Supports `weibo.com/<uid>/<mblogid>`, `m.weibo.cn/status|detail/<id>`, `weibo.com/tv/show/<oid>`, `video.weibo.com/show?fid=<oid>`, `layerid=...`, `t.cn` short links, and multi-video `mix_media_info` posts.
-- Uses user-supplied Weibo cookies when signed in; otherwise obtains standard guest visitor cookies via `passport.weibo.com/visitor/genvisitor` and `visitor?a=incarnate` (with URL-encoded `tid`).
-- Resolves `oid` (`1034:...`) -> `mid` via `weibo.com/tv/api/component`, then fetches `weibo.com/ajax/statuses/show`.
-- Filters out non-video `playback_list` entries (`type != 1`, `scrubber_hd` JPEG storyboards, SRT subtitles), treats Weibo `bitrate` accurately in **bps** (fixing the 1000x unit bug in `yt-dlp`), detects `watermark == "none"` and `color_transfer` / `origin_video_dr`, and probes the top stream via HTTP Range.
+- Uses user cookies if signed in (`AuthContext.AUTHENTICATED`), or bootstraps standard guest visitor cookies via `passport.weibo.com/visitor/genvisitor` + `visitor?a=incarnate` (`AuthContext.ANONYMOUS`).
+- Queries `weibo.com/ajax/statuses/show?id=<id>&locale=zh-CN&isGetLongText=true`, merges `playback_list`, top-level `media_info` extra keys (`mp4_4k_mp4`, `hevc_mp4_hd`, etc.), `media_info.urls`, and falls back to `/tv/api/component` (`Component_Play_Playinfo.urls`) on legacy posts without `playback_list`.
+- Filters out non-video tracks (`type != 1`, `scrubber_hd`, SRT subtitles), parses bitrate strictly in **bps**, records creator upload `origin_total_bitrate` separately as non-downloadable reference metadata, upgrades cover URLs to `/large/`, parses CDN `?Expires=` timestamps, deduplicates only identical CDN object paths/templates, and probes top streams via bounded HTTP Range.
 
 ### 3.3 `MediaInspector` (`:core:media` + `AndroidMediaInspector`)
-- **Pure-Kotlin `Mp4HeaderParser`**: Walks ISO BMFF boxes (`ftyp`, `moov`, `mvhd`, `trak`, `tkhd`, `mdhd`, `hdlr`, `stsd`, `colr`, `dvcC`/`dvvC`, `btrt`, `esds`, `stts`, `stsz`, `mdat`) over either a partial HTTP `Range` response (128 KB–2 MB) or a completed local file. Computes real resolution (accounting for `tkhd` rotation matrix), FPS, codec, HDR10/HLG/Dolby Vision, video/audio/total bitrates, and container integrity.
-- **`AndroidMediaInspector`**: Augments box-level checks with Android `MediaExtractor` (bitstream SPS/VUI color transfer & readable sample verification) and `MediaMetadataRetriever`.
+- **Pure-Kotlin `Mp4HeaderParser`**:
+  - Walks ISO BMFF boxes (`ftyp`, `moov`, `mvhd`, `trak`, `tkhd`, `mdhd`, `hdlr`, `stsd`, `hvcC`, `avcC`, `av1C`, `colr`, `dvcC`/`dvvC`, `btrt`, `esds`, `stts`, `stsz`, `mdat`) over either bounded HTTP `Range` slices or completed local files.
+  - **Front & Tail `moov` Support**: Starts with a low-bandwidth **64 KB** Range request; if `moov` sits after a multi-gigabyte `mdat` (standard for Douyin `/tos-cn-v-` masters, including >3 GB 4K files), jumps directly to `mdat.offset + mdat.size` and fetches up to 2 MB with ETag/size consistency verification and concurrency capped at `Semaphore(4)`.
+  - Gracefully descends into truncated container boxes (`moov`/`trak`/`mdia`/`minf`/`stbl`) when a `moov` atom exceeds the bounded window, marking `isPartialHeaderProbe = true` and `totalBitrateIsEstimated = true` without ever confusing container bitrate with video-only bitrate.
+  - Extracts 8/10/12-bit video depth from ISO/IEC 14496-15 `hvcC` (`bitDepthLumaMinus8`), `avcC`, and `av1C`.
+- **`AndroidMediaInspector`**: Augments box-level inspection on Android with `MediaExtractor` and `MediaMetadataRetriever`.
 
 ### 3.4 `MediaFormatSelector` (`:core:selector`)
-- Scores candidates across watermark-free status, resolution (short-edge tier + pixel count), frame rate, HDR dynamic range, **codec-normalized effective bitrate** (weighting AV1 `1.55x`, HEVC `1.35x`, VP9 `1.25x`, H.264 `1.0x` instead of comparing raw bitrates across codecs), audio bitrate, and probed confidence.
-- Honors user target caps (`BEST`, `4K`, `2K`, `1080p`, `720p`, `DATA_SAVER`), codec preference, and manual override.
+Supports three explicit strategies across both Douyin and Weibo:
+1. **`HIGHEST_OVERALL`** *(default)*: Multi-factor score combining watermark-free priority, resolution tier + pixels, FPS, HDR dynamic range, 10-bit depth bonus, **codec-normalized effective bitrate** (AV1 `1.55x`, HEVC `1.35x`, VP9 `1.25x`, H.264 `1.0x`), audio bitrate, and probed confidence.
+2. **`HIGHEST_VIDEO_BITRATE`**: Prioritizes verified probed video-only bitrate (`videoBitrateBps`), degrading gracefully when only total/declared/unknown bitrate exists.
+3. **`HIGHEST_COMPATIBILITY`**: Selects the highest-quality existing 8-bit SDR H.264 + AAC MP4 stream without transcoding.
 
-### 3.5 `DownloadEngine` (`:core:downloader` + `DownloadOrchestrator`)
-- Streams chunks (128 KB buffer, 64-bit offsets supporting >4 GB files) to `.yuadl.part` without loading media into RAM.
-- Resumes via HTTP `Range: bytes=<offset>-` on HTTP `206 Partial Content` (even when CDNs omit `Accept-Ranges`, as observed on Weibo CDN), and cleanly restarts on HTTP `200 OK` without corruption.
-- Enforces configurable concurrency (`1..6`), exponential retry backoff, backup CDN URL failover, disk space buffer (64 MB safety margin), and Wi-Fi-only restriction with `WorkManager` recovery.
-- For separate A/V streams, remuxes via `AndroidLosslessMuxer` (`MediaExtractor` + `MediaMuxer` stream copy) and **preserves temporary track files** on mux failure for retry.
-- Verifies final file integrity before atomically publishing to `MediaStore` (`IS_PENDING = 1 -> 0`, `Movies/YuaDL`) or user-chosen SAF tree directory.
+### 3.5 `DownloadEngine`, `StorageExporter` & Safety Policies
+- **Streaming & Resume**: 128 KB streaming buffer with 64-bit offsets (>4 GB safe), HTTP 206 resume even when `Accept-Ranges` is absent, backup CDN failover, concurrency `1..6`, disk-space guard (64 MB buffer), Wi-Fi-only guard, and Android 12–17 compliant `dataSync` Foreground Service + `WorkManager` handoff.
+- **Download-Time Quality Mismatch Guard**: After downloading and verifying container integrity, `DownloadEngine.detectQualityMismatch` compares verified resolution against the selected format; if the CDN served a downgraded resolution, returns `DownloadResult.QualityMismatchDetected` (preserving the file for user inspection instead of silently passing).
+- **Video & Original Cover Export**: Exports verified videos atomically (`IS_PENDING = 1 -> 0`) to `MediaStore` (`Movies/YuaDL`) or SAF, and original cover images to `Pictures/YuaDL` or SAF.
+- **`SafeDirectUrlPolicy`**: Audits URLs and request headers before allowing "Copy Direct Link", blocking any URL carrying cookies, auth headers, tokens, PATs, or user identifiers, and warning users that CDN links are short-lived.
 
-### 3.6 Security, Persistence & Updates
-- **`AndroidKeystoreVault` (`:core:security`)**: Hardware-backed Android Keystore AES-256-GCM key (`yuadl_master_aes_gcm_v1`) with unique 12-byte random IV per entry, protecting optional Douyin/Weibo cookies and optional minimal read-only GitHub PAT.
-- **`YuaDatabase` (`:core:database`)**: Room database (`version = 1`, `exportSchema = true`, explicit `ALL_MIGRATIONS` without destructive fallback) preserving active queue and history across app upgrades.
-- **`UpdateManager` + `AndroidApkInstaller` (`:core:updater` + `:app`)**: Checks GitHub Releases API, enforces Stable vs Beta channel filtering, strictly compares SemVer + monotonic `versionCode` (no downgrade when switching Beta -> Stable), verifies SHA-256 checksum, Package ID, and signing certificate consistency against the installed APK, then invokes Android `PackageInstaller` for system-confirmed installation.
+### 3.6 Security, Persistence & Private GitHub Updates
+- **`AndroidKeystoreVault` (`:core:security`)**: Hardware-backed Android Keystore AES-256-GCM encryption for optional Douyin/Weibo cookies and optional minimal read-only GitHub PAT.
+- **`YuaDatabase` (`:core:database`)**: Room schema **v1** preserved unchanged from `v0.1.0-beta.1` (`exportSchema = true`, no destructive fallback) so Beta.1 → Beta.2 in-place upgrades retain all history and tasks seamlessly.
+- **`UpdateManager` + `AndroidApkInstaller` (`:core:updater` + `:app`)**: Uses a dedicated `noRedirectClient` on authenticated GitHub Releases asset requests (`executeAssetRequestSafely`) to **strip `Authorization` before following any cross-origin redirect** (`api.github.com` → `release-assets.githubusercontent.com`), verifies mandatory SHA-256, Package ID, monotonic `versionCode`, and APK signing certificate consistency, and invokes Android `PackageInstaller`.

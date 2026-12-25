@@ -9,8 +9,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -76,6 +78,7 @@ sealed class UpdateDownloadResult {
  * - Stable (formal releases only) & Beta (stable + prereleases) channels
  * - Strict SemVer + monotonic versionCode comparison (never downgrades when switching Beta -> Stable)
  * - Private repository access via user-supplied minimal read-only PAT (stored encrypted; NEVER hardcoded)
+ * - Explicit cross-host redirect handling that NEVER forwards Authorization headers to redirected asset CDN hosts
  * - Streaming APK download with progress callback and mandatory SHA-256 verification
  */
 class UpdateManager(
@@ -83,9 +86,11 @@ class UpdateManager(
     private val repo: String = "YuaDL",
     private val httpClient: OkHttpClient = YuaHttpClientFactory.createDefaultClient(),
     private val authProvider: UpdateAuthProvider = InMemoryUpdateAuthProvider(),
-    private val apiBaseUrl: String = "https://api.github.com"
+    private val apiBaseUrl: String = "https://api.github.com",
+    private val noRedirectClient: OkHttpClient = YuaHttpClientFactory.createNoRedirectClient(httpClient)
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val apiOrigin = apiBaseUrl.toHttpUrlOrNull()
 
     suspend fun checkForUpdate(
         currentVersionName: String,
@@ -112,9 +117,9 @@ class UpdateManager(
                 when (resp.code) {
                     401, 403, 404 -> {
                         val hint = if (token.isNullOrBlank()) {
-                            "Repository is private or requires authentication (HTTP ${resp.code}). Provide a minimal read-only GitHub token in Settings or update manually via APK."
+                            "PRIVATE_REPO_NO_TOKEN:${resp.code}"
                         } else {
-                            "Configured GitHub token lacks read access to releases or expired (HTTP ${resp.code})."
+                            "PRIVATE_REPO_INVALID_TOKEN:${resp.code}"
                         }
                         return@withContext UpdateCheckResult.PrivateRepoAuthRequired(hint)
                     }
@@ -211,18 +216,14 @@ class UpdateManager(
         } else {
             release.apkAsset.browserDownloadUrl
         }
-
-        val reqBuilder = Request.Builder()
-            .url(downloadUrl)
-            .header("User-Agent", "YuaDL-Updater")
-            .get()
-        if (!token.isNullOrBlank() && downloadUrl == release.apkAsset.url) {
-            reqBuilder.header("Authorization", "Bearer $token")
-            reqBuilder.header("Accept", "application/octet-stream")
-        }
+        val useApiAuth = !token.isNullOrBlank() && downloadUrl == release.apkAsset.url
 
         try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeAssetRequestSafely(
+                url = downloadUrl,
+                token = if (useApiAuth) token else null,
+                acceptOctetStream = useApiAuth
+            ).use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext UpdateDownloadResult.Failed("APK download failed with HTTP ${resp.code}")
                 }
@@ -275,17 +276,67 @@ class UpdateManager(
     ): String? {
         val url = if (!token.isNullOrBlank() && asset.url.isNotBlank()) asset.url else asset.browserDownloadUrl
         if (url.isBlank()) return null
-        val reqBuilder = Request.Builder().url(url).header("User-Agent", "YuaDL-Updater").get()
-        if (!token.isNullOrBlank() && url == asset.url) {
-            reqBuilder.header("Authorization", "Bearer $token")
-            reqBuilder.header("Accept", "application/octet-stream")
-        }
+        val useApiAuth = !token.isNullOrBlank() && url == asset.url
         return runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeAssetRequestSafely(
+                url = url,
+                token = if (useApiAuth) token else null,
+                acceptOctetStream = useApiAuth
+            ).use { resp ->
                 if (!resp.isSuccessful) return null
                 extractSha256FromText(resp.body?.string().orEmpty(), apkName)
             }
         }.getOrNull()
+    }
+
+    /**
+     * Executes a GitHub release asset request using a no-redirect client on the authenticated hop,
+     * explicitly stripping `Authorization` before following any cross-origin redirect
+     * (e.g., `api.github.com` -> `release-assets.githubusercontent.com`).
+     */
+    internal fun executeAssetRequestSafely(
+        url: String,
+        token: String?,
+        acceptOctetStream: Boolean,
+        maxRedirects: Int = 5
+    ): Response {
+        var currentUrl = url
+        var hop = 0
+        while (hop <= maxRedirects) {
+            val parsedUrl = currentUrl.toHttpUrlOrNull()
+                ?: throw IOException("Invalid asset download URL: $currentUrl")
+            val isSameApiOrigin = apiOrigin != null &&
+                parsedUrl.scheme == apiOrigin.scheme &&
+                parsedUrl.host.equals(apiOrigin.host, ignoreCase = true) &&
+                parsedUrl.port == apiOrigin.port
+
+            val reqBuilder = Request.Builder()
+                .url(parsedUrl)
+                .header("User-Agent", "YuaDL-Updater")
+                .get()
+            if (!token.isNullOrBlank() && isSameApiOrigin) {
+                reqBuilder.header("Authorization", "Bearer $token")
+                if (acceptOctetStream) {
+                    reqBuilder.header("Accept", "application/octet-stream")
+                }
+            }
+
+            val resp = noRedirectClient.newCall(reqBuilder.build()).execute()
+            if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                val location = resp.header("Location")
+                resp.close()
+                if (location.isNullOrBlank()) {
+                    throw IOException("Redirect HTTP ${resp.code} missing Location header")
+                }
+                val resolved = parsedUrl.resolve(location)
+                    ?: throw IOException("Invalid redirect Location: $location")
+                currentUrl = resolved.toString()
+                hop++
+                continue
+            }
+            return resp
+        }
+        throw IOException("Too many redirects ($maxRedirects) downloading GitHub release asset")
     }
 
     companion object {

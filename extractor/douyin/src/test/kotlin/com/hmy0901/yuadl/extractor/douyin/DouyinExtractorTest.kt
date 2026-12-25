@@ -154,6 +154,7 @@ class DouyinExtractorTest {
                 enableRemoteHeaderProbe = true,
                 webDetailBaseUrl = base,
                 sharePageBaseUrl = base,
+                fallbackSharePageBaseUrl = base,
                 playApiBaseUrl = base
             )
             val result = extractor.extract("https://www.douyin.com/video/6963263655114722595")
@@ -171,25 +172,120 @@ class DouyinExtractorTest {
     }
 
     @Test
-    fun liveDouyinExtractionFiveVideos() = runBlocking {
+    fun fallsBackToMDouyinAndDiscoversAnonymous4kMasterViaRatioDefault() = runBlocking {
+        val primaryServer = MockWebServer()
+        val fallbackServer = MockWebServer()
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                // Simulate iesdouyin returning 2.4KB empty shell without _ROUTER_DATA
+                return MockResponse().setResponseCode(200).setBody("<html><body>empty shell</body></html>")
+            }
+        }
+        primaryServer.start()
+
+        lateinit var fbBase: String
+        fallbackServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/share/video/7371419627584326947") -> {
+                        val html = """
+                            <html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"desc":"Anonymous 4K Master","author":{"nickname":"Creator4K","uid":"42"},"video":{"width":2160,"height":3840,"duration":6500,"origin_cover":{"url_list":["https://cdn.example/cover.jpeg"]},"play_addr":{"uri":"v_master_id","url_list":["$fbBase/aweme/v1/playwm/?video_id=v_master_id&ratio=720p&line=0"]}}}]}}}}</script></html>
+                        """.trimIndent()
+                        MockResponse().setResponseCode(200).setBody(html)
+                    }
+                    path.contains("ratio=default") -> MockResponse().setResponseCode(302).addHeader("Location", "$fbBase/video/tos/cn/tos-cn-v-0015c800/master4k?x-expires=1798300000")
+                    path.contains("ratio=1080p") -> MockResponse().setResponseCode(302).addHeader("Location", "$fbBase/video/tos/cn/tos-cn-ve-15/trans1080?x-expires=1798300000")
+                    path.contains("ratio=720p") -> MockResponse().setResponseCode(302).addHeader("Location", "$fbBase/video/tos/cn/tos-cn-ve-15/trans720?x-expires=1798300000")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        fallbackServer.start()
+        fbBase = fallbackServer.url("").toString().trimEnd('/')
+
+        val fakeInspector = object : MediaInspector {
+            override suspend fun probeRemoteMp4(url: String, headers: Map<String, String>, maxMoovFetchBytes: Long): ProbedMediaMetadata? {
+                return when {
+                    url.contains("master4k") -> ProbedMediaMetadata(
+                        width = 2160, height = 3840, fps = 30.0,
+                        videoCodec = VideoCodec.HEVC, videoBitDepth = 10,
+                        videoBitrateBps = 6_590_000L, totalBitrateBps = 6_720_000L,
+                        durationMs = 6500L, fileSizeBytes = 5_600_000L
+                    )
+                    url.contains("trans1080") -> ProbedMediaMetadata(
+                        width = 1080, height = 1920, fps = 30.0,
+                        videoCodec = VideoCodec.H264,
+                        videoBitrateBps = 540_000L, totalBitrateBps = 600_000L,
+                        durationMs = 6500L, fileSizeBytes = 500_000L
+                    )
+                    else -> ProbedMediaMetadata(
+                        width = 720, height = 1280, fps = 30.0,
+                        videoCodec = VideoCodec.H264,
+                        videoBitrateBps = 450_000L, totalBitrateBps = 510_000L,
+                        durationMs = 6500L, fileSizeBytes = 450_000L
+                    )
+                }
+            }
+            override suspend fun inspectLocalFile(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
+        }
+
+        try {
+            val extractor = DouyinExtractor(
+                mediaInspector = fakeInspector,
+                enableRemoteHeaderProbe = true,
+                webDetailBaseUrl = fbBase,
+                sharePageBaseUrl = primaryServer.url("").toString().trimEnd('/'),
+                fallbackSharePageBaseUrl = fbBase,
+                playApiBaseUrl = fbBase
+            )
+            val res = extractor.extract("https://www.douyin.com/video/7371419627584326947")
+            assertTrue("Expected Success, got $res", res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+            assertEquals(com.hmy0901.yuadl.core.model.AuthContext.ANONYMOUS, item.authContext)
+            assertEquals(3, item.formats.size)
+            val top = item.formats.first()
+            assertTrue("Expected master stream discovered", top.isMasterSource)
+            assertEquals(2160, top.effectiveWidth)
+            assertEquals(3840, top.effectiveHeight)
+            assertEquals(VideoCodec.HEVC, top.effectiveVideoCodec)
+            assertEquals(10, top.effectiveVideoBitDepth)
+            assertEquals(1798300000L, top.urlExpiresAtEpochSec)
+            assertTrue(item.notices.any { it.code == com.hmy0901.yuadl.core.model.ExtractionNoticeCode.MASTER_STREAM_DISCOVERED })
+        } finally {
+            primaryServer.shutdown()
+            fallbackServer.shutdown()
+        }
+    }
+
+    @Test
+    fun liveDouyinExtractionIncludesAnonymous4kAnd2k60Masters() = runBlocking {
         assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
         val extractor = DouyinExtractor()
         val testUrls = listOf(
-            "https://www.douyin.com/video/7336481666707229992",
+            "https://www.douyin.com/video/7371419627584326947", // Anonymous 4K HEVC master!
+            "https://www.douyin.com/video/7691883287798762787", // Anonymous 2K 60fps 10-bit HEVC master (m.douyin fallback)!
+            "https://www.douyin.com/video/7717210418007002408", // Anonymous 4K 10-bit HEVC 15Mbps master (3.2 GB tail moov)!
+            "https://www.douyin.com/video/7336481666707229992", // Anonymous 1080p60 HEVC master!
             "https://www.douyin.com/video/6961737553342991651",
-            "https://www.douyin.com/video/6982497745948921092",
             "https://www.douyin.com/video/6953975910773099811",
             "https://www.douyin.com/video/6963263655114722595"
         )
+        var verified4k = false
+        var verified2k = false
         for (url in testUrls) {
             val res = extractor.extract(url)
             assertTrue("Expected Success for $url, got $res", res is ExtractionResult.Success)
             val item = (res as ExtractionResult.Success).items.first()
+            assertEquals(com.hmy0901.yuadl.core.model.AuthContext.ANONYMOUS, item.authContext)
             assertTrue("No formats for $url", item.formats.isNotEmpty())
             val best = item.formats.first()
             assertNotNull("Expected probed metadata for $url", best.probed)
-            assertTrue("Best format shortEdge should be >= 720 for $url, got ${best.resolutionText}", (best.shortEdge ?: 0) >= 720)
-            println("[LIVE DOUYIN] id=${item.id} title=${item.title.take(30)} best=${best.resolutionText} ${best.effectiveFps}fps ${best.effectiveVideoCodec} br=${best.effectiveTotalBitrateBps} wm=${best.watermarkStatus} formats=${item.formats.size}")
+            if ((best.shortEdge ?: 0) >= 2160) verified4k = true
+            if ((best.shortEdge ?: 0) in 1440..2159) verified2k = true
+            println("[LIVE DOUYIN B2] id=${item.id} master=${best.isMasterSource} best=${best.resolutionText} ${best.effectiveFps}fps ${best.effectiveVideoCodec} ${best.effectiveVideoBitDepth ?: 8}bit vbr=${best.effectiveVideoBitrateBps} tbr=${best.effectiveTotalBitrateBps} wm=${best.watermarkStatus} formats=${item.formats.size}")
         }
+        assertTrue("Expected at least one live anonymous Douyin 4K stream", verified4k)
+        assertTrue("Expected at least one live anonymous Douyin 2K stream", verified2k)
     }
 }

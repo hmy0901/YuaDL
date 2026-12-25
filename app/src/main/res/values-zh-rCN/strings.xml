@@ -20,6 +20,9 @@
     <string name="action_download_best">一键最高画质下载</string>
     <string name="action_download_all">批量下载全部</string>
     <string name="action_choose_quality">选择画质</string>
+    <string name="action_download_cover">下载封面</string>
+    <string name="action_copy_direct_url">复制直链</string>
+    <string name="action_download_this">下载此画质</string>
     <string name="action_pause">暂停</string>
     <string name="action_resume">续传</string>
     <string name="action_retry">重试</string>
@@ -41,18 +44,27 @@
     <string name="home_input_label">粘贴抖音或微博链接、分享文本（支持多行批量）</string>
     <string name="home_input_placeholder">支持 v.douyin.com、douyin.com/video、weibo.com、video.weibo.com、t.cn 短链接…</string>
     <string name="home_parsing">正在解析媒体来源并实测流媒体头…</string>
-    <string name="home_empty_hint">粘贴链接或从抖音／微博分享到 YuaDL 即可开始高画质无损下载</string>
-    <string name="home_supported_platforms">第一阶段支持：中国版抖音（非 TikTok）与微博，直接下载平台原始流不转码。</string>
+    <string name="home_empty_hint">粘贴链接或从抖音／微博分享到 YuaDL，即可免登录优先检测高画质原流并无损下载</string>
+    <string name="home_supported_platforms">支持中国版抖音（非 TikTok）与微博，直接下载平台原始流，绝不转码或伪造画质。</string>
     <string name="home_parse_results">解析结果（%1$d 项）</string>
     <string name="home_duplicate_title">已下载过相同视频</string>
     <string name="home_duplicate_message">历史记录中已有“%1$s”，是否仍要重新下载？</string>
     <string name="home_enqueued_snackbar">已加入下载队列</string>
     <string name="home_already_in_queue">此项目已在下载队列中</string>
+    <string name="home_cover_saved">已保存原图封面：%1$s</string>
+    <string name="home_cover_failed">封面下载失败：%1$s</string>
+    <string name="home_direct_url_copied">已复制视频直链（提示：CDN 链接具时效性，过期需重新解析）</string>
+    <string name="home_direct_url_blocked">基于安全保护，含登录会话或敏感参数的链接不提供直接复制</string>
+    <string name="home_strategy_label">挑选策略</string>
 
-    <!-- Quality & Metadata -->
+    <!-- Auth Context & Quality Metadata -->
+    <string name="auth_anonymous">免登录</string>
+    <string name="auth_authenticated">已登录</string>
     <string name="meta_unknown">未知</string>
     <string name="meta_probed">实测</string>
     <string name="meta_declared">声明</string>
+    <string name="meta_estimated">估算</string>
+    <string name="meta_master_badge">原流 Master</string>
     <string name="meta_no_watermark">无水印</string>
     <string name="meta_has_watermark">含水印</string>
     <string name="meta_watermark_unknown">水印未知</string>
@@ -60,11 +72,44 @@
     <string name="meta_sheet_title">选择下载画质与编码</string>
     <string name="meta_verified_badge">已验证完整</string>
     <string name="meta_resolution">分辨率</string>
-    <string name="meta_bitrate">码率</string>
+    <string name="meta_bitrate">总码率</string>
+    <string name="meta_video_bitrate">视频码率</string>
+    <string name="meta_audio_bitrate">音频码率</string>
+    <string name="meta_origin_bitrate">来源上传总码率（仅供参考，非可下载流）：%1$s</string>
     <string name="meta_codec">编码</string>
+    <string name="meta_bit_depth">%1$d-bit</string>
     <string name="meta_hdr">动态范围</string>
     <string name="meta_size">大小</string>
     <string name="meta_duration">时长</string>
+    <string name="meta_eta">剩余 %1$s</string>
+    <string name="meta_short_lived_hint">时效链接</string>
+
+    <!-- Extraction Notices -->
+    <string name="notice_master_discovered">已免登录检测到抖音原始高画质来源（%1$s）</string>
+    <string name="notice_master_discovered_generic">已免登录检测到抖音原始高画质来源</string>
+    <string name="notice_login_may_unlock">此视频当前未提供免登录原流，如需尝试更多码率档位可在设置中登录账号</string>
+    <string name="notice_fallback_share_used">已登录接口未返回完整数据，已自动切换为公开分享接口并检测原流</string>
+    <string name="notice_watermark_free_unavailable">平台未提供无水印版本</string>
+    <string name="notice_multi_video_detected">检测到此帖子包含 %1$s 个视频</string>
+    <string name="notice_some_unprobed">部分流无法在下载前远程实测头部，完整规格将在下载完成后验证</string>
+    <string name="notice_partial_moov">高码率原流元数据较大，已在低流量范围内实测分辨率与编码</string>
+
+    <!-- Extraction & Download Errors -->
+    <string name="error_no_valid_url">未检测到有效的抖音或微博链接</string>
+    <string name="error_unsupported_tiktok">当前不支持 TikTok，YuaDL 仅支持中国版抖音与微博</string>
+    <string name="error_unsupported_url">不支持此链接格式，请输入中国版抖音或微博链接</string>
+    <string name="error_login_required">平台要求登录账号后才能访问此内容（%1$s）</string>
+    <string name="error_content_unavailable">视频可能已删除、设为私密或仅含图片</string>
+    <string name="error_access_restricted">此内容受平台权限限制，无法下载</string>
+    <string name="error_rate_limited">平台当前限制访问频率，请稍后再试</string>
+    <string name="error_network">网络连接异常，请检查网络状态后重试</string>
+    <string name="error_parse_failed">解析页面数据失败，可能是平台结构暂时异常或触发验证</string>
+    <string name="error_wifi_only_paused">已暂停：已启用仅在 Wi-Fi 环境下下载</string>
+    <string name="error_export_failed">导出至相册／文件夹失败（临时文件已保留）：%1$s</string>
+    <string name="error_insufficient_storage">存储空间不足：需要约 %1$d MB，当前仅剩 %2$d MB</string>
+    <string name="error_mux_failed">无损封装失败（音视频临时文件已保留，可重试）：%1$s</string>
+    <string name="error_quality_mismatch">检测到画质降级：预期 %1$s，实测为 %2$s（已保留下载文件供检查，未静默覆盖）</string>
+    <string name="error_integrity_failed">文件完整性校验失败（容器结构异常，临时文件已保留）</string>
 
     <!-- Downloads -->
     <string name="downloads_empty">当前没有下载任务</string>
@@ -87,12 +132,13 @@
     <string name="history_delete_record_and_file">同时删除记录与视频文件</string>
 
     <!-- Settings -->
-    <string name="settings_section_quality">画质与编码偏好</string>
-    <string name="settings_default_quality">默认目标画质</string>
+    <string name="settings_section_quality">画质与挑选策略</string>
+    <string name="settings_selection_strategy">默认挑选策略</string>
+    <string name="settings_default_quality">默认画质上限</string>
     <string name="settings_codec_pref">编码偏好</string>
     <string name="settings_section_storage">存储与下载</string>
     <string name="settings_storage_location">存储位置</string>
-    <string name="settings_storage_mediastore">系统相册（Movies/YuaDL）</string>
+    <string name="settings_storage_mediastore">系统相册（Movies/YuaDL 与 Pictures/YuaDL）</string>
     <string name="settings_storage_saf">自定义文件夹（SAF）</string>
     <string name="settings_pick_saf">选择 SAF 文件夹</string>
     <string name="settings_filename_template">文件名格式模板</string>
@@ -100,8 +146,8 @@
     <string name="settings_wifi_only">仅在 Wi-Fi 环境下下载</string>
     <string name="settings_section_accounts">平台账号登录（本地 Keystore 加密）</string>
     <string name="settings_account_signed_in">已本地加密登录</string>
-    <string name="settings_account_guest">未登录（访客模式）</string>
-    <string name="settings_account_note">凭证仅通过 Android Keystore 加密保存于本地，绝不上传或写入日志。</string>
+    <string name="settings_account_guest">未登录（免登录模式）</string>
+    <string name="settings_account_note">默认即可免登录使用。若您自愿登录自有账号，凭证仅通过 Android Keystore 加密保存于本地，绝不上传或写入日志。</string>
     <string name="settings_section_appearance">外观与语言</string>
     <string name="settings_language">应用语言</string>
     <string name="settings_theme">主题模式</string>
@@ -110,12 +156,19 @@
     <string name="settings_update_channel">更新通道</string>
     <string name="settings_auto_update">启动时自动检查更新</string>
     <string name="settings_private_pat">私有仓库只读 Token（可选）</string>
-    <string name="settings_private_pat_hint">若仓库为 Private，可填入仅具 Contents/Releases 只读权限的个人 PAT（本地 Keystore 加密），或改用手动安装 APK。</string>
+    <string name="settings_private_pat_hint">若仓库为 Private，可填入仅具 Contents/Releases 只读权限的个人 PAT（本地 Keystore 加密；跨域下载附件时绝不转发凭证），或改用手动安装 APK。</string>
     <string name="settings_pat_configured">已本地加密配置只读 Token</string>
     <string name="settings_pat_empty">未配置（公开仓库或手动更新）</string>
     <string name="settings_section_about">关于 YuaDL</string>
+    <string name="about_version">版本：v%1$s（版本号 %2$d）</string>
+    <string name="about_package_id">包名：%1$s</string>
+    <string name="about_license">开源协议：%1$s</string>
+    <string name="about_repository">源码仓库：%1$s</string>
 
-    <!-- Quality / Codec / Theme / Channel Labels -->
+    <!-- Strategy / Quality / Codec / Theme / Channel Labels -->
+    <string name="strategy_overall">综合最高画质</string>
+    <string name="strategy_video_bitrate">最高视频码率</string>
+    <string name="strategy_compatibility">最高兼容性（H.264）</string>
     <string name="quality_best">最高可用画质</string>
     <string name="quality_4k">上限 4K</string>
     <string name="quality_2k">上限 2K</string>
@@ -144,6 +197,7 @@
     <string name="notification_channel_downloads">视频下载进度</string>
     <string name="notification_channel_downloads_desc">显示后台视频下载进度、速度与剩余时间</string>
     <string name="notification_downloading_title">YuaDL 正在下载视频</string>
+    <string name="notification_progress_content">%1$d%% · %2$s · 剩余 %3$s（共 %4$d 项）</string>
 
     <!-- Updates -->
     <string name="update_checking">正在检查更新…</string>
@@ -151,6 +205,18 @@
     <string name="update_waiting_stable">当前测试版高于最新正式版，将等待更新的正式版而不降级</string>
     <string name="update_available_title">发现新版本：%1$s</string>
     <string name="update_downloading">正在下载 APK 并校验 SHA-256…</string>
-    <string name="update_verifying_signature">正在校验 Package ID 与 APK 签名…</string>
-    <string name="update_installer_launched">已启动系统安装确认界面，更新后将保留设置与记录</string>
+    <string name="update_verifying_signature">正在校验包名与 APK 签名…</string>
+    <string name="update_installer_launched">已完成 SHA-256 与签名校验，已启动系统安装确认界面</string>
+    <string name="update_private_auth_missing">仓库当前为私有状态（HTTP %1$s）。请在上方设置仅具只读权限的 GitHub PAT，或手动下载 APK 安装。</string>
+    <string name="update_private_auth_invalid">已配置的 GitHub PAT 无效、已过期或缺少 Releases 读取权限（HTTP %1$s）。</string>
+    <string name="update_error_checksum_mismatch">SHA-256 校验不符，已删除文件并中止安装（安全保护）</string>
+    <string name="update_error_checksum_missing">此版本未提供可校验的 SHA-256 哈希值，已拒绝安装</string>
+    <string name="update_error_generic">更新失败：%1$s</string>
+    <string name="update_verify_corrupt">APK 文件缺失或已损坏</string>
+    <string name="update_verify_parse_failed">无法读取 APK 封装信息</string>
+    <string name="update_verify_pkg_mismatch">包名不符，已拒绝安装</string>
+    <string name="update_verify_downgrade">目标版本号未高于当前版本，已阻止降级安装</string>
+    <string name="update_verify_signer_missing">无法读取 APK 签名证书</string>
+    <string name="update_verify_signer_mismatch">APK 签名证书与当前已安装的 YuaDL 不符，已基于安全原因中止安装</string>
+    <string name="update_verify_installer_failed">启动系统安装程序失败：%1$s</string>
 </resources>

@@ -20,6 +20,9 @@
     <string name="action_download_best">Download Best</string>
     <string name="action_download_all">Batch Download All</string>
     <string name="action_choose_quality">Choose Quality</string>
+    <string name="action_download_cover">Save Cover</string>
+    <string name="action_copy_direct_url">Copy Direct Link</string>
+    <string name="action_download_this">Download This</string>
     <string name="action_pause">Pause</string>
     <string name="action_resume">Resume</string>
     <string name="action_retry">Retry</string>
@@ -41,18 +44,27 @@
     <string name="home_input_label">Paste Douyin or Weibo links / share text (multiline batch supported)</string>
     <string name="home_input_placeholder">Supports v.douyin.com, douyin.com/video, weibo.com, video.weibo.com, t.cn…</string>
     <string name="home_parsing">Extracting media streams and probing headers…</string>
-    <string name="home_empty_hint">Paste links or share from Douyin / Weibo to YuaDL for lossless direct downloads</string>
-    <string name="home_supported_platforms">Phase 1 supports Douyin (China, not TikTok) and Weibo. Downloads original platform streams without re-encoding.</string>
+    <string name="home_empty_hint">Paste links or share from Douyin / Weibo to YuaDL for anonymous high-quality lossless downloads</string>
+    <string name="home_supported_platforms">Supports Douyin (China, not TikTok) and Weibo. Downloads original platform streams without re-encoding.</string>
     <string name="home_parse_results">Parsed Results (%1$d)</string>
     <string name="home_duplicate_title">Already Downloaded</string>
     <string name="home_duplicate_message">“%1$s” is already in your history. Download again?</string>
     <string name="home_enqueued_snackbar">Added to download queue</string>
     <string name="home_already_in_queue">Already in download queue</string>
+    <string name="home_cover_saved">Cover image saved: %1$s</string>
+    <string name="home_cover_failed">Failed to save cover: %1$s</string>
+    <string name="home_direct_url_copied">Direct media link copied (note: CDN link is short-lived and may expire)</string>
+    <string name="home_direct_url_blocked">Direct copy blocked for security because this stream carries session auth or sensitive parameters</string>
+    <string name="home_strategy_label">Selection Strategy</string>
 
-    <!-- Quality & Metadata -->
+    <!-- Auth Context & Quality Metadata -->
+    <string name="auth_anonymous">No Login</string>
+    <string name="auth_authenticated">Signed In</string>
     <string name="meta_unknown">Unknown</string>
     <string name="meta_probed">Probed</string>
     <string name="meta_declared">Declared</string>
+    <string name="meta_estimated">Estimated</string>
+    <string name="meta_master_badge">Master Source</string>
     <string name="meta_no_watermark">No Watermark</string>
     <string name="meta_has_watermark">Watermarked</string>
     <string name="meta_watermark_unknown">Watermark Unknown</string>
@@ -60,11 +72,44 @@
     <string name="meta_sheet_title">Select Quality &amp; Codec</string>
     <string name="meta_verified_badge">Verified</string>
     <string name="meta_resolution">Resolution</string>
-    <string name="meta_bitrate">Bitrate</string>
+    <string name="meta_bitrate">Total Bitrate</string>
+    <string name="meta_video_bitrate">Video Bitrate</string>
+    <string name="meta_audio_bitrate">Audio Bitrate</string>
+    <string name="meta_origin_bitrate">Creator upload total bitrate (reference only, not downloadable): %1$s</string>
     <string name="meta_codec">Codec</string>
+    <string name="meta_bit_depth">%1$d-bit</string>
     <string name="meta_hdr">Dynamic Range</string>
     <string name="meta_size">Size</string>
     <string name="meta_duration">Duration</string>
+    <string name="meta_eta">ETA %1$s</string>
+    <string name="meta_short_lived_hint">Short-lived URL</string>
+
+    <!-- Extraction Notices -->
+    <string name="notice_master_discovered">Discovered anonymous Douyin master stream (%1$s)</string>
+    <string name="notice_master_discovered_generic">Discovered anonymous Douyin master stream</string>
+    <string name="notice_login_may_unlock">This video did not expose an anonymous master stream; signing in via Settings may unlock additional tiers</string>
+    <string name="notice_fallback_share_used">Signed-in API did not return streams; automatically switched to public share extraction</string>
+    <string name="notice_watermark_free_unavailable">Platform did not provide a watermark-free version</string>
+    <string name="notice_multi_video_detected">Detected %1$s videos in this post</string>
+    <string name="notice_some_unprobed">Some streams could not be header-probed remotely; full specs will be verified after download</string>
+    <string name="notice_partial_moov">Large MP4 header detected; resolution and codec were verified via bounded probe</string>
+
+    <!-- Extraction & Download Errors -->
+    <string name="error_no_valid_url">No valid Douyin or Weibo URL detected</string>
+    <string name="error_unsupported_tiktok">TikTok is not supported; YuaDL supports Douyin (China) and Weibo only</string>
+    <string name="error_unsupported_url">Unsupported URL format; please paste a Douyin (China) or Weibo link</string>
+    <string name="error_login_required">Platform requires sign-in to access this content (%1$s)</string>
+    <string name="error_content_unavailable">Video may be deleted, private, or photo-only</string>
+    <string name="error_access_restricted">Access to this content is restricted by the platform</string>
+    <string name="error_rate_limited">Rate limited by platform; please try again later</string>
+    <string name="error_network">Network error; please check your connection and retry</string>
+    <string name="error_parse_failed">Failed to parse page metadata (layout changed or verification returned)</string>
+    <string name="error_wifi_only_paused">Paused: Wi-Fi only mode is enabled</string>
+    <string name="error_export_failed">Export failed (staging file preserved): %1$s</string>
+    <string name="error_insufficient_storage">Insufficient storage: need ~%1$d MB, only %2$d MB available</string>
+    <string name="error_mux_failed">Lossless mux failed (temp streams preserved for retry): %1$s</string>
+    <string name="error_quality_mismatch">Quality downgrade detected: expected %1$s, actual %2$s (downloaded file preserved for review)</string>
+    <string name="error_integrity_failed">Media integrity check failed (corrupt container; temp file preserved)</string>
 
     <!-- Downloads -->
     <string name="downloads_empty">No download tasks yet</string>
@@ -87,12 +132,13 @@
     <string name="history_delete_record_and_file">Delete record AND video file</string>
 
     <!-- Settings -->
-    <string name="settings_section_quality">Quality &amp; Codec Preferences</string>
-    <string name="settings_default_quality">Default Target Quality</string>
+    <string name="settings_section_quality">Quality &amp; Selection Strategy</string>
+    <string name="settings_selection_strategy">Default Selection Strategy</string>
+    <string name="settings_default_quality">Default Quality Cap</string>
     <string name="settings_codec_pref">Codec Preference</string>
     <string name="settings_section_storage">Storage &amp; Downloads</string>
     <string name="settings_storage_location">Save Location</string>
-    <string name="settings_storage_mediastore">Gallery (Movies/YuaDL)</string>
+    <string name="settings_storage_mediastore">Gallery (Movies/YuaDL &amp; Pictures/YuaDL)</string>
     <string name="settings_storage_saf">Custom Folder (SAF)</string>
     <string name="settings_pick_saf">Select SAF Folder</string>
     <string name="settings_filename_template">Filename Template</string>
@@ -100,8 +146,8 @@
     <string name="settings_wifi_only">Download on Wi-Fi only</string>
     <string name="settings_section_accounts">Platform Accounts (Local Keystore Encrypted)</string>
     <string name="settings_account_signed_in">Signed in (encrypted locally)</string>
-    <string name="settings_account_guest">Not signed in (Guest)</string>
-    <string name="settings_account_note">Credentials are encrypted locally via Android Keystore and never uploaded or logged.</string>
+    <string name="settings_account_guest">Not signed in (Anonymous)</string>
+    <string name="settings_account_note">Works anonymously by default. Optional sign-in credentials are encrypted locally via Android Keystore and never uploaded or logged.</string>
     <string name="settings_section_appearance">Appearance &amp; Language</string>
     <string name="settings_language">App Language</string>
     <string name="settings_theme">Theme</string>
@@ -110,12 +156,19 @@
     <string name="settings_update_channel">Update Channel</string>
     <string name="settings_auto_update">Auto-check on startup</string>
     <string name="settings_private_pat">Private Repo Read-Only Token (Optional)</string>
-    <string name="settings_private_pat_hint">For private repos, optionally provide a minimal read-only PAT (encrypted in Android Keystore) or update manually via APK.</string>
+    <string name="settings_private_pat_hint">For private repos, optionally provide a minimal read-only PAT (encrypted in Keystore; never forwarded on cross-host asset redirects) or install APK manually.</string>
     <string name="settings_pat_configured">Read-only token configured (encrypted)</string>
     <string name="settings_pat_empty">Not set (public repo or manual APK)</string>
     <string name="settings_section_about">About YuaDL</string>
+    <string name="about_version">Version: v%1$s (code %2$d)</string>
+    <string name="about_package_id">Package ID: %1$s</string>
+    <string name="about_license">License: %1$s</string>
+    <string name="about_repository">Repository: %1$s</string>
 
-    <!-- Quality / Codec / Theme / Channel Labels -->
+    <!-- Strategy / Quality / Codec / Theme / Channel Labels -->
+    <string name="strategy_overall">Highest Overall Quality</string>
+    <string name="strategy_video_bitrate">Highest Video Bitrate</string>
+    <string name="strategy_compatibility">Highest Compatibility (H.264)</string>
     <string name="quality_best">Best Available</string>
     <string name="quality_4k">Up to 4K</string>
     <string name="quality_2k">Up to 2K</string>
@@ -144,6 +197,7 @@
     <string name="notification_channel_downloads">Video Downloads</string>
     <string name="notification_channel_downloads_desc">Background video download progress, speed, and ETA</string>
     <string name="notification_downloading_title">YuaDL is downloading</string>
+    <string name="notification_progress_content">%1$d%% · %2$s · ETA %3$s (%4$d tasks)</string>
 
     <!-- Updates -->
     <string name="update_checking">Checking for updates…</string>
@@ -152,5 +206,17 @@
     <string name="update_available_title">Update Available: %1$s</string>
     <string name="update_downloading">Downloading APK and verifying SHA-256…</string>
     <string name="update_verifying_signature">Verifying Package ID and APK signature…</string>
-    <string name="update_installer_launched">System installer confirmation opened; settings and history will be preserved</string>
+    <string name="update_installer_launched">SHA-256 and signature verified; system installer opened</string>
+    <string name="update_private_auth_missing">Repository is private (HTTP %1$s). Configure a read-only GitHub PAT above or install the APK manually.</string>
+    <string name="update_private_auth_invalid">Configured GitHub PAT is invalid, expired, or lacks Releases read access (HTTP %1$s).</string>
+    <string name="update_error_checksum_mismatch">SHA-256 checksum mismatch; downloaded file deleted for security</string>
+    <string name="update_error_checksum_missing">Release does not provide a verifiable SHA-256 checksum</string>
+    <string name="update_error_generic">Update failed: %1$s</string>
+    <string name="update_verify_corrupt">APK file is missing or corrupt</string>
+    <string name="update_verify_parse_failed">Unable to parse APK archive metadata</string>
+    <string name="update_verify_pkg_mismatch">Package ID mismatch; installation aborted</string>
+    <string name="update_verify_downgrade">APK versionCode is not newer than installed; downgrade blocked</string>
+    <string name="update_verify_signer_missing">Unable to verify APK signing certificate</string>
+    <string name="update_verify_signer_mismatch">APK signing certificate does not match installed YuaDL; installation aborted</string>
+    <string name="update_verify_installer_failed">PackageInstaller failed: %1$s</string>
 </resources>

@@ -173,8 +173,13 @@ private fun HistoryItemCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val platformLabel = when (entity.platform.uppercase()) {
+                        "DOUYIN" -> stringResource(R.string.platform_douyin)
+                        "WEIBO" -> stringResource(R.string.platform_weibo)
+                        else -> stringResource(R.string.platform_unknown)
+                    }
                     Text(
-                        text = "${entity.platform} · ${entity.authorName.ifBlank { unknown }}",
+                        text = "$platformLabel · ${entity.authorName.ifBlank { unknown }}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -193,11 +198,23 @@ private fun HistoryItemCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val res = if (entity.width != null && entity.height != null) "${entity.width}x${entity.height}" else unknown
+                val codecDisplay = when (entity.videoCodec.uppercase()) {
+                    "HEVC" -> "HEVC (H.265)"
+                    "H264" -> "H.264 (AVC)"
+                    "AV1" -> "AV1"
+                    "VP9" -> "VP9"
+                    else -> unknown
+                }
                 HistoryChip(res)
                 HistoryChip(UiFormatters.formatFps(entity.fps, unknown))
-                HistoryChip(entity.videoCodec)
+                HistoryChip(codecDisplay)
                 if (entity.dynamicRange != "UNKNOWN") HistoryChip(entity.dynamicRange)
-                HistoryChip(UiFormatters.formatBitrate(entity.totalBitrateBps, unknown))
+                val brDisplay = if ((entity.videoBitrateBps ?: 0L) > 0L) {
+                    "${stringResource(R.string.meta_video_bitrate)} ${UiFormatters.formatBitrate(entity.videoBitrateBps, unknown)}"
+                } else {
+                    UiFormatters.formatBitrate(entity.totalBitrateBps, unknown)
+                }
+                HistoryChip(brDisplay)
                 HistoryChip(UiFormatters.formatFileSize(entity.fileSizeBytes, unknown))
                 if (entity.metadataVerified) {
                     Surface(

@@ -1,9 +1,11 @@
 package com.hmy0901.yuadl.core.selector
 
+import com.hmy0901.yuadl.core.model.AudioCodec
 import com.hmy0901.yuadl.core.model.CodecPreference
 import com.hmy0901.yuadl.core.model.DynamicRange
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.QualityPreference
+import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.VideoCodec
 import com.hmy0901.yuadl.core.model.WatermarkStatus
@@ -12,16 +14,16 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Multi-factor quality ranker & selector.
- *
- * Strictly obeys non-bitrate-only comparison across codecs:
- * evaluates resolution (pixel count & short edge), frame rate, codec compression
- * efficiency (AV1 > HEVC > VP9 > H.264), HDR/SDR, codec-normalized effective bitrate,
- * audio quality, watermark-free status, and probed vs declared confidence.
+ * Multi-factor quality ranker & selector supporting:
+ * - HIGHEST_OVERALL: resolution, FPS, codec efficiency (AV1/HEVC/VP9/H.264), HDR, 10-bit depth,
+ *   codec-normalized effective bitrate, audio quality, watermark-free status, probed confidence
+ * - HIGHEST_VIDEO_BITRATE: highest verified video bitrate (falling back gracefully when unknown)
+ * - HIGHEST_COMPATIBILITY: highest quality H.264 + AAC MP4 without transcoding
  */
 class MediaFormatSelector {
 
     data class SelectionConfig(
+        val strategy: SelectionStrategy = SelectionStrategy.HIGHEST_OVERALL,
         val qualityPreference: QualityPreference = QualityPreference.BEST,
         val codecPreference: CodecPreference = CodecPreference.AUTO_BEST,
         val preferWatermarkFree: Boolean = true,
@@ -41,7 +43,7 @@ class MediaFormatSelector {
             compareByDescending<MediaFormat> { it.qualityScore }
                 .thenByDescending { it.shortEdge ?: 0 }
                 .thenByDescending { it.effectiveFps ?: 0.0 }
-                .thenByDescending { it.effectiveTotalBitrateBps ?: 0L }
+                .thenByDescending { it.effectiveVideoBitrateBps ?: it.effectiveTotalBitrateBps ?: 0L }
         )
 
         return scored.mapIndexed { idx, fmt ->
@@ -63,40 +65,36 @@ class MediaFormatSelector {
     }
 
     fun computeScore(format: MediaFormat, config: SelectionConfig = SelectionConfig()): Double {
-        var score = 0.0
-
-        // 1. Watermark preference (strong priority for legally watermark-free streams)
-        if (config.preferWatermarkFree) {
-            score += when (format.watermarkStatus) {
-                WatermarkStatus.NO_WATERMARK -> 1500.0
-                WatermarkStatus.UNKNOWN -> 700.0
-                WatermarkStatus.HAS_WATERMARK -> -1200.0
-            }
+        return when (config.strategy) {
+            SelectionStrategy.HIGHEST_OVERALL -> computeOverallScore(format, config)
+            SelectionStrategy.HIGHEST_VIDEO_BITRATE -> computeHighestVideoBitrateScore(format, config)
+            SelectionStrategy.HIGHEST_COMPATIBILITY -> computeCompatibilityScore(format, config)
         }
+    }
 
-        // 2. Resolution score (pixel area & short-edge tier, honoring user target cap)
+    private fun computeOverallScore(format: MediaFormat, config: SelectionConfig): Double {
+        var score = watermarkScore(format, config.preferWatermarkFree)
+
         val w = format.effectiveWidth
         val h = format.effectiveHeight
         val shortEdge = format.shortEdge ?: 0
         val pixels = if (w != null && h != null && w > 0 && h > 0) w.toLong() * h.toLong() else 0L
 
         val resolutionBase = if (pixels > 0) {
-            // Smooth perceptual curve based on sqrt(pixels), plus tier bonuses for 720p/1080p/2K/4K
             sqrt(pixels.toDouble()) * 0.55 + when {
-                shortEdge >= 2160 -> 600.0
-                shortEdge >= 1440 -> 450.0
+                shortEdge >= 2160 -> 650.0
+                shortEdge >= 1440 -> 480.0
                 shortEdge >= 1080 -> 320.0
                 shortEdge >= 720 -> 180.0
                 shortEdge >= 540 -> 80.0
                 else -> 0.0
             }
         } else {
-            0.0
+            // Do NOT crush unknown resolution to zero below terrible streams; give neutral baseline
+            200.0
         }
-
         score += applyQualityPreference(resolutionBase, shortEdge, config.qualityPreference)
 
-        // 3. Frame rate score (60fps / 50fps / 120fps bonus over 24/25/30fps)
         val fps = format.effectiveFps ?: 0.0
         score += when {
             fps >= 115.0 -> 260.0
@@ -107,7 +105,6 @@ class MediaFormatSelector {
             else -> 0.0
         }
 
-        // 4. Dynamic range (HDR10 / HLG / Dolby Vision)
         if (config.preferHdr) {
             score += when (format.effectiveDynamicRange) {
                 DynamicRange.DOLBY_VISION -> 190.0
@@ -119,16 +116,19 @@ class MediaFormatSelector {
             }
         }
 
-        // 5. Codec-normalized effective bitrate (NEVER compare raw bitrate across different codecs!)
+        // 10-bit color precision bonus (e.g. HEVC Main 10)
+        if ((format.effectiveVideoBitDepth ?: 8) >= 10) {
+            score += 55.0
+        }
+
+        // Codec-normalized effective bitrate (NEVER compare raw bitrate across different codecs!)
         val codec = format.effectiveVideoCodec
         val rawBitrateBps = format.effectiveVideoBitrateBps ?: format.effectiveTotalBitrateBps ?: 0L
         if (rawBitrateBps > 0) {
-            // Normalize bitrate to H.264-equivalent kbps using codec compression efficiency
             val equivalentKbps = (rawBitrateBps.toDouble() / 1000.0) * codec.efficiencyMultiplier
-            score += ln(max(equivalentKbps, 1.0)) * 42.0
+            score += ln(max(equivalentKbps, 1.0)) * 48.0
         }
 
-        // 6. Codec preference bonus
         score += when (config.codecPreference) {
             CodecPreference.AUTO_BEST -> when (codec) {
                 VideoCodec.AV1 -> 75.0
@@ -153,18 +153,63 @@ class MediaFormatSelector {
             }
         }
 
-        // 7. Audio bitrate / quality tiebreaker
         val audioBitrate = format.effectiveAudioBitrateBps ?: 0L
-        if (audioBitrate >= 120_000L) score += 28.0
-        else if (audioBitrate >= 90_000L) score += 16.0
-        else if (audioBitrate >= 60_000L) score += 6.0
-
-        // 8. Small confidence bonus for directly probed streams over unprobed declarations
-        if (format.resolutionSource == ValueSource.PROBED) {
-            score += 20.0
+        score += when {
+            audioBitrate >= 240_000L -> 42.0
+            audioBitrate >= 120_000L -> 28.0
+            audioBitrate >= 90_000L -> 16.0
+            audioBitrate >= 60_000L -> 6.0
+            else -> 0.0
         }
 
+        if (format.resolutionSource == ValueSource.PROBED) {
+            score += 25.0
+        }
         return score
+    }
+
+    private fun computeHighestVideoBitrateScore(format: MediaFormat, config: SelectionConfig): Double {
+        var score = watermarkScore(format, config.preferWatermarkFree)
+        val verifiedVideoBr = format.effectiveVideoBitrateBps
+        val fallbackTotalBr = format.effectiveTotalBitrateBps
+        val effectiveBr = verifiedVideoBr ?: fallbackTotalBr
+
+        if (effectiveBr != null && effectiveBr > 0L) {
+            // Verified video-only bitrate gets priority over estimated container-only bitrate
+            val verifiedBonus = if (verifiedVideoBr != null && format.videoBitrateSource == ValueSource.PROBED) 300.0 else 0.0
+            score += verifiedBonus + ln(max(effectiveBr.toDouble() / 1000.0, 1.0)) * 220.0
+        } else {
+            // Unknown bitrate: do not rank as zero crash; sort gently by resolution below verified high-bitrate streams
+            score += (format.shortEdge ?: 0) * 0.1
+        }
+        val shortEdge = format.shortEdge ?: 0
+        score += applyQualityPreference(shortEdge * 0.25, shortEdge, config.qualityPreference)
+        return score
+    }
+
+    private fun computeCompatibilityScore(format: MediaFormat, config: SelectionConfig): Double {
+        var score = computeOverallScore(
+            format,
+            config.copy(codecPreference = CodecPreference.PREFER_H264_COMPATIBLE)
+        )
+        val isH264 = format.effectiveVideoCodec == VideoCodec.H264
+        val isAacOrUnknown = format.effectiveAudioCodec == AudioCodec.AAC || format.effectiveAudioCodec == AudioCodec.UNKNOWN
+        val isMp4 = (format.effectiveContainer ?: "mp4").equals("mp4", ignoreCase = true)
+        val is8BitSdr = (format.effectiveVideoBitDepth ?: 8) <= 8 && !format.effectiveDynamicRange.isHdr
+
+        if (isH264 && isAacOrUnknown && isMp4) score += 2200.0
+        else if (isH264) score += 1400.0
+        if (is8BitSdr) score += 150.0
+        return score
+    }
+
+    private fun watermarkScore(format: MediaFormat, preferWatermarkFree: Boolean): Double {
+        if (!preferWatermarkFree) return 0.0
+        return when (format.watermarkStatus) {
+            WatermarkStatus.NO_WATERMARK -> 1500.0
+            WatermarkStatus.UNKNOWN -> 700.0
+            WatermarkStatus.HAS_WATERMARK -> -1200.0
+        }
     }
 
     private fun applyQualityPreference(
@@ -182,9 +227,8 @@ class MediaFormatSelector {
             QualityPreference.DATA_SAVER -> 540
         }
         return if (shortEdge <= targetCap) {
-            baseScore + 1200.0 // Prefer formats within user's requested cap
+            baseScore + 1200.0
         } else {
-            // Decisive penalty for exceeding cap so closest tier <= cap wins when available
             baseScore - 2000.0 - (shortEdge - targetCap) * 0.6
         }
     }

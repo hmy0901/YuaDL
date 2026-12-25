@@ -49,6 +49,14 @@ sealed class DownloadResult {
         val verifiedMetadata: ProbedMediaMetadata
     ) : DownloadResult()
 
+    data class QualityMismatchDetected(
+        val outputFile: File,
+        val fileSizeBytes: Long,
+        val expectedResolution: String,
+        val actualResolution: String,
+        val verifiedMetadata: ProbedMediaMetadata
+    ) : DownloadResult()
+
     data class Paused(
         val tempFile: File,
         val downloadedBytes: Long,
@@ -204,10 +212,22 @@ class DownloadEngine(
                         partFile.copyTo(destinationFile, overwrite = true)
                         partFile.delete()
                     }
+                    val finalMeta = verified.copy(fileSizeBytes = destinationFile.length())
+                    if (verifyIntegrity) {
+                        detectQualityMismatch(format, finalMeta)?.let { (expectedRes, actualRes) ->
+                            return@withContext DownloadResult.QualityMismatchDetected(
+                                outputFile = destinationFile,
+                                fileSizeBytes = destinationFile.length(),
+                                expectedResolution = expectedRes,
+                                actualResolution = actualRes,
+                                verifiedMetadata = finalMeta
+                            )
+                        }
+                    }
                     DownloadResult.Completed(
                         outputFile = destinationFile,
                         fileSizeBytes = destinationFile.length(),
-                        verifiedMetadata = verified.copy(fileSizeBytes = destinationFile.length())
+                        verifiedMetadata = finalMeta
                     )
                 }
             }
@@ -305,10 +325,22 @@ class DownloadEngine(
                 }
                 videoPart.delete()
                 audioPart.delete()
+                val finalMeta = verified.copy(fileSizeBytes = destinationFile.length())
+                if (verifyIntegrity) {
+                    detectQualityMismatch(format, finalMeta)?.let { (expectedRes, actualRes) ->
+                        return DownloadResult.QualityMismatchDetected(
+                            outputFile = destinationFile,
+                            fileSizeBytes = destinationFile.length(),
+                            expectedResolution = expectedRes,
+                            actualResolution = actualRes,
+                            verifiedMetadata = finalMeta
+                        )
+                    }
+                }
                 return DownloadResult.Completed(
                     outputFile = destinationFile,
                     fileSizeBytes = destinationFile.length(),
-                    verifiedMetadata = verified.copy(fileSizeBytes = destinationFile.length())
+                    verifiedMetadata = finalMeta
                 )
             }
         }
@@ -527,6 +559,27 @@ class DownloadEngine(
         fun parseTotalFromContentRange(header: String?): Long? {
             if (header.isNullOrBlank()) return null
             return contentRangeRegex.find(header)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        }
+
+        /**
+         * Detects CDN resolution downgrade between the requested format and the actual
+         * downloaded MP4 file so YuaDL never silently accepts a lower-resolution stream.
+         */
+        fun detectQualityMismatch(
+            requested: MediaFormat,
+            verified: ProbedMediaMetadata
+        ): Pair<String, String>? {
+            val expectedW = requested.effectiveWidth ?: return null
+            val expectedH = requested.effectiveHeight ?: return null
+            val actualW = verified.width ?: return null
+            val actualH = verified.height ?: return null
+            val expectedShort = minOf(expectedW, expectedH)
+            val actualShort = minOf(actualW, actualH)
+            return if (actualShort < expectedShort - 8) {
+                "${expectedW}x${expectedH}" to "${actualW}x${actualH}"
+            } else {
+                null
+            }
         }
     }
 }

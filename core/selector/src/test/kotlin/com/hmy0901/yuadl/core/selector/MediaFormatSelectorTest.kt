@@ -136,4 +136,59 @@ class MediaFormatSelectorTest {
         val manual = selector.selectBest(listOf(f4k, f1080), manualFormatId = "1080p")
         assertEquals("1080p", manual?.id)
     }
+
+    @Test
+    fun supportsThreeSelectionStrategiesOnSameFormatPool() {
+        val hevc10Bit2k60 = MediaFormat(
+            id = "2k60_hevc10",
+            formatLabel = "2K 60fps HEVC 10-bit",
+            videoUrl = "https://cdn/2k60_hevc.mp4",
+            watermarkStatus = WatermarkStatus.NO_WATERMARK,
+            probed = ProbedMediaMetadata(
+                width = 1440,
+                height = 2560,
+                fps = 60.0,
+                videoCodec = VideoCodec.HEVC,
+                videoBitDepth = 10,
+                videoBitrateBps = 22_000_000L,
+                audioBitrateBps = 192_000L,
+                container = "mp4"
+            )
+        )
+        val highBitrate1080H264 = MediaFormat(
+            id = "1080_h264_highbr",
+            formatLabel = "1080p 60fps H.264 High Bitrate",
+            videoUrl = "https://cdn/1080_h264.mp4",
+            watermarkStatus = WatermarkStatus.NO_WATERMARK,
+            probed = ProbedMediaMetadata(
+                width = 1080,
+                height = 1920,
+                fps = 60.0,
+                videoCodec = VideoCodec.H264,
+                videoBitDepth = 8,
+                videoBitrateBps = 35_000_000L,
+                audioBitrateBps = 192_000L,
+                container = "mp4"
+            )
+        )
+        val formats = listOf(hevc10Bit2k60, highBitrate1080H264)
+
+        val overall = selector.selectBest(
+            formats,
+            MediaFormatSelector.SelectionConfig(strategy = com.hmy0901.yuadl.core.model.SelectionStrategy.HIGHEST_OVERALL)
+        )
+        assertEquals("2k60_hevc10", overall?.id)
+
+        val highestVideoBr = selector.selectBest(
+            formats,
+            MediaFormatSelector.SelectionConfig(strategy = com.hmy0901.yuadl.core.model.SelectionStrategy.HIGHEST_VIDEO_BITRATE)
+        )
+        assertEquals("1080_h264_highbr", highestVideoBr?.id)
+
+        val compatibility = selector.selectBest(
+            formats,
+            MediaFormatSelector.SelectionConfig(strategy = com.hmy0901.yuadl.core.model.SelectionStrategy.HIGHEST_COMPATIBILITY)
+        )
+        assertEquals("1080_h264_highbr", compatibility?.id)
+    }
 }

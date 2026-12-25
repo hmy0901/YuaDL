@@ -214,6 +214,10 @@ private fun YuaMainApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val enqueuedMsg = stringResource(R.string.home_enqueued_snackbar)
     val alreadyQueuedMsg = stringResource(R.string.home_already_in_queue)
+    val directUrlCopiedMsg = stringResource(R.string.home_direct_url_copied)
+    val directUrlBlockedMsg = stringResource(R.string.home_direct_url_blocked)
+    val coverSavedPattern = stringResource(R.string.home_cover_saved, "%s")
+    val coverFailedPattern = stringResource(R.string.home_cover_failed, "%s")
 
     LaunchedEffect(homeState.snackbarMessage) {
         val msg = homeState.snackbarMessage ?: return@LaunchedEffect
@@ -221,6 +225,10 @@ private fun YuaMainApp(
             msg.startsWith("enqueued:") -> "$enqueuedMsg · ${msg.removePrefix("enqueued:")}"
             msg.startsWith("batch:") -> "$enqueuedMsg (${msg.removePrefix("batch:")})"
             msg == "already_in_queue" -> alreadyQueuedMsg
+            msg == "direct_url_copied" -> directUrlCopiedMsg
+            msg == "direct_url_blocked" -> directUrlBlockedMsg
+            msg.startsWith("cover_saved:") -> coverSavedPattern.replace("%s", msg.removePrefix("cover_saved:"))
+            msg.startsWith("cover_failed:") -> coverFailedPattern.replace("%s", msg.removePrefix("cover_failed:"))
             else -> msg
         }
         snackbarHostState.showSnackbar(display)
@@ -289,12 +297,16 @@ private fun YuaMainApp(
                 when (currentTab) {
                     AppTab.HOME -> HomeScreen(
                         state = homeState,
+                        selectionStrategy = settings.selectionStrategy,
                         isExpandedScreen = isExpanded || useNavRail,
                         onInputChange = viewModel::updateInputText,
                         onParseClick = viewModel::parseInput,
                         onClearClick = viewModel::clearInputAndResults,
+                        onStrategyChange = viewModel::setSelectionStrategy,
                         onSelectFormat = viewModel::selectFormatForItem,
                         onDownloadItem = { item, fmt -> viewModel.downloadItem(item, fmt) },
+                        onDownloadCover = viewModel::downloadCover,
+                        onDirectUrlCopied = viewModel::showDirectUrlSnackbar,
                         onDownloadAll = viewModel::downloadAllParsedItems,
                         onConfirmDuplicateDownload = {
                             homeState.duplicatePrompt?.let { dup ->
@@ -323,6 +335,7 @@ private fun YuaMainApp(
                         settings = settings,
                         accountStatus = accountStatus,
                         updateState = updateState,
+                        onSelectionStrategyChange = viewModel::setSelectionStrategy,
                         onQualityChange = viewModel::setQualityPreference,
                         onCodecChange = viewModel::setCodecPreference,
                         onSelectMediaStore = viewModel::setStorageMediaStore,

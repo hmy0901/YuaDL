@@ -10,8 +10,11 @@ import kotlin.math.abs
 import kotlin.math.round
 
 /**
- * Pure-Kotlin ISO BMFF (MP4/MOV) box parser for fast remote Range probing
- * and local file inspection without external native dependencies.
+ * Pure-Kotlin ISO BMFF (MP4/MOV) box parser supporting:
+ * - Faststart (`ftyp` + `moov` at front) and tail `moov` (after 32-bit or >4GB 64-bit `mdat`)
+ * - Graceful partial `moov` traversal when `moov` exceeds the bounded probe window
+ * - Exact `tkhd` rotation matrix handling, `stsd` codec & `hvcC` 10-bit detection,
+ *   `colr` (HDR10/HLG/SDR) + `dvcC`/`dvvC` (Dolby Vision), `stts` FPS, `stsz`/`btrt`/`esds` bitrates
  */
 object Mp4HeaderParser {
 
@@ -30,6 +33,7 @@ object Mp4HeaderParser {
         var stsdWidth: Int? = null,
         var stsdHeight: Int? = null,
         var codecFourCc: String? = null,
+        var videoBitDepth: Int? = null,
         var mdhdTimescale: Long = 0,
         var mdhdDuration: Long = 0,
         var totalSamples: Long = 0,
@@ -101,7 +105,6 @@ object Mp4HeaderParser {
                     else -> rawSize
                 }
                 if (atomSize < headerSize || offset + atomSize > fileLen + 16) {
-                    // Truncated top-level atom
                     if (type == "mdat" && offset + atomSize > fileLen) {
                         return ProbedMediaMetadata(
                             container = ftypBrand ?: "mp4",
@@ -126,7 +129,6 @@ object Mp4HeaderParser {
                         if (atomSize > headerSize) hasMdat = true
                     }
                     "moov" -> {
-                        // Cap moov read to 32 MB to keep memory bounded
                         if (atomSize <= 32L * 1024 * 1024) {
                             val buf = ByteArray(atomSize.toInt())
                             raf.seek(offset)
@@ -151,7 +153,8 @@ object Mp4HeaderParser {
             moovPayloadOffset = if (readUInt32(moov, 0) == 1L) 16 else 8,
             moovEnd = moov.size,
             containerBrand = ftypBrand,
-            totalFileSizeBytes = fileLen
+            totalFileSizeBytes = fileLen,
+            isPartialBuffer = false
         )
 
         val valid = hasFtyp && hasMdat && (parsed.hasVideoTrack || parsed.hasAudioTrack) && (parsed.durationMs ?: 0L) > 0L
@@ -165,12 +168,11 @@ object Mp4HeaderParser {
         return parsed.copy(isIntegrityValid = valid, integrityDetails = detail)
     }
 
-    /**
-     * Parses from an in-memory buffer that contains `ftyp` and a full or partial `moov` box.
-     */
     fun parseFromBuffer(
         buffer: ByteArray,
-        totalFileSizeBytes: Long?
+        totalFileSizeBytes: Long?,
+        supportsRangeResume: Boolean? = null,
+        resourceEtag: String? = null
     ): ProbedMediaMetadata? {
         val atoms = scanTopLevelAtoms(buffer)
         val ftyp = atoms.firstOrNull { it.type == "ftyp" }
@@ -180,6 +182,7 @@ object Mp4HeaderParser {
 
         val moov = atoms.firstOrNull { it.type == "moov" } ?: return null
         val start = (moov.offset + moov.headerSize).toInt()
+        val isPartial = moov.offset + moov.size > buffer.size
         val end = minOf(buffer.size, (moov.offset + moov.size).toInt())
         if (start >= end) return null
 
@@ -188,7 +191,10 @@ object Mp4HeaderParser {
             moovPayloadOffset = start,
             moovEnd = end,
             containerBrand = brand,
-            totalFileSizeBytes = totalFileSizeBytes
+            totalFileSizeBytes = totalFileSizeBytes,
+            isPartialBuffer = isPartial,
+            supportsRangeResume = supportsRangeResume,
+            resourceEtag = resourceEtag
         )
     }
 
@@ -197,7 +203,10 @@ object Mp4HeaderParser {
         moovPayloadOffset: Int,
         moovEnd: Int,
         containerBrand: String?,
-        totalFileSizeBytes: Long?
+        totalFileSizeBytes: Long?,
+        isPartialBuffer: Boolean = false,
+        supportsRangeResume: Boolean? = null,
+        resourceEtag: String? = null
     ): ProbedMediaMetadata {
         var mvhdDurationMs: Long? = null
         val tracks = mutableListOf<TrackParseResult>()
@@ -243,6 +252,7 @@ object Mp4HeaderParser {
         val videoDurMs = videoTrack?.let { computeDurationMs(it.mdhdDuration, it.mdhdTimescale) } ?: durationMs
         val audioDurMs = audioTrack?.let { computeDurationMs(it.mdhdDuration, it.mdhdTimescale) } ?: durationMs
 
+        // Strictly keep video-only bitrate from video track stsz or btrt (NEVER substitute total container bitrate!)
         val videoBitrateBps = when {
             videoTrack != null && videoTrack.totalTrackBytes > 0 && videoDurMs != null && videoDurMs > 0 ->
                 (videoTrack.totalTrackBytes * 8L * 1000L) / videoDurMs
@@ -258,6 +268,7 @@ object Mp4HeaderParser {
             else -> null
         }
 
+        val totalBitrateEstimated = videoBitrateBps == null && totalFileSizeBytes != null && durationMs != null && durationMs > 0
         val totalBitrateBps = when {
             totalFileSizeBytes != null && totalFileSizeBytes > 0 && durationMs != null && durationMs > 0 ->
                 (totalFileSizeBytes * 8L * 1000L) / durationMs
@@ -285,11 +296,13 @@ object Mp4HeaderParser {
             fps = fps,
             videoCodec = VideoCodec.fromString(videoTrack?.codecFourCc),
             rawVideoCodec = videoTrack?.codecFourCc,
+            videoBitDepth = videoTrack?.videoBitDepth,
             audioCodec = AudioCodec.fromString(audioTrack?.codecFourCc),
             rawAudioCodec = audioTrack?.codecFourCc,
             videoBitrateBps = videoBitrateBps,
             audioBitrateBps = audioBitrateBps,
             totalBitrateBps = totalBitrateBps,
+            totalBitrateIsEstimated = totalBitrateEstimated,
             dynamicRange = dynamicRange,
             colorPrimaries = videoTrack?.colorPrimaries,
             colorTransfer = videoTrack?.colorTransfer,
@@ -301,8 +314,15 @@ object Mp4HeaderParser {
             audioChannels = audioTrack?.audioChannels,
             hasVideoTrack = videoTrack != null,
             hasAudioTrack = audioTrack != null,
+            supportsRangeResume = supportsRangeResume,
+            resourceEtag = resourceEtag,
+            isPartialHeaderProbe = isPartialBuffer,
             isIntegrityValid = videoTrack != null || audioTrack != null,
-            integrityDetails = if (videoTrack != null) "Header probed successfully" else "No video track in moov"
+            integrityDetails = when {
+                videoTrack != null && isPartialBuffer -> "Header probed from bounded partial moov window"
+                videoTrack != null -> "Header probed successfully"
+                else -> "No video track in moov"
+            }
         )
     }
 
@@ -335,13 +355,11 @@ object Mp4HeaderParser {
         val version = buf[start].toInt() and 0xFF
         val matrixOffset = if (version == 1) start + 52 else start + 40
         val dimsOffset = if (version == 1) start + 88 else start + 76
-        if (matrixOffset + 16 <= end) {
-            // 3x3 matrix: [a, b, u, c, d, v, x, y, w] in 16.16 fixed point
+        if (matrixOffset + 20 <= end) {
             val a = readInt32(buf, matrixOffset)
             val b = readInt32(buf, matrixOffset + 4)
             val c = readInt32(buf, matrixOffset + 12)
             val d = readInt32(buf, matrixOffset + 16)
-            // 90 deg: a=0, b=65536, c=-65536, d=0; 270 deg: a=0, b=-65536, c=65536, d=0
             if (a == 0 && d == 0 && abs(b) > 0 && abs(c) > 0) {
                 tr.isRotated90Or270 = true
             }
@@ -409,7 +427,6 @@ object Mp4HeaderParser {
 
         when (tr.handlerType) {
             "vide" -> {
-                // VisualSampleEntry: header(8) + reserved(6) + data_ref(2) + pre_def/res(16) + w(2) + h(2)
                 if (entryStart + 36 <= entryEnd) {
                     val w = readUInt16(buf, entryStart + 32)
                     val h = readUInt16(buf, entryStart + 34)
@@ -432,6 +449,32 @@ object Mp4HeaderParser {
                                     }
                                 }
                             }
+                            "hvcC" -> {
+                                // HEVCDecoderConfigurationRecord (ISO/IEC 14496-15):
+                                // byte 17: bitDepthLumaMinus8 (lower 3 bits) => bitDepth = 8 + (byte[17] & 0x07)
+                                if (spStart + 18 <= sbEnd) {
+                                    val bitDepthLumaMinus8 = buf[spStart + 17].toInt() and 0x07
+                                    val depth = 8 + bitDepthLumaMinus8
+                                    if (depth in 8..12) tr.videoBitDepth = depth
+                                }
+                            }
+                            "avcC" -> {
+                                if (spStart + 4 <= sbEnd) {
+                                    val profileIdc = buf[spStart + 1].toInt() and 0xFF
+                                    tr.videoBitDepth = if (profileIdc == 110) 10 else 8
+                                }
+                            }
+                            "av1C" -> {
+                                if (spStart + 3 <= sbEnd) {
+                                    val highBitdepth = (buf[spStart + 2].toInt() and 0x40) != 0
+                                    val twelveBit = (buf[spStart + 2].toInt() and 0x20) != 0
+                                    tr.videoBitDepth = when {
+                                        highBitdepth && twelveBit -> 12
+                                        highBitdepth -> 10
+                                        else -> 8
+                                    }
+                                }
+                            }
                             "dvcC", "dvvC" -> tr.hasDolbyVision = true
                             "btrt" -> {
                                 if (spStart + 12 <= sbEnd) {
@@ -444,7 +487,6 @@ object Mp4HeaderParser {
                 }
             }
             "soun" -> {
-                // AudioSampleEntry v0: header(8) + res(6) + data_ref(2) + version(2) + rev(2) + vendor(4) + channels(2) + sampleSize(2) + pre(2) + res(2) + sampleRate(4)
                 if (entryStart + 36 <= entryEnd) {
                     val version = readUInt16(buf, entryStart + 16)
                     val ch = readUInt16(buf, entryStart + 24)
@@ -475,12 +517,10 @@ object Mp4HeaderParser {
     }
 
     private fun parseEsdsAvgBitrate(buf: ByteArray, start: Int, end: Int): Long? {
-        // Scan inside esds payload (skip 4 bytes version/flags) for DecoderConfigDescriptor tag 0x04
         var i = start + 4
         while (i + 15 < end) {
             if ((buf[i].toInt() and 0xFF) == 0x04) {
                 var p = i + 1
-                // Skip variable-length size bytes (up to 4 bytes with MSB continuation)
                 var count = 0
                 while (p < end && count < 4) {
                     val b = buf[p].toInt() and 0xFF
@@ -488,7 +528,6 @@ object Mp4HeaderParser {
                     count++
                     if ((b and 0x80) == 0) break
                 }
-                // DecoderConfigDescriptor payload: objectType(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
                 if (p + 13 <= end) {
                     val avg = readUInt32(buf, p + 9)
                     if (avg in 8_000L..5_000_000L) return avg
@@ -526,7 +565,6 @@ object Mp4HeaderParser {
             tr.totalTrackBytes = uniformSize * sampleCount
             return
         }
-        // Only compute exact track bytes if the full table fits inside our buffer
         val neededEnd = start + 12 + sampleCount * 4L
         if (neededEnd > end) return
         var sum = 0L
@@ -543,8 +581,8 @@ object Mp4HeaderParser {
     private fun inferDynamicRange(hasDolbyVision: Boolean, primaries: Int?, transfer: Int?): DynamicRange {
         if (hasDolbyVision) return DynamicRange.DOLBY_VISION
         return when (transfer) {
-            16 -> DynamicRange.HDR10 // SMPTE ST 2084 (PQ)
-            18 -> DynamicRange.HLG   // ARIB STD-B67 (HLG)
+            16 -> DynamicRange.HDR10
+            18 -> DynamicRange.HLG
             1, 6, 13, 14, 15 -> DynamicRange.SDR
             else -> if (primaries == 9) DynamicRange.HDR_GENERIC else DynamicRange.UNKNOWN
         }
@@ -554,6 +592,8 @@ object Mp4HeaderParser {
         if (duration <= 0 || timescale <= 0) return null
         return (duration * 1000L) / timescale
     }
+
+    private val containerBoxTypes = setOf("moov", "trak", "mdia", "minf", "stbl")
 
     private inline fun iterateChildBoxes(
         buf: ByteArray,
@@ -575,10 +615,14 @@ object Mp4HeaderParser {
                 else -> rawSize
             }
             if (boxSize < headerSize) break
-            val next = minOf(end.toLong(), pos.toLong() + boxSize).toInt()
-            onBox(type, pos + headerSize, next)
-            if (pos + boxSize > end) break
-            pos = next
+            val truncated = pos.toLong() + boxSize > end.toLong()
+            val clampedEnd = minOf(end.toLong(), pos.toLong() + boxSize).toInt()
+            // Always descend into container boxes even when truncated so mvhd/tkhd/mdhd/stsd/stts are still parsed!
+            if (!truncated || type in containerBoxTypes) {
+                onBox(type, pos + headerSize, clampedEnd)
+            }
+            if (truncated) break
+            pos = clampedEnd
         }
     }
 

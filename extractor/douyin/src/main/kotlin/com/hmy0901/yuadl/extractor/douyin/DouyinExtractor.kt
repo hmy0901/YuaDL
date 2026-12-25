@@ -3,6 +3,7 @@ package com.hmy0901.yuadl.extractor.douyin
 import com.hmy0901.yuadl.core.media.DefaultMediaInspector
 import com.hmy0901.yuadl.core.media.MediaInspector
 import com.hmy0901.yuadl.core.model.AudioCodec
+import com.hmy0901.yuadl.core.model.AuthContext
 import com.hmy0901.yuadl.core.model.DeclaredMediaMetadata
 import com.hmy0901.yuadl.core.model.DynamicRange
 import com.hmy0901.yuadl.core.model.ExtractionNotice
@@ -35,14 +36,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.net.URI
+import kotlin.math.roundToInt
 
 class DouyinExtractor(
     private val httpClient: OkHttpClient = YuaHttpClientFactory.createDefaultClient(),
@@ -53,6 +53,7 @@ class DouyinExtractor(
     private val enableRemoteHeaderProbe: Boolean = true,
     private val webDetailBaseUrl: String = "https://www.douyin.com",
     private val sharePageBaseUrl: String = "https://www.iesdouyin.com",
+    private val fallbackSharePageBaseUrl: String = "https://m.douyin.com",
     private val playApiBaseUrl: String = "https://aweme.snssdk.com"
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -60,19 +61,22 @@ class DouyinExtractor(
 
     suspend fun extract(rawInput: String): ExtractionResult = withContext(Dispatchers.IO) {
         val urls = ShareTextUrlExtractor.extractUrls(rawInput)
+        val rawIdMatch = rawIdRegex.matchEntire(rawInput.trim())?.groupValues?.getOrNull(1)
+
         val targetUrl = urls.firstOrNull { ShareTextUrlExtractor.detectPlatform(it) == Platform.DOUYIN }
             ?: urls.firstOrNull()
+            ?: rawIdMatch?.let { "$webDetailBaseUrl/video/$it" }
             ?: return@withContext ExtractionResult.Failure(
                 ExtractorError.InvalidInput("No valid Douyin URL found in input")
             )
 
         if (isTikTokUrl(targetUrl)) {
             return@withContext ExtractionResult.Failure(
-                ExtractorError.UnsupportedUrl("TikTok is not supported in Phase 1; YuaDL currently supports Douyin (China) and Weibo only.")
+                ExtractorError.UnsupportedUrl("TikTok is not supported; YuaDL currently supports Douyin (China) and Weibo only.")
             )
         }
 
-        if (ShareTextUrlExtractor.detectPlatform(targetUrl) != Platform.DOUYIN && !looksLikeRawDouyinId(rawInput)) {
+        if (ShareTextUrlExtractor.detectPlatform(targetUrl) != Platform.DOUYIN && rawIdMatch == null) {
             return@withContext ExtractionResult.Failure(
                 ExtractorError.UnsupportedUrl("URL is not a Douyin link: $targetUrl")
             )
@@ -92,6 +96,7 @@ class DouyinExtractor(
 
         val awemeId = extractAwemeId(resolvedUrl)
             ?: extractAwemeId(targetUrl)
+            ?: rawIdMatch
             ?: return@withContext ExtractionResult.Failure(
                 ExtractorError.UnsupportedUrl("Could not extract Douyin video ID from URL: $resolvedUrl")
             )
@@ -100,33 +105,32 @@ class DouyinExtractor(
         val userCookies = cookieProvider.getCookieHeader(Platform.DOUYIN)
         val notices = mutableListOf<ExtractionNotice>()
 
-        // Path 1: Authenticated Douyin web detail API (unlocks full bit_rate[] / HEVC / 60fps / 2K / 4K if user logged in)
+        // Path 1: Authenticated Douyin web detail API (when user optionally signed in)
+        // Also merges anonymous `ratio=default` master discovery if `play_addr.uri` is present!
         if (!userCookies.isNullOrBlank()) {
             val webDetailItem = tryExtractFromWebDetailApi(
                 awemeId = awemeId,
                 sourceUrl = targetUrl,
                 canonicalUrl = canonicalUrl,
-                cookieHeader = userCookies
+                cookieHeader = userCookies,
+                notices = notices
             )
             if (webDetailItem != null && webDetailItem.formats.isNotEmpty()) {
                 val ranked = formatSelector.rankFormats(webDetailItem.formats)
                 return@withContext ExtractionResult.Success(
-                    items = listOf(webDetailItem.copy(formats = ranked, notices = notices)),
-                    notices = notices
+                    items = listOf(webDetailItem.copy(formats = ranked, notices = notices.toList())),
+                    notices = notices.toList()
                 )
             }
             notices += ExtractionNotice(
                 code = ExtractionNoticeCode.FALLBACK_SHARE_ENDPOINT_USED,
-                message = "Douyin web detail API did not return stream details for current session; falling back to share metadata endpoint."
-            )
-        } else {
-            notices += ExtractionNotice(
-                code = ExtractionNoticeCode.LOGIN_MAY_UNLOCK_HIGHER_QUALITY,
-                message = "Not signed in to Douyin. Public share endpoint provides watermark-free streams up to 1080p when available; signing in may unlock additional HEVC/60fps/2K/4K bitrate tiers."
+                message = "Douyin web detail API did not return stream details for current session; falling back to public share metadata endpoint."
             )
         }
 
-        // Path 2: Public share page _ROUTER_DATA + watermark-free play endpoint resolution + real MP4 moov probing
+        // Path 2: Anonymous public share page (_ROUTER_DATA with iesdouyin -> m.douyin fallback)
+        // + multi-ratio watermark-free stream discovery (including `ratio=default` master bucket `/tos-cn-v-`)
+        // + bounded HTTP Range MP4 moov header probing (front faststart & tail moov after mdat)
         return@withContext extractFromSharePage(
             awemeId = awemeId,
             sourceUrl = targetUrl,
@@ -139,7 +143,8 @@ class DouyinExtractor(
         awemeId: String,
         sourceUrl: String,
         canonicalUrl: String,
-        cookieHeader: String
+        cookieHeader: String,
+        notices: MutableList<ExtractionNotice>
     ): MediaItem? {
         return runCatching {
             val url = "$webDetailBaseUrl/aweme/v1/web/aweme/detail/?aweme_id=$awemeId&device_platform=webapp&aid=6383"
@@ -160,7 +165,44 @@ class DouyinExtractor(
 
             val root = json.parseToJsonElement(body).jsonObject
             val detail = root["aweme_detail"]?.asObjectOrNull() ?: return null
-            parseAwemeDetailObject(detail, awemeId, sourceUrl, canonicalUrl)
+            val item = parseAwemeDetailObject(
+                detail = detail,
+                awemeId = awemeId,
+                sourceUrl = sourceUrl,
+                canonicalUrl = canonicalUrl,
+                authContext = AuthContext.AUTHENTICATED
+            ) ?: return null
+
+            // Even when authenticated, check `ratio=default` master source if video_id uri exists
+            val video = detail["video"]?.asObjectOrNull()
+            val videoUri = video?.get("play_addr")?.asObjectOrNull()?.get("uri")?.asStringOrNull()
+            val declaredW = video?.get("width")?.asIntOrNull()
+            val declaredH = video?.get("height")?.asIntOrNull()
+            if (!videoUri.isNullOrBlank()) {
+                val masterFormats = discoverRatioStreams(
+                    videoUri = videoUri,
+                    rawPlayUrls = emptyList(),
+                    ratios = listOf("default"),
+                    declaredW = declaredW,
+                    declaredH = declaredH,
+                    durationMs = item.durationMs
+                )
+                val existingKeys = item.formats.map { normalizeAssetKey(it.videoUrl) }.toMutableSet()
+                val additional = masterFormats.filter { existingKeys.add(normalizeAssetKey(it.videoUrl)) }
+                if (additional.isNotEmpty()) {
+                    val merged = item.formats + additional
+                    if (merged.any { it.isMasterSource }) {
+                        val bestMaster = formatSelector.rankFormats(merged.filter { it.isMasterSource }).firstOrNull()
+                        notices += ExtractionNotice(
+                            code = ExtractionNoticeCode.MASTER_STREAM_DISCOVERED,
+                            message = "Discovered Douyin master source stream.",
+                            detailArg = bestMaster?.qualityTierLabel
+                        )
+                    }
+                    return item.copy(formats = formatSelector.rankFormats(merged))
+                }
+            }
+            item
         }.getOrNull()
     }
 
@@ -168,7 +210,8 @@ class DouyinExtractor(
         detail: JsonObject,
         awemeId: String,
         sourceUrl: String,
-        canonicalUrl: String
+        canonicalUrl: String,
+        authContext: AuthContext = AuthContext.AUTHENTICATED
     ): MediaItem? {
         val video = detail["video"]?.asObjectOrNull() ?: return null
         val desc = detail["desc"]?.asStringOrNull()?.trim().orEmpty()
@@ -177,7 +220,7 @@ class DouyinExtractor(
         val authorId = author?.get("uid")?.asStringOrNull() ?: author?.get("sec_uid")?.asStringOrNull().orEmpty()
         val durationMs = video["duration"]?.asLongOrNull()?.takeIf { it > 0 }
         val createTime = detail["create_time"]?.asLongOrNull()
-        val coverUrl = extractFirstUrl(video["origin_cover"]) ?: extractFirstUrl(video["cover"])
+        val coverUrl = extractBestCoverUrl(video)
 
         val headers = mapOf(
             "User-Agent" to YuaHttpClientFactory.DESKTOP_CHROME_UA,
@@ -187,9 +230,6 @@ class DouyinExtractor(
         val candidates = mutableListOf<MediaFormat>()
         val seenKeys = linkedSetOf<String>()
 
-        // Collect separate audio URLs if present (for DASH / width==0 audio entries)
-        val audioOnlyEntries = mutableListOf<Pair<String, Long?>>()
-
         val bitRates = video["bit_rate"]?.asArrayOrNull().orEmpty()
         for ((index, el) in bitRates.withIndex()) {
             val brObj = el.asObjectOrNull() ?: continue
@@ -198,12 +238,13 @@ class DouyinExtractor(
             if (urlList.isEmpty()) continue
             val w = playAddr["width"]?.asIntOrNull() ?: 0
             val h = playAddr["height"]?.asIntOrNull() ?: 0
-            val declaredBr = brObj["bit_rate"]?.asLongOrNull()
+            val declaredBr = brObj["bit_rate"]?.asLongOrNull()?.takeIf { it > 0 }
 
             // Filter audio-only DASH tracks (avoid downloading audio-only file as video!)
-            if (w <= 0 || h <= 0) {
-                audioOnlyEntries += urlList.first() to declaredBr
-                continue
+            if (w <= 0 || h <= 0) continue
+
+            val videoExtraObj = brObj["video_extra"]?.asStringOrNull()?.let { raw ->
+                runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
             }
 
             val gearName = brObj["gear_name"]?.asStringOrNull() ?: "tier_$index"
@@ -213,28 +254,38 @@ class DouyinExtractor(
                 gearName.contains("hevc", ignoreCase = true) ||
                 gearName.contains("bytevc1", ignoreCase = true)
             val codecStr = brObj["format"]?.asStringOrNull()
+                ?: videoExtraObj?.get("codec_type")?.asStringOrNull()
             val vcodec = when {
-                gearName.contains("av1", ignoreCase = true) -> VideoCodec.AV1
+                gearName.contains("av1", ignoreCase = true) || codecStr?.contains("av1", ignoreCase = true) == true -> VideoCodec.AV1
                 isH265 -> VideoCodec.HEVC
                 else -> VideoCodec.fromString(codecStr).takeIf { it != VideoCodec.UNKNOWN } ?: VideoCodec.H264
             }
-            val fps = brObj["FPS"]?.asDoubleOrNull() ?: brObj["fps"]?.asDoubleOrNull()
-            val hdrType = brObj["HDR_type"]?.asStringOrNull() ?: brObj["hdr_type"]?.asStringOrNull()
-            val hdrBit = brObj["HDR_bit"]?.asStringOrNull() ?: brObj["hdr_bit"]?.asStringOrNull()
+            val fps = brObj["FPS"]?.asDoubleOrNull()
+                ?: brObj["fps"]?.asDoubleOrNull()
+                ?: videoExtraObj?.get("fps")?.asDoubleOrNull()
+            val hdrType = brObj["HDR_type"]?.asStringOrNull()
+                ?: brObj["hdr_type"]?.asStringOrNull()
+                ?: videoExtraObj?.get("HDR_type")?.asStringOrNull()
+            val hdrBit = brObj["HDR_bit"]?.asStringOrNull()
+                ?: brObj["hdr_bit"]?.asStringOrNull()
+                ?: videoExtraObj?.get("HDR_bit")?.asStringOrNull()
             val dynamicRange = parseDouyinDynamicRange(hdrType, hdrBit)
+            val bitDepth = hdrBit?.toIntOrNull()?.takeIf { it == 8 || it == 10 || it == 12 }
             val dataSize = playAddr["data_size"]?.asLongOrNull()?.takeIf { it > 0 }
-            val urlKey = playAddr["url_key"]?.asStringOrNull() ?: normalizeAssetKey(urlList.first())
-            if (!seenKeys.add(urlKey)) continue
 
             val primaryUrl = urlList.first()
-            val wmStatus = when {
-                primaryUrl.contains("/playwm/") -> WatermarkStatus.HAS_WATERMARK
-                else -> WatermarkStatus.NO_WATERMARK
-            }
+            val urlKey = playAddr["url_key"]?.asStringOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "${it}|${vcodec.name}|${w}x${h}|${declaredBr ?: 0}" }
+                ?: normalizeAssetKey(primaryUrl)
+            if (!seenKeys.add(urlKey)) continue
+
+            val wmStatus = if (primaryUrl.contains("/playwm/")) WatermarkStatus.HAS_WATERMARK else WatermarkStatus.NO_WATERMARK
+            val isMaster = isMasterCdnUrl(primaryUrl)
 
             candidates += MediaFormat(
                 id = "dy_br_${gearName}_${index}",
-                formatLabel = buildDouyinLabel(w, h, fps, vcodec, dynamicRange, gearName),
+                formatLabel = buildDouyinLabel(w, h, fps, vcodec, bitDepth, dynamicRange, gearName),
                 videoUrl = primaryUrl,
                 backupUrls = urlList.drop(1),
                 deliveryType = StreamDeliveryType.PROGRESSIVE_MP4,
@@ -245,7 +296,8 @@ class DouyinExtractor(
                     height = h,
                     fps = fps,
                     videoCodec = vcodec,
-                    rawVideoCodec = if (isH265) "hevc" else "h264",
+                    rawVideoCodec = if (isH265) "hevc" else codecStr ?: "h264",
+                    videoBitDepth = bitDepth,
                     audioCodec = AudioCodec.AAC,
                     totalBitrateBps = declaredBr,
                     dynamicRange = dynamicRange,
@@ -253,6 +305,8 @@ class DouyinExtractor(
                     fileSizeBytes = dataSize,
                     durationMs = durationMs
                 ),
+                isMasterSource = isMaster,
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(primaryUrl),
                 sourceNote = "Douyin web detail bit_rate ($gearName)"
             )
         }
@@ -268,13 +322,16 @@ class DouyinExtractor(
             if (urlList.isEmpty()) return@forEach
             val w = addr["width"]?.asIntOrNull() ?: video["width"]?.asIntOrNull()
             val h = addr["height"]?.asIntOrNull() ?: video["height"]?.asIntOrNull()
-            val urlKey = addr["url_key"]?.asStringOrNull() ?: normalizeAssetKey(urlList.first())
+            val primaryUrl = urlList.first()
+            val urlKey = addr["url_key"]?.asStringOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "${it}|${hintCodec.name}|${w ?: 0}x${h ?: 0}" }
+                ?: normalizeAssetKey(primaryUrl)
             if (!seenKeys.add(urlKey)) return@forEach
 
-            val primaryUrl = urlList.first()
             candidates += MediaFormat(
                 id = "dy_$field",
-                formatLabel = buildDouyinLabel(w, h, null, hintCodec, DynamicRange.UNKNOWN, field),
+                formatLabel = buildDouyinLabel(w, h, null, hintCodec, null, DynamicRange.UNKNOWN, field),
                 videoUrl = primaryUrl,
                 backupUrls = urlList.drop(1),
                 deliveryType = StreamDeliveryType.PROGRESSIVE_MP4,
@@ -288,16 +345,18 @@ class DouyinExtractor(
                     fileSizeBytes = addr["data_size"]?.asLongOrNull()?.takeIf { it > 0 },
                     durationMs = durationMs
                 ),
+                isMasterSource = isMasterCdnUrl(primaryUrl),
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(primaryUrl),
                 sourceNote = "Douyin $field"
             )
         }
 
         if (candidates.isEmpty()) return null
 
-        // Probe top 2 candidates via HTTP Range so declared values are verified against real moov headers
+        // Probe top 4 candidates via HTTP Range so declared values are verified against real MP4 headers
         val enriched = if (enableRemoteHeaderProbe) {
             val preRanked = formatSelector.rankFormats(candidates)
-            val topIds = preRanked.take(2).map { it.id }.toSet()
+            val topIds = preRanked.take(4).map { it.id }.toSet()
             coroutineScope {
                 preRanked.map { fmt ->
                     if (fmt.id in topIds) {
@@ -317,6 +376,7 @@ class DouyinExtractor(
         return MediaItem(
             id = awemeId,
             platform = Platform.DOUYIN,
+            authContext = authContext,
             sourceUrl = sourceUrl,
             canonicalUrl = canonicalUrl,
             title = desc.ifBlank { "Douyin_$awemeId" },
@@ -336,32 +396,52 @@ class DouyinExtractor(
         canonicalUrl: String,
         notices: MutableList<ExtractionNotice>
     ): ExtractionResult {
-        val shareUrl = "$sharePageBaseUrl/share/video/$awemeId/"
-        val html = try {
-            val req = Request.Builder()
-                .url(shareUrl)
-                .header("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .header("Accept-Language", "zh-CN,zh;q=0.9")
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 429) {
-                    return ExtractionResult.Failure(ExtractorError.RateLimited("Douyin rate limited share page request (HTTP 429)"))
+        val shareBases = listOf(sharePageBaseUrl, fallbackSharePageBaseUrl).distinct()
+        var routerJsonStr: String? = null
+        var lastError: ExtractorError? = null
+
+        for (base in shareBases) {
+            val shareUrl = "$base/share/video/$awemeId/"
+            try {
+                val req = Request.Builder()
+                    .url(shareUrl)
+                    .header("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9")
+                    .get()
+                    .build()
+                val html = httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 429) {
+                        lastError = ExtractorError.RateLimited("Douyin rate limited share page request (HTTP 429)")
+                        return@use null
+                    }
+                    if (!resp.isSuccessful) {
+                        lastError = ExtractorError.NetworkError("Douyin share page returned HTTP ${resp.code}")
+                        return@use null
+                    }
+                    resp.body?.string().orEmpty()
                 }
-                if (!resp.isSuccessful) {
-                    return ExtractionResult.Failure(ExtractorError.NetworkError("Douyin share page returned HTTP ${resp.code}"))
+                if (!html.isNullOrBlank()) {
+                    val extracted = extractRouterDataJson(html)
+                    if (extracted != null) {
+                        routerJsonStr = extracted
+                        break
+                    } else {
+                        lastError = ExtractorError.ParseError(
+                            "Unable to locate _ROUTER_DATA in Douyin share page ($base)"
+                        )
+                    }
                 }
-                resp.body?.string().orEmpty()
+            } catch (e: IOException) {
+                lastError = ExtractorError.NetworkError("Network error fetching Douyin share page: ${e.message}", e)
             }
-        } catch (e: IOException) {
-            return ExtractionResult.Failure(ExtractorError.NetworkError("Network error fetching Douyin share page: ${e.message}", e))
         }
 
-        val routerJsonStr = extractRouterDataJson(html)
-            ?: return ExtractionResult.Failure(
-                ExtractorError.ParseError("Unable to locate _ROUTER_DATA in Douyin share page (page structure changed or verification challenge returned)")
+        if (routerJsonStr == null) {
+            return ExtractionResult.Failure(
+                lastError ?: ExtractorError.ParseError("Unable to locate _ROUTER_DATA in Douyin share page")
             )
+        }
 
         val root = try {
             json.parseToJsonElement(routerJsonStr).jsonObject
@@ -397,119 +477,47 @@ class DouyinExtractor(
         val declaredH = video["height"]?.asIntOrNull()
         val durationMs = video["duration"]?.asLongOrNull()?.takeIf { it > 0 }
         val createTime = item["create_time"]?.asLongOrNull()
-        val coverUrl = extractFirstUrl(video["origin_cover"]) ?: extractFirstUrl(video["cover"])
+        val coverUrl = extractBestCoverUrl(video)
 
         val playAddr = video["play_addr"]?.asObjectOrNull()
         val videoUri = playAddr?.get("uri")?.asStringOrNull()
         val rawPlayUrls = playAddr?.let { extractUrlList(it) }.orEmpty()
 
-        val mobileHeaders = mapOf("User-Agent" to YuaHttpClientFactory.MOBILE_SAFARI_UA)
         val formats = mutableListOf<MediaFormat>()
+        val seenAssetKeys = linkedSetOf<String>()
 
         // If share page already populated bit_rate[], include those too
         val shareBitRates = video["bit_rate"]?.asArrayOrNull().orEmpty()
         if (shareBitRates.isNotEmpty()) {
-            parseAwemeDetailObject(item, awemeId, sourceUrl, canonicalUrl)?.formats?.let {
-                formats.addAll(it)
+            parseAwemeDetailObject(
+                detail = item,
+                awemeId = awemeId,
+                sourceUrl = sourceUrl,
+                canonicalUrl = canonicalUrl,
+                authContext = AuthContext.ANONYMOUS
+            )?.formats?.forEach { fmt ->
+                if (seenAssetKeys.add(normalizeAssetKey(fmt.videoUrl))) {
+                    formats += fmt
+                }
             }
         }
 
-        // Resolve watermark-free play endpoints & probe actual MP4 headers to prevent Douyin's ratio=1080p -> 576p downgrade!
-        val candidateRequests = mutableListOf<Triple<String, String, WatermarkStatus>>()
-        if (!videoUri.isNullOrBlank()) {
-            candidateRequests += Triple(
-                "play_1080p",
-                "$playApiBaseUrl/aweme/v1/play/?video_id=$videoUri&ratio=1080p&line=0",
-                WatermarkStatus.NO_WATERMARK
-            )
-            candidateRequests += Triple(
-                "play_720p",
-                "$playApiBaseUrl/aweme/v1/play/?video_id=$videoUri&ratio=720p&line=0",
-                WatermarkStatus.NO_WATERMARK
-            )
-        } else if (rawPlayUrls.isNotEmpty()) {
-            val first = rawPlayUrls.first()
-            val noWm = first.replace("/playwm/", "/play/")
-            candidateRequests += Triple("play_direct", noWm, if (noWm.contains("/playwm/")) WatermarkStatus.HAS_WATERMARK else WatermarkStatus.NO_WATERMARK)
-        }
-
-        // Resolve redirects in parallel and deduplicate identical CDN streams
-        val resolvedCandidates = coroutineScope {
-            candidateRequests.map { (tag, endpointUrl, expectedWm) ->
-                async {
-                    val cdnUrl = runCatching {
-                        redirectResolver.resolveFinalUrl(endpointUrl, YuaHttpClientFactory.MOBILE_SAFARI_UA)
-                    }.getOrDefault(endpointUrl)
-                    Triple(tag, cdnUrl, expectedWm)
-                }
-            }.awaitAll()
-        }
-
-        val uniqueByAssetPath = linkedMapOf<String, Triple<String, String, WatermarkStatus>>()
-        for (entry in resolvedCandidates) {
-            val key = normalizeAssetKey(entry.second)
-            if (!uniqueByAssetPath.containsKey(key)) {
-                uniqueByAssetPath[key] = entry
+        // Discover ALL anonymous watermark-free ratio endpoints:
+        // `default` resolves Douyin's master bucket `/tos-cn-v-` (2K / 4K / 60fps / 10-bit HEVC / high bitrate!)
+        // while `1080p`, `720p`, `540p`, `4k` uncover all distinct transcode tiers.
+        val discovered = discoverRatioStreams(
+            videoUri = videoUri,
+            rawPlayUrls = rawPlayUrls,
+            ratios = ANONYMOUS_PLAY_RATIOS,
+            declaredW = declaredW,
+            declaredH = declaredH,
+            durationMs = durationMs
+        )
+        for (fmt in discovered) {
+            if (seenAssetKeys.add(normalizeAssetKey(fmt.videoUrl))) {
+                formats += fmt
             }
         }
-
-        // Probe every unique CDN stream via HTTP Range moov header parser!
-        val probedFormats = coroutineScope {
-            uniqueByAssetPath.values.map { (tag, cdnUrl, expectedWm) ->
-                async {
-                    val probed: ProbedMediaMetadata? = if (enableRemoteHeaderProbe) {
-                        mediaInspector.probeRemoteMp4(cdnUrl, mobileHeaders)
-                    } else null
-
-                    // Reliable watermark determination:
-                    // Douyin's realtime watermark pipeline uses `/mps/realtime/` and appends ~3s outro.
-                    val watermarkStatus = when {
-                        cdnUrl.contains("/mps/realtime/", ignoreCase = true) || cdnUrl.contains("/playwm/", ignoreCase = true) ->
-                            WatermarkStatus.HAS_WATERMARK
-                        expectedWm == WatermarkStatus.NO_WATERMARK &&
-                            (probed == null || durationMs == null || probed.durationMs == null || (probed.durationMs!! - durationMs) < 2000L) ->
-                            WatermarkStatus.NO_WATERMARK
-                        else -> WatermarkStatus.UNKNOWN
-                    }
-
-                    val label = if (probed?.width != null && probed.height != null) {
-                        buildDouyinLabel(
-                            probed.width,
-                            probed.height,
-                            probed.fps,
-                            probed.videoCodec,
-                            probed.dynamicRange,
-                            tag
-                        )
-                    } else {
-                        "Douyin ($tag)"
-                    }
-
-                    MediaFormat(
-                        id = "dy_$tag",
-                        formatLabel = label,
-                        videoUrl = cdnUrl,
-                        deliveryType = StreamDeliveryType.PROGRESSIVE_MP4,
-                        httpHeaders = mobileHeaders,
-                        watermarkStatus = watermarkStatus,
-                        declared = DeclaredMediaMetadata(
-                            // Do NOT lie and stamp video.width/height as declared for a ratio endpoint that may return 720p or 576p!
-                            // Only record container & video duration as declared metadata; true resolution comes from probed moov.
-                            container = "mp4",
-                            durationMs = durationMs
-                        ),
-                        probed = probed,
-                        sourceNote = when {
-                            probed?.width != null && declaredW != null && minOf(probed.width!!, probed.height!!) < minOf(declaredW, declaredH ?: declaredW) ->
-                                "Douyin CDN ($tag) — actual probed ${probed.width}x${probed.height} (source declared ${declaredW}x${declaredH})"
-                            else -> "Douyin CDN ($tag)"
-                        }
-                    )
-                }
-            }.awaitAll()
-        }
-
-        formats.addAll(probedFormats)
 
         if (formats.isEmpty()) {
             return ExtractionResult.Failure(
@@ -524,10 +532,36 @@ class DouyinExtractor(
             )
         }
 
+        if (formats.any { it.probed?.isPartialHeaderProbe == true }) {
+            notices += ExtractionNotice(
+                code = ExtractionNoticeCode.PARTIAL_MOOV_PROBED,
+                message = "One or more high-bitrate streams have large MP4 metadata headers; resolution and codec were verified via bounded header probe."
+            )
+        }
+
         val ranked = formatSelector.rankFormats(formats)
+        val masterFormat = ranked.firstOrNull { it.isMasterSource }
+        if (masterFormat != null) {
+            notices += ExtractionNotice(
+                code = ExtractionNoticeCode.MASTER_STREAM_DISCOVERED,
+                message = "Discovered Douyin anonymous master source stream (${masterFormat.qualityTierLabel}, no login required).",
+                detailArg = masterFormat.qualityTierLabel
+            )
+        } else {
+            val topShort = ranked.firstOrNull()?.shortEdge ?: 0
+            val declaredShort = if (declaredW != null && declaredH != null) minOf(declaredW, declaredH) else 0
+            if (declaredShort == 0 || topShort < declaredShort || topShort <= 1080) {
+                notices += ExtractionNotice(
+                    code = ExtractionNoticeCode.LOGIN_MAY_UNLOCK_HIGHER_QUALITY,
+                    message = "This video did not expose an anonymous master stream; signing in may unlock additional tiers if provided by Douyin."
+                )
+            }
+        }
+
         val mediaItem = MediaItem(
             id = awemeId,
             platform = Platform.DOUYIN,
+            authContext = AuthContext.ANONYMOUS,
             sourceUrl = sourceUrl,
             canonicalUrl = canonicalUrl,
             title = desc.ifBlank { "Douyin_$awemeId" },
@@ -538,17 +572,181 @@ class DouyinExtractor(
             durationMs = durationMs ?: ranked.firstOrNull()?.effectiveDurationMs,
             createdAtEpochSec = createTime,
             formats = ranked,
-            notices = notices
+            notices = notices.toList()
         )
 
-        return ExtractionResult.Success(items = listOf(mediaItem), notices = notices)
+        return ExtractionResult.Success(items = listOf(mediaItem), notices = notices.toList())
+    }
+
+    private suspend fun discoverRatioStreams(
+        videoUri: String?,
+        rawPlayUrls: List<String>,
+        ratios: List<String>,
+        declaredW: Int?,
+        declaredH: Int?,
+        durationMs: Long?
+    ): List<MediaFormat> {
+        val mobileHeaders = mapOf("User-Agent" to YuaHttpClientFactory.MOBILE_SAFARI_UA)
+        val candidateRequests = mutableListOf<Triple<String, String, WatermarkStatus>>()
+        if (!videoUri.isNullOrBlank()) {
+            for (ratio in ratios) {
+                candidateRequests += Triple(
+                    "play_$ratio",
+                    "$playApiBaseUrl/aweme/v1/play/?video_id=$videoUri&ratio=$ratio&line=0",
+                    WatermarkStatus.NO_WATERMARK
+                )
+            }
+        } else if (rawPlayUrls.isNotEmpty()) {
+            val first = rawPlayUrls.first()
+            val noWm = first.replace("/playwm/", "/play/")
+            candidateRequests += Triple(
+                "play_direct",
+                noWm,
+                if (noWm.contains("/playwm/")) WatermarkStatus.HAS_WATERMARK else WatermarkStatus.NO_WATERMARK
+            )
+        }
+
+        if (candidateRequests.isEmpty()) return emptyList()
+
+        // Resolve redirects in parallel (discarding any HTTP 4xx/5xx unsupported ratios)
+        val resolvedCandidates = coroutineScope {
+            candidateRequests.map { (tag, endpointUrl, expectedWm) ->
+                async {
+                    val cdnUrl = resolvePlayEndpointUrl(endpointUrl) ?: return@async null
+                    Triple(tag, cdnUrl, expectedWm)
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        // Collapse ONLY truly identical CDN object paths while keeping mirrors as backupUrls
+        data class UniqueCandidate(
+            val tag: String,
+            val primaryUrl: String,
+            val backupUrls: MutableList<String>,
+            val expectedWm: WatermarkStatus
+        )
+
+        val uniqueByAssetPath = linkedMapOf<String, UniqueCandidate>()
+        for ((tag, cdnUrl, expectedWm) in resolvedCandidates) {
+            val key = normalizeAssetKey(cdnUrl)
+            val existing = uniqueByAssetPath[key]
+            if (existing == null) {
+                uniqueByAssetPath[key] = UniqueCandidate(tag, cdnUrl, mutableListOf(), expectedWm)
+            } else if (cdnUrl != existing.primaryUrl && cdnUrl !in existing.backupUrls) {
+                existing.backupUrls += cdnUrl
+            }
+        }
+
+        // Probe every unique CDN stream via bounded HTTP Range moov header parser
+        return coroutineScope {
+            uniqueByAssetPath.values.map { candidate ->
+                async {
+                    val probed: ProbedMediaMetadata? = if (enableRemoteHeaderProbe) {
+                        mediaInspector.probeRemoteMp4(candidate.primaryUrl, mobileHeaders)
+                    } else null
+
+                    val isMaster = isMasterCdnUrl(candidate.primaryUrl)
+                    val probedDur = probed?.durationMs
+                    val watermarkStatus = when {
+                        candidate.primaryUrl.contains("/mps/realtime/", ignoreCase = true) ||
+                            candidate.primaryUrl.contains("/playwm/", ignoreCase = true) ->
+                            WatermarkStatus.HAS_WATERMARK
+                        candidate.expectedWm == WatermarkStatus.NO_WATERMARK &&
+                            (probedDur == null || durationMs == null || (probedDur - durationMs) < 2000L) ->
+                            WatermarkStatus.NO_WATERMARK
+                        else -> WatermarkStatus.UNKNOWN
+                    }
+
+                    val label = if (probed?.width != null && probed.height != null) {
+                        buildDouyinLabel(
+                            width = probed.width,
+                            height = probed.height,
+                            fps = probed.fps,
+                            codec = probed.videoCodec,
+                            bitDepth = probed.videoBitDepth,
+                            hdr = probed.dynamicRange,
+                            fallbackTag = candidate.tag
+                        )
+                    } else {
+                        "Douyin (${candidate.tag})"
+                    }
+
+                    MediaFormat(
+                        id = "dy_${candidate.tag}",
+                        formatLabel = label,
+                        videoUrl = candidate.primaryUrl,
+                        backupUrls = candidate.backupUrls,
+                        deliveryType = StreamDeliveryType.PROGRESSIVE_MP4,
+                        httpHeaders = mobileHeaders,
+                        watermarkStatus = watermarkStatus,
+                        declared = DeclaredMediaMetadata(
+                            // Never lie by stamping video.width/height onto a transcode tier;
+                            // real resolution/codec/FPS/bitrate come strictly from probed MP4 headers.
+                            container = "mp4",
+                            durationMs = durationMs
+                        ),
+                        probed = probed,
+                        isMasterSource = isMaster,
+                        urlExpiresAtEpochSec = parseUrlExpiryEpochSec(candidate.primaryUrl),
+                        sourceNote = when {
+                            isMaster -> "Douyin CDN master (${candidate.tag})"
+                            probed?.width != null && declaredW != null &&
+                                minOf(probed.width!!, probed.height!!) < minOf(declaredW, declaredH ?: declaredW) ->
+                                "Douyin CDN (${candidate.tag}) — probed ${probed.width}x${probed.height} (post declared ${declaredW}x${declaredH})"
+                            else -> "Douyin CDN (${candidate.tag})"
+                        }
+                    )
+                }
+            }.awaitAll()
+        }
+    }
+
+    /**
+     * Resolves a Douyin `/aweme/v1/play/` redirect chain using `Range: bytes=0-0` so we never
+     * trigger a full-file transfer during redirect discovery, and returns null if the ratio
+     * endpoint responds with HTTP 4xx/5xx.
+     */
+    private fun resolvePlayEndpointUrl(endpointUrl: String, maxHops: Int = 5): String? {
+        var current = endpointUrl
+        var redirected = false
+        repeat(maxHops) {
+            val req = Request.Builder()
+                .url(current)
+                .header("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
+                .header("Range", "bytes=0-0")
+                .get()
+                .build()
+            val next = runCatching {
+                noRedirectClient.newCall(req).execute().use { resp ->
+                    val loc = resp.header("Location")
+                    when {
+                        resp.code in 300..399 && !loc.isNullOrBlank() -> {
+                            redirected = true
+                            val resolved = runCatching { URI(current).resolve(loc).toString() }.getOrDefault(loc)
+                            // Stop immediately once redirected onto a Douyin video object URL;
+                            // avoids an unnecessary extra request before MediaInspector probes it.
+                            if (resolved.contains("/video/tos/", ignoreCase = true)) {
+                                return resolved
+                            }
+                            resolved
+                        }
+                        resp.code in 200..299 || resp.code == 416 -> return current
+                        else -> return if (redirected && current.contains("/video/", ignoreCase = true)) current else null
+                    }
+                }
+            }.getOrNull() ?: return null
+            current = next
+        }
+        return current
     }
 
     companion object {
+        private val ANONYMOUS_PLAY_RATIOS = listOf("default", "1080p", "720p", "540p", "4k")
         private val awemeIdRegex = Regex("""/(?:video|note|slides)/(\d{15,22})""")
         private val modalIdRegex = Regex("""[?&]modal_id=(\d{15,22})""")
         private val rawIdRegex = Regex("""^\s*(\d{15,22})\s*$""")
         private val routerDataRegex = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>""", setOf(RegexOption.DOT_MATCHES_ALL))
+        private val expiryParamRegex = Regex("""[?&](?:x-expires|expires|dy_q)=(\d{9,11})\b""", RegexOption.IGNORE_CASE)
 
         fun isTikTokUrl(url: String): Boolean {
             val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -571,11 +769,19 @@ class DouyinExtractor(
         fun extractRouterDataJson(html: String): String? =
             routerDataRegex.find(html)?.groupValues?.getOrNull(1)
 
+        fun isMasterCdnUrl(url: String): Boolean =
+            url.contains("/tos-cn-v-", ignoreCase = true)
+
         fun normalizeAssetKey(url: String): String {
             val noQuery = url.substringBefore('?')
             val videoIdx = noQuery.indexOf("/video/")
-            return if (videoIdx >= 0) noQuery.substring(videoIdx) else noQuery
+            if (videoIdx >= 0) return noQuery.substring(videoIdx)
+            val path = runCatching { URI(noQuery).path }.getOrNull()
+            return if (!path.isNullOrBlank()) path else noQuery
         }
+
+        fun parseUrlExpiryEpochSec(url: String): Long? =
+            expiryParamRegex.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
 
         private fun parseDouyinDynamicRange(hdrType: String?, hdrBit: String?): DynamicRange {
             val combined = "${hdrType.orEmpty()} ${hdrBit.orEmpty()}".lowercase()
@@ -583,7 +789,7 @@ class DouyinExtractor(
                 combined.contains("dolby") -> DynamicRange.DOLBY_VISION
                 combined.contains("hdr10") || combined.contains("pq") || hdrType == "1" -> DynamicRange.HDR10
                 combined.contains("hlg") || hdrType == "2" -> DynamicRange.HLG
-                hdrBit == "10" && !combined.contains("sdr") -> DynamicRange.HDR_GENERIC
+                hdrBit == "10" && !combined.contains("sdr") && combined.contains("hdr") -> DynamicRange.HDR_GENERIC
                 hdrType == "0" || combined.contains("sdr") -> DynamicRange.SDR
                 else -> DynamicRange.UNKNOWN
             }
@@ -594,17 +800,19 @@ class DouyinExtractor(
             height: Int?,
             fps: Double?,
             codec: VideoCodec,
+            bitDepth: Int?,
             hdr: DynamicRange,
             fallbackTag: String
         ): String {
             val parts = mutableListOf<String>()
             if (width != null && height != null) {
                 val shortEdge = minOf(width, height)
+                val longEdge = maxOf(width, height)
                 val tier = when {
-                    shortEdge >= 2160 -> "4K"
-                    shortEdge >= 1440 -> "2K"
-                    shortEdge >= 1080 -> "1080p"
-                    shortEdge >= 720 -> "720p"
+                    shortEdge >= 2160 || longEdge >= 3840 -> "4K"
+                    shortEdge >= 1440 || longEdge >= 2560 -> "2K"
+                    shortEdge >= 1080 || longEdge >= 1920 -> "1080p"
+                    shortEdge >= 720 || longEdge >= 1280 -> "720p"
                     else -> "${shortEdge}p"
                 }
                 parts += "$tier (${width}x${height})"
@@ -612,10 +820,13 @@ class DouyinExtractor(
                 parts += fallbackTag
             }
             if (fps != null && fps > 0) {
-                parts += "${fps.toInt()}fps"
+                parts += "${fps.roundToInt()}fps"
             }
             if (codec != VideoCodec.UNKNOWN) {
                 parts += codec.displayName.substringBefore(" ")
+            }
+            if (bitDepth != null && bitDepth >= 10) {
+                parts += "${bitDepth}-bit"
             }
             if (hdr.isHdr) {
                 parts += hdr.name
@@ -623,8 +834,15 @@ class DouyinExtractor(
             return parts.joinToString(" · ")
         }
 
-        private fun extractFirstUrl(element: JsonElement?): String? =
-            element?.asObjectOrNull()?.let { extractUrlList(it).firstOrNull() }
+        private fun extractBestCoverUrl(video: JsonObject): String? {
+            val candidates = buildList {
+                video["origin_cover"]?.asObjectOrNull()?.let { addAll(extractUrlList(it)) }
+                video["cover"]?.asObjectOrNull()?.let { addAll(extractUrlList(it)) }
+                video["dynamic_cover"]?.asObjectOrNull()?.let { addAll(extractUrlList(it)) }
+            }
+            return candidates.firstOrNull { !it.contains(".heic", ignoreCase = true) }
+                ?: candidates.firstOrNull()
+        }
 
         private fun extractUrlList(obj: JsonObject): List<String> =
             obj["url_list"]?.asArrayOrNull()

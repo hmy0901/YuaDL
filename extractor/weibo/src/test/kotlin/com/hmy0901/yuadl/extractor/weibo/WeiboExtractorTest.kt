@@ -25,6 +25,10 @@ class WeiboExtractorTest {
         assertEquals("4967273022359838", WeiboExtractor.extractStatusId("https://weibo.com/u/7610808848?tabtype=newVideo&layerid=4967273022359838"))
         assertEquals("1034:4797699866951785", WeiboExtractor.extractVideoOid("https://weibo.com/tv/show/1034:4797699866951785?from=old_pc"))
         assertEquals("1034:4967272104787984", WeiboExtractor.extractVideoOid("https://video.weibo.com/show?fid=1034:4967272104787984"))
+        val unwrapped = WeiboExtractor.unwrapPassportVisitorUrl(
+            "https://passport.weibo.com/visitor/visitor?entry=krvideo&a=enter&url=https%3A%2F%2Fweibo.com%2Ftv%2Fshow%2F1034%3A4967272104787984%3Ffrom%3Dold_pc_videoshow&domain=.weibo.com"
+        )
+        assertEquals("1034:4967272104787984", WeiboExtractor.extractVideoOid(unwrapped))
     }
 
     @Test
@@ -156,16 +160,84 @@ class WeiboExtractorTest {
     }
 
     @Test
+    fun upgradesCoverToLargeAndFallsBackToComponentApiWhenPlaybackListEmpty() = runBlocking {
+        assertEquals(
+            "https://wx1.sinaimg.cn/large/abc123.jpg",
+            WeiboExtractor.upgradeWeiboCoverUrl("https://wx1.sinaimg.cn/orj480/abc123.jpg")
+        )
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/ajax/statuses/show") -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "ok": 1,
+                          "idstr": "4900000000000001",
+                          "text_raw": "Legacy post without playback_list",
+                          "user": {"idstr": "777", "screen_name": "LegacyUser"},
+                          "page_info": {
+                            "object_id": "1034:4900000000000001",
+                            "page_pic": "https://wx2.sinaimg.cn/mw690/cover_legacy.jpg",
+                            "media_info": {
+                              "video_title": "Legacy Component Fallback",
+                              "origin_total_bitrate": 38500000,
+                              "playback_list": []
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                    path.startsWith("/tv/api/component") -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "code": "100000",
+                          "data": {
+                            "Component_Play_Playinfo": {
+                              "urls": {
+                                "高清 1080P": "//f.video.weibocdn.com/o0/legacy1080.mp4?template=1920x1080.25.0&Expires=1798300123",
+                                "高清 720P": "//f.video.weibocdn.com/o0/legacy720.mp4?template=1280x720.25.0&Expires=1798300123"
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val extractor = WeiboExtractor(enableRemoteHeaderProbe = false, weiboBaseUrl = base, passportBaseUrl = base)
+            val res = extractor.extract("https://weibo.com/777/4900000000000001")
+            assertTrue("Expected Success via component fallback, got $res", res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+            assertEquals("https://wx2.sinaimg.cn/large/cover_legacy.jpg", item.coverUrl)
+            assertEquals(38_500_000L, item.originTotalBitrateBps)
+            assertEquals(2, item.formats.size)
+            assertEquals(1920, item.formats.first().effectiveWidth)
+            assertEquals(1798300123L, item.formats.first().urlExpiresAtEpochSec)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun liveWeiboExtractionFivePlusVideosIncluding4k60AndMixMedia() = runBlocking {
         assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
         val extractor = WeiboExtractor()
         val cases = listOf(
             "https://weibo.com/0/5359738250595157",                           // 4K 60fps
-            "https://video.weibo.com/show?fid=1034:4967272104787984",         // 4K 30fps via OID
+            "https://video.weibo.com/show?fid=1034:4967272104787984",         // 4K 30fps via OID (15.1 Mbps)
+            "https://weibo.com/0/5379056023372977",                           // 4K 50fps
             "https://weibo.com/0/5379295662049668",                           // 2K 60fps
             "https://weibo.com/tv/show/1034:4797699866951785",                // 1080p 30fps via TV OID
             "https://m.weibo.cn/status/4189191225395228",                     // 480p with declared bitrate=0 -> probed!
-            "https://m.weibo.cn/detail/5120561132606436"                      // 9-video mix_media post
+            "https://m.weibo.cn/detail/5120561132606436",                     // 9-video mix_media post
+            "http://t.cn/A6WTpbEu"                                            // t.cn short link -> passport unwrap -> 4K30!
         )
         for (url in cases) {
             val res = extractor.extract(url)
@@ -174,7 +246,7 @@ class WeiboExtractorTest {
             assertTrue("No items for $url", items.isNotEmpty())
             val first = items.first()
             val best = first.formats.first()
-            println("[LIVE WEIBO] url=$url items=${items.size} id=${first.id} best=${best.resolutionText} ${best.effectiveFps}fps ${best.effectiveVideoCodec} br=${best.effectiveTotalBitrateBps} (src=${best.bitrateSource}) wm=${best.watermarkStatus} probed=${best.probed != null}")
+            println("[LIVE WEIBO B2] url=$url items=${items.size} id=${first.id} best=${best.resolutionText} ${best.effectiveFps}fps ${best.effectiveVideoCodec} vbr=${best.effectiveVideoBitrateBps} tbr=${best.effectiveTotalBitrateBps} (src=${best.bitrateSource}) originBr=${first.originTotalBitrateBps} cover=${first.coverUrl?.take(45)} wm=${best.watermarkStatus} probed=${best.probed != null}")
         }
     }
 }

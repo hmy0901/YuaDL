@@ -100,7 +100,13 @@ class DownloadForegroundService : Service() {
         } else {
             getString(R.string.notification_downloading_title)
         }
-        val contentText = "${summary.progressPercent}% · $speedText · ETA $etaText (${summary.activeCount + summary.queuedCount})"
+        val contentText = getString(
+            R.string.notification_progress_content,
+            summary.progressPercent,
+            speedText,
+            etaText,
+            summary.activeCount + summary.queuedCount
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)

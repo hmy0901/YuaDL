@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.hmy0901.yuadl.core.downloader.FilenameFormatter
 import com.hmy0901.yuadl.core.model.CodecPreference
 import com.hmy0901.yuadl.core.model.QualityPreference
+import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -36,6 +37,7 @@ enum class StorageLocationMode {
 }
 
 data class AppSettings(
+    val selectionStrategy: SelectionStrategy = SelectionStrategy.HIGHEST_OVERALL,
     val qualityPreference: QualityPreference = QualityPreference.BEST,
     val codecPreference: CodecPreference = CodecPreference.AUTO_BEST,
     val storageMode: StorageLocationMode = StorageLocationMode.MEDIA_STORE,
@@ -52,6 +54,7 @@ data class AppSettings(
 
 class SettingsRepository(private val context: Context) {
     private object Keys {
+        val STRATEGY = stringPreferencesKey("selection_strategy")
         val QUALITY = stringPreferencesKey("quality_pref")
         val CODEC = stringPreferencesKey("codec_pref")
         val STORAGE_MODE = stringPreferencesKey("storage_mode")
@@ -68,6 +71,7 @@ class SettingsRepository(private val context: Context) {
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { p ->
         AppSettings(
+            selectionStrategy = enumOrDefault(p[Keys.STRATEGY], SelectionStrategy.HIGHEST_OVERALL),
             qualityPreference = enumOrDefault(p[Keys.QUALITY], QualityPreference.BEST),
             codecPreference = enumOrDefault(p[Keys.CODEC], CodecPreference.AUTO_BEST),
             storageMode = enumOrDefault(p[Keys.STORAGE_MODE], StorageLocationMode.MEDIA_STORE),
@@ -81,6 +85,10 @@ class SettingsRepository(private val context: Context) {
             updateChannel = enumOrDefault(p[Keys.UPDATE_CHANNEL], UpdateChannel.BETA),
             autoCheckUpdates = p[Keys.AUTO_UPDATE] ?: true
         )
+    }
+
+    suspend fun setSelectionStrategy(strategy: SelectionStrategy) {
+        context.dataStore.edit { it[Keys.STRATEGY] = strategy.name }
     }
 
     suspend fun setQualityPreference(pref: QualityPreference) {
