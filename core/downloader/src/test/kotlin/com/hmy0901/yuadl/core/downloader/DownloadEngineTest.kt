@@ -171,4 +171,47 @@ class DownloadEngineTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun detectsQualityMismatchWhenDownloadedFileResolutionIsDowngraded() = runBlocking {
+        val payload = ByteArray(16_384) { 0x33 }
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+        server.start()
+        val tempDir = Files.createTempDirectory("yuadl_dl_mismatch").toFile()
+        try {
+            val fakeInspector = object : com.hmy0901.yuadl.core.media.MediaInspector {
+                override suspend fun probeRemoteMp4(url: String, headers: Map<String, String>, maxMoovFetchBytes: Long) = null
+                override suspend fun inspectLocalFile(file: File) = com.hmy0901.yuadl.core.model.ProbedMediaMetadata(
+                    width = 576,
+                    height = 1024,
+                    videoCodec = VideoCodec.H264,
+                    fileSizeBytes = file.length(),
+                    hasVideoTrack = true,
+                    isIntegrityValid = true
+                )
+            }
+            val engine = DownloadEngine(mediaInspector = fakeInspector)
+            val dest = File(tempDir, "mismatch.mp4")
+            val requested4k = MediaFormat(
+                id = "req_4k",
+                formatLabel = "4K",
+                videoUrl = server.url("/video.mp4").toString(),
+                probed = com.hmy0901.yuadl.core.model.ProbedMediaMetadata(
+                    width = 2160,
+                    height = 3840,
+                    videoCodec = VideoCodec.HEVC
+                )
+            )
+            val res = engine.downloadFormat(requested4k, dest, tempDir, verifyIntegrity = true)
+            assertTrue("Expected QualityMismatchDetected, got $res", res is DownloadResult.QualityMismatchDetected)
+            val mismatch = res as DownloadResult.QualityMismatchDetected
+            assertEquals("2160x3840", mismatch.expectedResolution)
+            assertEquals("576x1024", mismatch.actualResolution)
+            assertTrue("File should still be preserved for user inspection", mismatch.outputFile.exists())
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
 }

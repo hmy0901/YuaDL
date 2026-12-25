@@ -176,4 +176,80 @@ class UpdateManagerTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun stripsAuthorizationHeaderOnCrossOriginAssetRedirect() = runBlocking {
+        val apkBytes = "PRIVATE-RELEASE-REDIRECTED-APK-BYTES".toByteArray()
+        val expectedSha = MessageDigest.getInstance("SHA-256").digest(apkBytes).joinToString("") { "%02x".format(it) }
+
+        val cdnServer = MockWebServer()
+        val apiServer = MockWebServer()
+        var cdnSawAuthHeader: String? = "UNSET"
+        var apiSawAuthHeader: String? = null
+
+        cdnServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                cdnSawAuthHeader = request.getHeader("Authorization")
+                return when (request.path) {
+                    "/signed-apk" -> MockResponse().setResponseCode(200).setBody(Buffer().write(apkBytes))
+                    "/signed-sha" -> MockResponse().setResponseCode(200).setBody("$expectedSha  YuaDL-v0.1.0-beta.2-arm64-v8a.apk\n")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        cdnServer.start()
+
+        val cdnBase = cdnServer.url("").toString().trimEnd('/')
+        apiServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                apiSawAuthHeader = request.getHeader("Authorization")
+                return when (request.path) {
+                    "/asset/apk" -> MockResponse().setResponseCode(302).addHeader("Location", "$cdnBase/signed-apk")
+                    "/asset/sha" -> MockResponse().setResponseCode(302).addHeader("Location", "$cdnBase/signed-sha")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        apiServer.start()
+
+        val tempDir = Files.createTempDirectory("yuadl_upd_redirect").toFile()
+        try {
+            val apiBase = apiServer.url("").toString().trimEnd('/')
+            val authProvider = InMemoryUpdateAuthProvider().apply { saveReadOnlyToken("ghp_secret_never_leak") }
+            val mgr = UpdateManager(authProvider = authProvider, apiBaseUrl = apiBase)
+            val release = ReleaseUpdateInfo(
+                tagName = "v0.1.0-beta.2",
+                version = SemVer.parse("v0.1.0-beta.2")!!,
+                expectedVersionCode = 10002,
+                isPreRelease = true,
+                title = "Beta 2",
+                changelog = "",
+                publishedAt = "",
+                htmlUrl = "",
+                apkAsset = GitHubReleaseAsset(
+                    id = 1,
+                    name = "YuaDL-v0.1.0-beta.2-arm64-v8a.apk",
+                    size = apkBytes.size.toLong(),
+                    url = "$apiBase/asset/apk",
+                    browserDownloadUrl = "$cdnBase/unused"
+                ),
+                sha256Asset = GitHubReleaseAsset(
+                    id = 2,
+                    name = "YuaDL-v0.1.0-beta.2-arm64-v8a.apk.sha256",
+                    size = 100,
+                    url = "$apiBase/asset/sha",
+                    browserDownloadUrl = "$cdnBase/unused-sha"
+                ),
+                inlineSha256 = null
+            )
+            val res = mgr.downloadAndVerifyApk(release, File(tempDir, "beta2.apk"))
+            assertTrue("Expected Verified after cross-origin redirect, got $res", res is UpdateDownloadResult.Verified)
+            assertEquals("Bearer ghp_secret_never_leak", apiSawAuthHeader)
+            assertEquals("Authorization header MUST NOT leak to redirected CDN origin!", null, cdnSawAuthHeader)
+        } finally {
+            apiServer.shutdown()
+            cdnServer.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
 }

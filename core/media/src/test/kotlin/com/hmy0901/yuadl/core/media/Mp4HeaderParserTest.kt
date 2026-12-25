@@ -161,6 +161,110 @@ class Mp4HeaderParserTest {
             (probed.audioBitrateBps ?: 0L) in 120_000L..136_000L)
     }
 
+    @Test
+    fun detects10BitHevcFromHvcCAndParsesTruncatedMoovGracefully() {
+        // Construct hvcC (23 bytes, ISO/IEC 14496-15):
+        // byte 16 = chromaFormat, byte 17 = bitDepthLumaMinus8 = 2 (10-bit), byte 18 = bitDepthChromaMinus8 = 2
+        val hvccPayload = ByteArray(23)
+        hvccPayload[0] = 1 // configurationVersion
+        hvccPayload[16] = (0xFC or 1).toByte() // chromaFormat = 1 (4:2:0)
+        hvccPayload[17] = (0xF8 or 2).toByte() // bitDepthLumaMinus8 = 2 => 10-bit
+        hvccPayload[18] = (0xF8 or 2).toByte() // bitDepthChromaMinus8 = 2 => 10-bit
+        val hvccBox = box("hvcC", hvccPayload)
+
+        val hvc1Payload = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                write(ByteArray(24))
+                writeShort(1440)
+                writeShort(2560)
+                write(ByteArray(50))
+                write(hvccBox)
+            }
+        }.toByteArray()
+        val stsdBox = box("stsd", ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(0); writeInt(1); write(box("hvc1", hvc1Payload))
+            }
+        }.toByteArray())
+        val sttsBox = box("stts", ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(0); writeInt(1); writeInt(600); writeInt(1000)
+            }
+        }.toByteArray())
+        // Simulate huge stsz truncated at end of bounded buffer
+        val fakeLargeStszHeader = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(500_000) // declares 500 KB box
+                writeBytes("stsz")
+                writeInt(0); writeInt(0); writeInt(100_000)
+                write(ByteArray(128)) // truncated!
+            }
+        }.toByteArray()
+        val stblBox = box("stbl", stsdBox + sttsBox + fakeLargeStszHeader)
+        val mdhdBox = box("mdhd", ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(0); writeInt(0); writeInt(0); writeInt(60000); writeInt(600000); writeInt(0)
+            }
+        }.toByteArray())
+        val hdlrBox = box("hdlr", ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(0); writeInt(0); writeBytes("vide"); write(ByteArray(12))
+            }
+        }.toByteArray())
+        val trakBox = box("trak", box("mdia", mdhdBox + hdlrBox + box("minf", stblBox)))
+        val mvhdBox = box("mvhd", ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(0); writeInt(0); writeInt(0); writeInt(1000); writeInt(10000); write(ByteArray(80))
+            }
+        }.toByteArray())
+        val moovPayload = mvhdBox + trakBox
+        // Truncate moov payload before end of fakeLargeStszHeader
+        val truncatedMoov = box("moov", moovPayload).copyOf(moovPayload.size - 10)
+
+        val probed = Mp4HeaderParser.parseMoovBox(
+            moovBoxBytes = truncatedMoov,
+            moovPayloadOffset = 8,
+            moovEnd = truncatedMoov.size,
+            containerBrand = "isom",
+            totalFileSizeBytes = 100_000_000L,
+            isPartialBuffer = true
+        )
+        assertEquals(1440, probed.width)
+        assertEquals(2560, probed.height)
+        assertEquals(VideoCodec.HEVC, probed.videoCodec)
+        assertEquals(10, probed.videoBitDepth)
+        assertEquals(60.0, probed.fps ?: 0.0, 0.01)
+        assertTrue(probed.isPartialHeaderProbe)
+        assertTrue(probed.totalBitrateIsEstimated)
+        assertEquals(null, probed.videoBitrateBps)
+    }
+
+    @Test
+    fun safeDirectUrlPolicyBlocksSensitiveParamsAndAuthHeaders() {
+        val safeCdn = com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy.evaluate(
+            "https://v26-web.douyinvod.com/abc/video/tos/cn/tos-cn-v-0015/obj/?a=1128&x-expires=1798300000",
+            mapOf("User-Agent" to "Mozilla/5.0")
+        )
+        assertTrue(safeCdn.isSafe)
+        assertTrue(safeCdn.isShortLived)
+
+        val withCookieHeader = com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy.evaluate(
+            "https://f.video.weibocdn.com/o0/test.mp4",
+            mapOf("Cookie" to "SUB=secret")
+        )
+        assertFalse(withCookieHeader.isSafe)
+
+        val withTokenParam = com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy.evaluate(
+            "https://cdn.example/video.mp4?access_token=secret123"
+        )
+        assertFalse(withTokenParam.isSafe)
+
+        val withUserInfo = com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy.evaluate(
+            "https://user:pass@cdn.example/video.mp4"
+        )
+        assertFalse(withUserInfo.isSafe)
+    }
+
     private fun box(type: String, payload: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(8 + payload.size)
         DataOutputStream(out).apply {
