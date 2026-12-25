@@ -154,11 +154,12 @@
     <string name="settings_dynamic_color">Material You Dynamic Color</string>
     <string name="settings_section_updates">App Updates (GitHub Releases)</string>
     <string name="settings_update_channel">Update Channel</string>
-    <string name="settings_auto_update">Auto-check on startup</string>
-    <string name="settings_private_pat">Private Repo Read-Only Token (Optional)</string>
-    <string name="settings_private_pat_hint">For private repos, optionally provide a minimal read-only PAT (encrypted in Keystore; never forwarded on cross-host asset redirects) or install APK manually.</string>
-    <string name="settings_pat_configured">Read-only token configured (encrypted)</string>
-    <string name="settings_pat_empty">Not set (public repo or manual APK)</string>
+    <string name="settings_auto_update">Auto-check on startup (every 6h)</string>
+    <string name="settings_advanced_update_options">Advanced (Optional GitHub PAT Fallback)</string>
+    <string name="settings_private_pat">GitHub Read-Only Token (Optional Fallback)</string>
+    <string name="settings_private_pat_hint">Uses public GitHub Releases API with no token by default. Only used as fallback if public API is rate-limited or private (encrypted in Keystore; never forwarded across redirected hosts). Leaving it empty never affects normal usage.</string>
+    <string name="settings_pat_configured">Fallback read-only token configured (encrypted)</string>
+    <string name="settings_pat_empty">Not set (using Public API by default)</string>
     <string name="settings_section_about">About YuaDL</string>
     <string name="about_version">Version: v%1$s (code %2$d)</string>
     <string name="about_package_id">Package ID: %1$s</string>
@@ -207,6 +208,7 @@
     <string name="update_downloading">Downloading APK and verifying SHA-256…</string>
     <string name="update_verifying_signature">Verifying Package ID and APK signature…</string>
     <string name="update_installer_launched">SHA-256 and signature verified; system installer opened</string>
+    <string name="update_rate_limited">GitHub Public API rate limit reached. Please retry later or optionally configure a read-only PAT under Advanced settings.</string>
     <string name="update_private_auth_missing">Repository is private (HTTP %1$s). Configure a read-only GitHub PAT above or install the APK manually.</string>
     <string name="update_private_auth_invalid">Configured GitHub PAT is invalid, expired, or lacks Releases read access (HTTP %1$s).</string>
     <string name="update_error_checksum_mismatch">SHA-256 checksum mismatch; downloaded file deleted for security</string>

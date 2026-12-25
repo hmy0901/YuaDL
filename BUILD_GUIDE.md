@@ -42,7 +42,7 @@ Output: `app/build/outputs/apk/debug/app-debug.apk`
 
 > **Security & Upgrade Rule**:
 > - NEVER commit `.jks` / `.keystore` files, `keystore.properties`, passwords, or GitHub PATs to Git.
-> - **Always reuse the EXACT SAME release keystore** across all versions (`v0.1.0-beta.1` → `v0.1.0-beta.2` → future releases) so Android allows in-place upgrades and YuaDL's `AndroidApkInstaller` signing certificate check passes!
+> - **Always reuse the EXACT SAME release keystore** across all versions (`v0.1.0-beta.1` → `v0.1.0-beta.2` → `v0.1.0-beta.3` → future releases) so Android allows in-place upgrades and YuaDL's `AndroidApkInstaller` signing certificate check passes!
 
 ### 4.1 One-Time Keystore Generation (Only for New Forks, Outside Git)
 ```bash
@@ -70,10 +70,10 @@ APK="app/build/outputs/apk/release/app-release.apk"
 sha256sum "$APK" > "${APK}.sha256"
 ```
 Confirm that:
-- `package: name='com.hmy0901.yuadl' versionCode='10002' versionName='0.1.0-beta.2'`
+- `package: name='com.hmy0901.yuadl' versionCode='10003' versionName='0.1.0-beta.3'`
 - `native-code: 'arm64-v8a'`
 - `locales:` includes `'en' 'zh-CN' 'zh-TW'`
-- Signer #1 certificate SHA-256 matches `v0.1.0-beta.1` (`3fa5c7632c75c90181cccb91fdacb6579ea24f3981890667de796cb53d3f4d56`).
+- Signer #1 certificate SHA-256 matches `v0.1.0-beta.1` & `v0.1.0-beta.2` (`3fa5c7632c75c90181cccb91fdacb6579ea24f3981890667de796cb53d3f4d56`).
 
 ## 5. GitHub Actions CI / Release Setup
 

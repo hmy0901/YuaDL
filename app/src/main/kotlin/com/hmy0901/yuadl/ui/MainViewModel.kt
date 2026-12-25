@@ -122,8 +122,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAccountStatus()
         viewModelScope.launch {
             val currentSettings = container.settingsRepository.settingsFlow.first()
-            if (currentSettings.autoCheckUpdates) {
-                checkForUpdates(silentIfUpToDate = true)
+            val now = System.currentTimeMillis()
+            val intervalElapsed = (now - currentSettings.lastUpdateCheckEpochMs) >= AUTO_UPDATE_INTERVAL_MS
+            if (currentSettings.autoCheckUpdates && intervalElapsed) {
+                checkForUpdates(silentIfUpToDate = true, forceRefresh = false)
             }
         }
     }
@@ -423,21 +425,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // In-app updates
-    fun checkForUpdates(silentIfUpToDate: Boolean = false) {
+    // In-app updates (Public GitHub Releases API by default; optional PAT fallback only on rate-limit/auth)
+    fun checkForUpdates(silentIfUpToDate: Boolean = false, forceRefresh: Boolean = !silentIfUpToDate) {
         viewModelScope.launch {
             if (!silentIfUpToDate) _updateState.value = UpdateUiState.Checking
             val channel = settings.value.updateChannel
             val res = container.updateManager.checkForUpdate(
                 currentVersionName = BuildConfig.VERSION_NAME,
                 currentVersionCode = BuildConfig.VERSION_CODE,
-                channel = channel
+                channel = channel,
+                forceRefresh = forceRefresh
             )
+            if (res is UpdateCheckResult.UpdateAvailable || res is UpdateCheckResult.UpToDate) {
+                container.settingsRepository.setLastUpdateCheckEpochMs(System.currentTimeMillis())
+            }
             _updateState.value = when (res) {
                 is UpdateCheckResult.UpdateAvailable -> UpdateUiState.Available(res.release)
                 is UpdateCheckResult.UpToDate -> {
                     if (silentIfUpToDate) UpdateUiState.Idle
                     else UpdateUiState.UpToDate(res.currentVersion, res.waitingForNewerStable)
+                }
+                is UpdateCheckResult.RateLimited -> {
+                    if (silentIfUpToDate) UpdateUiState.Idle
+                    else UpdateUiState.Error(appStr(R.string.update_rate_limited))
                 }
                 is UpdateCheckResult.PrivateRepoAuthRequired -> {
                     if (silentIfUpToDate) UpdateUiState.Idle
@@ -524,6 +534,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
         fun itemKey(item: MediaItem): String = "${item.platform.name}:${item.id}"
     }
 }

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.hmy0901.yuadl.core.downloader.FilenameFormatter
@@ -49,7 +50,8 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val updateChannel: UpdateChannel = UpdateChannel.BETA,
-    val autoCheckUpdates: Boolean = true
+    val autoCheckUpdates: Boolean = true,
+    val lastUpdateCheckEpochMs: Long = 0L
 )
 
 class SettingsRepository(private val context: Context) {
@@ -67,6 +69,7 @@ class SettingsRepository(private val context: Context) {
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val UPDATE_CHANNEL = stringPreferencesKey("update_channel")
         val AUTO_UPDATE = booleanPreferencesKey("auto_check_updates")
+        val LAST_UPDATE_CHECK = longPreferencesKey("last_update_check_epoch_ms")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { p ->
@@ -83,7 +86,8 @@ class SettingsRepository(private val context: Context) {
             themeMode = enumOrDefault(p[Keys.THEME], ThemeMode.SYSTEM),
             dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
             updateChannel = enumOrDefault(p[Keys.UPDATE_CHANNEL], UpdateChannel.BETA),
-            autoCheckUpdates = p[Keys.AUTO_UPDATE] ?: true
+            autoCheckUpdates = p[Keys.AUTO_UPDATE] ?: true,
+            lastUpdateCheckEpochMs = p[Keys.LAST_UPDATE_CHECK] ?: 0L
         )
     }
 
@@ -144,6 +148,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoCheckUpdates(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_UPDATE] = enabled }
+    }
+
+    suspend fun setLastUpdateCheckEpochMs(epochMs: Long) {
+        context.dataStore.edit { it[Keys.LAST_UPDATE_CHECK] = epochMs }
     }
 
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, default: T): T {

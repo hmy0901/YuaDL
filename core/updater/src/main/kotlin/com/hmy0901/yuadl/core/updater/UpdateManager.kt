@@ -5,6 +5,7 @@ import com.hmy0901.yuadl.core.network.InMemoryUpdateAuthProvider
 import com.hmy0901.yuadl.core.network.UpdateAuthProvider
 import com.hmy0901.yuadl.core.network.YuaHttpClientFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -56,12 +57,14 @@ data class ReleaseUpdateInfo(
 )
 
 sealed class UpdateCheckResult {
-    data class UpdateAvailable(val release: ReleaseUpdateInfo) : UpdateCheckResult()
+    data class UpdateAvailable(val release: ReleaseUpdateInfo, val usedPatFallback: Boolean = false) : UpdateCheckResult()
     data class UpToDate(
         val currentVersion: String,
         val latestInChannel: String?,
-        val waitingForNewerStable: Boolean = false
+        val waitingForNewerStable: Boolean = false,
+        val fromCache: Boolean = false
     ) : UpdateCheckResult()
+    data class RateLimited(val resetAtEpochSec: Long? = null) : UpdateCheckResult()
     data class PrivateRepoAuthRequired(val message: String) : UpdateCheckResult()
     data class Error(val message: String, val cause: Throwable? = null) : UpdateCheckResult()
 }
@@ -74,12 +77,16 @@ sealed class UpdateDownloadResult {
 }
 
 /**
- * GitHub Releases update manager supporting:
- * - Stable (formal releases only) & Beta (stable + prereleases) channels
- * - Strict SemVer + monotonic versionCode comparison (never downgrades when switching Beta -> Stable)
- * - Private repository access via user-supplied minimal read-only PAT (stored encrypted; NEVER hardcoded)
- * - Explicit cross-host redirect handling that NEVER forwards Authorization headers to redirected asset CDN hosts
- * - Streaming APK download with progress callback and mandatory SHA-256 verification
+ * GitHub Releases update manager (Public-first):
+ * - Defaults to unauthenticated Public GitHub Releases API (no PAT required).
+ * - Never sends PAT when Public API succeeds; falls back to user-configured optional PAT ONLY on
+ *   HTTP 401/403/404/429 (permission or rate-limit responses).
+ * - Retries transient network errors and GitHub 5xx responses cleanly without unconditionally
+ *   switching to PAT.
+ * - Supports in-memory TTL caching and ETag (`If-None-Match` / HTTP 304) to avoid unnecessary requests.
+ * - Prioritizes public `browser_download_url` for APK & `.sha256` downloads; when PAT fallback is
+ *   needed on `api.github.com` asset endpoints, explicitly strips `Authorization` across cross-origin redirects.
+ * - Enforces Stable/Beta channels, strict SemVer + monotonic versionCode anti-downgrade, and mandatory SHA-256.
  */
 class UpdateManager(
     private val owner: String = "hmy0901",
@@ -87,57 +94,212 @@ class UpdateManager(
     private val httpClient: OkHttpClient = YuaHttpClientFactory.createDefaultClient(),
     private val authProvider: UpdateAuthProvider = InMemoryUpdateAuthProvider(),
     private val apiBaseUrl: String = "https://api.github.com",
-    private val noRedirectClient: OkHttpClient = YuaHttpClientFactory.createNoRedirectClient(httpClient)
+    private val noRedirectClient: OkHttpClient = YuaHttpClientFactory.createNoRedirectClient(httpClient),
+    private val cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS,
+    private val maxTransientRetries: Int = 2,
+    private val retryDelayMs: Long = 800L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val apiOrigin = apiBaseUrl.toHttpUrlOrNull()
 
+    @Volatile
+    private var cachedReleases: List<GitHubRelease>? = null
+
+    @Volatile
+    private var cachedEtag: String? = null
+
+    @Volatile
+    private var lastFetchEpochMs: Long = 0L
+
+    fun clearCache() {
+        cachedReleases = null
+        cachedEtag = null
+        lastFetchEpochMs = 0L
+    }
+
     suspend fun checkForUpdate(
         currentVersionName: String,
         currentVersionCode: Int,
-        channel: UpdateChannel
+        channel: UpdateChannel,
+        forceRefresh: Boolean = false
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val currentVer = SemVer.parse(currentVersionName)
             ?: return@withContext UpdateCheckResult.Error("Invalid current version name: $currentVersionName")
 
-        val token = authProvider.getReadOnlyToken()
-        val url = "$apiBaseUrl/repos/$owner/$repo/releases?per_page=20"
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "YuaDL/$currentVersionName")
-            .get()
-        if (!token.isNullOrBlank()) {
-            reqBuilder.header("Authorization", "Bearer $token")
+        // Serve fresh in-memory cache when auto-checking within TTL
+        val now = clockMs()
+        val cached = cachedReleases
+        if (!forceRefresh && cached != null && (now - lastFetchEpochMs) in 0 until cacheTtlMs) {
+            return@withContext evaluateReleases(
+                releases = cached,
+                currentVersionName = currentVersionName,
+                currentVer = currentVer,
+                currentVersionCode = currentVersionCode,
+                channel = channel,
+                fromCache = true,
+                usedPatFallback = false
+            )
         }
 
-        val releases = try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                when (resp.code) {
-                    401, 403, 404 -> {
-                        val hint = if (token.isNullOrBlank()) {
-                            "PRIVATE_REPO_NO_TOKEN:${resp.code}"
-                        } else {
-                            "PRIVATE_REPO_INVALID_TOKEN:${resp.code}"
-                        }
-                        return@withContext UpdateCheckResult.PrivateRepoAuthRequired(hint)
-                    }
-                    !in 200..299 -> {
-                        return@withContext UpdateCheckResult.Error("GitHub Releases API returned HTTP ${resp.code}")
-                    }
-                    else -> {
-                        val body = resp.body?.string().orEmpty()
-                        json.decodeFromString<List<GitHubRelease>>(body)
-                    }
+        val url = "$apiBaseUrl/repos/$owner/$repo/releases?per_page=20"
+        val userAgent = "YuaDL/$currentVersionName"
+
+        // 1. Always try PUBLIC unauthenticated API first (NEVER send PAT unless rate-limited or auth-gated)
+        val publicOutcome = fetchReleasesWithTransientRetries(
+            url = url,
+            userAgent = userAgent,
+            token = null,
+            etag = if (forceRefresh) null else cachedEtag
+        )
+
+        var usedPatFallback = false
+        val finalOutcome = when (publicOutcome) {
+            is ReleasesFetchOutcome.Success,
+            is ReleasesFetchOutcome.NotModified,
+            is ReleasesFetchOutcome.TransientFailure -> publicOutcome
+
+            is ReleasesFetchOutcome.AuthOrRateLimit -> {
+                val optionalPat = authProvider.getReadOnlyToken()?.takeIf { it.isNotBlank() }
+                if (optionalPat != null) {
+                    usedPatFallback = true
+                    fetchReleasesWithTransientRetries(
+                        url = url,
+                        userAgent = userAgent,
+                        token = optionalPat,
+                        etag = if (forceRefresh) null else cachedEtag
+                    )
+                } else {
+                    publicOutcome
                 }
             }
-        } catch (e: IOException) {
-            return@withContext UpdateCheckResult.Error("Network error checking updates: ${e.message}", e)
-        } catch (e: Exception) {
-            return@withContext UpdateCheckResult.Error("Failed to parse GitHub Releases payload: ${e.message}", e)
         }
 
+        when (finalOutcome) {
+            is ReleasesFetchOutcome.Success -> {
+                cachedReleases = finalOutcome.releases
+                cachedEtag = finalOutcome.etag
+                lastFetchEpochMs = clockMs()
+                evaluateReleases(
+                    releases = finalOutcome.releases,
+                    currentVersionName = currentVersionName,
+                    currentVer = currentVer,
+                    currentVersionCode = currentVersionCode,
+                    channel = channel,
+                    fromCache = false,
+                    usedPatFallback = usedPatFallback
+                )
+            }
+            is ReleasesFetchOutcome.NotModified -> {
+                lastFetchEpochMs = clockMs()
+                val existing = cachedReleases.orEmpty()
+                evaluateReleases(
+                    releases = existing,
+                    currentVersionName = currentVersionName,
+                    currentVer = currentVer,
+                    currentVersionCode = currentVersionCode,
+                    channel = channel,
+                    fromCache = true,
+                    usedPatFallback = usedPatFallback
+                )
+            }
+            is ReleasesFetchOutcome.AuthOrRateLimit -> {
+                if (finalOutcome.isRateLimit) {
+                    UpdateCheckResult.RateLimited(finalOutcome.resetEpochSec)
+                } else {
+                    val code = finalOutcome.httpCode
+                    val hint = if (usedPatFallback) "PRIVATE_REPO_INVALID_TOKEN:$code" else "PRIVATE_REPO_NO_TOKEN:$code"
+                    UpdateCheckResult.PrivateRepoAuthRequired(hint)
+                }
+            }
+            is ReleasesFetchOutcome.TransientFailure -> {
+                UpdateCheckResult.Error(finalOutcome.message, finalOutcome.cause)
+            }
+        }
+    }
+
+    private sealed class ReleasesFetchOutcome {
+        data class Success(val releases: List<GitHubRelease>, val etag: String?) : ReleasesFetchOutcome()
+        data object NotModified : ReleasesFetchOutcome()
+        data class AuthOrRateLimit(
+            val httpCode: Int,
+            val isRateLimit: Boolean,
+            val resetEpochSec: Long?
+        ) : ReleasesFetchOutcome()
+        data class TransientFailure(val message: String, val cause: Throwable? = null) : ReleasesFetchOutcome()
+    }
+
+    private suspend fun fetchReleasesWithTransientRetries(
+        url: String,
+        userAgent: String,
+        token: String?,
+        etag: String?
+    ): ReleasesFetchOutcome {
+        var attempt = 0
+        var lastError: ReleasesFetchOutcome.TransientFailure? = null
+        while (attempt <= maxTransientRetries) {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", userAgent)
+                .get()
+            if (!etag.isNullOrBlank()) {
+                reqBuilder.header("If-None-Match", etag)
+            }
+            if (!token.isNullOrBlank()) {
+                reqBuilder.header("Authorization", "Bearer $token")
+            }
+
+            try {
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    when {
+                        resp.code == 304 && cachedReleases != null -> return ReleasesFetchOutcome.NotModified
+                        resp.code in 200..299 -> {
+                            val body = resp.body?.string().orEmpty()
+                            val parsed = runCatching { json.decodeFromString<List<GitHubRelease>>(body) }
+                                .getOrElse { e ->
+                                    return ReleasesFetchOutcome.TransientFailure("Failed to parse GitHub Releases payload: ${e.message}", e)
+                                }
+                            return ReleasesFetchOutcome.Success(parsed, resp.header("ETag"))
+                        }
+                        resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 429 -> {
+                            val remaining = resp.header("X-RateLimit-Remaining")
+                            val resetSec = resp.header("X-RateLimit-Reset")?.toLongOrNull()
+                            val isRateLimit = resp.code == 429 ||
+                                remaining == "0" ||
+                                (resp.code == 403 && resp.body?.string().orEmpty().contains("rate limit", ignoreCase = true))
+                            return ReleasesFetchOutcome.AuthOrRateLimit(resp.code, isRateLimit, resetSec)
+                        }
+                        resp.code in 500..599 -> {
+                            lastError = ReleasesFetchOutcome.TransientFailure("GitHub Releases API returned HTTP ${resp.code}")
+                        }
+                        else -> {
+                            return ReleasesFetchOutcome.TransientFailure("GitHub Releases API returned HTTP ${resp.code}")
+                        }
+                    }
+                }
+            } catch (e: IOException) {
+                lastError = ReleasesFetchOutcome.TransientFailure("Network error checking updates: ${e.message}", e)
+            }
+
+            attempt++
+            if (attempt <= maxTransientRetries && retryDelayMs > 0L) {
+                delay(retryDelayMs * attempt)
+            }
+        }
+        return lastError ?: ReleasesFetchOutcome.TransientFailure("Failed to reach GitHub Releases API")
+    }
+
+    private fun evaluateReleases(
+        releases: List<GitHubRelease>,
+        currentVersionName: String,
+        currentVer: SemVer,
+        currentVersionCode: Int,
+        channel: UpdateChannel,
+        fromCache: Boolean,
+        usedPatFallback: Boolean
+    ): UpdateCheckResult {
         val candidates = releases
             .filter { !it.draft }
             .filter { release ->
@@ -172,21 +334,24 @@ class UpdateManager(
             .sortedWith(compareByDescending<ReleaseUpdateInfo> { it.version }.thenByDescending { it.expectedVersionCode })
 
         val latest = candidates.firstOrNull()
-            ?: return@withContext UpdateCheckResult.UpToDate(
+            ?: return UpdateCheckResult.UpToDate(
                 currentVersion = currentVersionName,
                 latestInChannel = null,
-                waitingForNewerStable = channel == UpdateChannel.STABLE && currentVer.isPreRelease
+                waitingForNewerStable = channel == UpdateChannel.STABLE && currentVer.isPreRelease,
+                fromCache = fromCache
             )
 
         val isStrictlyNewer = latest.version > currentVer && latest.expectedVersionCode > currentVersionCode
-        if (isStrictlyNewer) {
-            UpdateCheckResult.UpdateAvailable(latest)
+        return if (isStrictlyNewer) {
+            UpdateCheckResult.UpdateAvailable(latest, usedPatFallback = usedPatFallback)
         } else {
-            val waitingForStable = channel == UpdateChannel.STABLE && (currentVer > latest.version || currentVersionCode > latest.expectedVersionCode)
+            val waitingForStable = channel == UpdateChannel.STABLE &&
+                (currentVer > latest.version || currentVersionCode > latest.expectedVersionCode)
             UpdateCheckResult.UpToDate(
                 currentVersion = currentVersionName,
                 latestInChannel = latest.tagName,
-                waitingForNewerStable = waitingForStable
+                waitingForNewerStable = waitingForStable,
+                fromCache = fromCache
             )
         }
     }
@@ -196,11 +361,11 @@ class UpdateManager(
         targetApkFile: File,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): UpdateDownloadResult = withContext(Dispatchers.IO) {
-        val token = authProvider.getReadOnlyToken()
+        val optionalPat = authProvider.getReadOnlyToken()?.takeIf { it.isNotBlank() }
 
-        // 1. Resolve expected SHA-256 first (mandatory integrity check!)
+        // 1. Resolve expected SHA-256 first (mandatory integrity check; public asset first!)
         val expectedSha = release.inlineSha256 ?: release.sha256Asset?.let { asset ->
-            fetchSha256FromAsset(asset, release.apkAsset.name, token)
+            fetchSha256FromAsset(asset, release.apkAsset.name, optionalPat)
         }
         if (expectedSha.isNullOrBlank()) {
             return@withContext UpdateDownloadResult.ChecksumUnavailable(
@@ -208,26 +373,18 @@ class UpdateManager(
             )
         }
 
-        // 2. Download APK (use GitHub API asset endpoint with Accept: application/octet-stream when authenticated for private repos)
+        // 2. Download APK prioritizing public `browserDownloadUrl` without PAT;
+        //    fall back to authenticated API asset URL ONLY on HTTP 401/403/404/429 if PAT is configured.
         targetApkFile.parentFile?.mkdirs()
         val tempFile = File(targetApkFile.parentFile, "${targetApkFile.name}.download")
-        val downloadUrl = if (!token.isNullOrBlank() && release.apkAsset.url.isNotBlank()) {
-            release.apkAsset.url
-        } else {
-            release.apkAsset.browserDownloadUrl
-        }
-        val useApiAuth = !token.isNullOrBlank() && downloadUrl == release.apkAsset.url
 
         try {
-            executeAssetRequestSafely(
-                url = downloadUrl,
-                token = if (useApiAuth) token else null,
-                acceptOctetStream = useApiAuth
-            ).use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext UpdateDownloadResult.Failed("APK download failed with HTTP ${resp.code}")
+            val resp = openAssetResponsePublicFirst(release.apkAsset, optionalPat)
+            resp.use { r ->
+                if (!r.isSuccessful) {
+                    return@withContext UpdateDownloadResult.Failed("APK download failed with HTTP ${r.code}")
                 }
-                val body = resp.body ?: return@withContext UpdateDownloadResult.Failed("Empty APK response body")
+                val body = r.body ?: return@withContext UpdateDownloadResult.Failed("Empty APK response body")
                 val total = body.contentLength().takeIf { it > 0 } ?: release.apkAsset.size
                 val digest = MessageDigest.getInstance("SHA-256")
                 val buffer = ByteArray(65_536)
@@ -269,20 +426,13 @@ class UpdateManager(
         }
     }
 
-    private fun fetchSha256FromAsset(
+    private suspend fun fetchSha256FromAsset(
         asset: GitHubReleaseAsset,
         apkName: String,
-        token: String?
+        optionalPat: String?
     ): String? {
-        val url = if (!token.isNullOrBlank() && asset.url.isNotBlank()) asset.url else asset.browserDownloadUrl
-        if (url.isBlank()) return null
-        val useApiAuth = !token.isNullOrBlank() && url == asset.url
         return runCatching {
-            executeAssetRequestSafely(
-                url = url,
-                token = if (useApiAuth) token else null,
-                acceptOctetStream = useApiAuth
-            ).use { resp ->
+            openAssetResponsePublicFirst(asset, optionalPat).use { resp ->
                 if (!resp.isSuccessful) return null
                 extractSha256FromText(resp.body?.string().orEmpty(), apkName)
             }
@@ -290,8 +440,78 @@ class UpdateManager(
     }
 
     /**
-     * Executes a GitHub release asset request using a no-redirect client on the authenticated hop,
-     * explicitly stripping `Authorization` before following any cross-origin redirect
+     * Tries public `browserDownloadUrl` first without PAT (retrying transient 5xx / IO errors cleanly).
+     * Falls back to authenticated GitHub API `asset.url` ONLY on HTTP 401/403/404/429 when an optional
+     * PAT is configured — and never forwards `Authorization` across redirected hosts.
+     */
+    private suspend fun openAssetResponsePublicFirst(
+        asset: GitHubReleaseAsset,
+        optionalPat: String?
+    ): Response {
+        val publicUrl = asset.browserDownloadUrl.takeIf { it.isNotBlank() }
+        if (publicUrl != null) {
+            val publicResp = executeAssetWithTransientRetries(
+                url = publicUrl,
+                token = null,
+                acceptOctetStream = false
+            )
+            if (publicResp.isSuccessful) return publicResp
+            val code = publicResp.code
+            val canFallbackToPat = (code == 401 || code == 403 || code == 404 || code == 429) &&
+                !optionalPat.isNullOrBlank() &&
+                asset.url.isNotBlank()
+            if (!canFallbackToPat) return publicResp
+            publicResp.close()
+        }
+
+        if (!optionalPat.isNullOrBlank() && asset.url.isNotBlank()) {
+            return executeAssetWithTransientRetries(
+                url = asset.url,
+                token = optionalPat,
+                acceptOctetStream = true
+            )
+        }
+
+        val fallbackUrl = asset.url.takeIf { it.isNotBlank() }
+            ?: throw IOException("Release asset ${asset.name} has no downloadable URL")
+        return executeAssetWithTransientRetries(
+            url = fallbackUrl,
+            token = null,
+            acceptOctetStream = true
+        )
+    }
+
+    private suspend fun executeAssetWithTransientRetries(
+        url: String,
+        token: String?,
+        acceptOctetStream: Boolean
+    ): Response {
+        var attempt = 0
+        var lastException: IOException? = null
+        while (attempt <= maxTransientRetries) {
+            try {
+                val resp = executeAssetRequestSafely(url, token, acceptOctetStream)
+                if (resp.code in 500..599 && attempt < maxTransientRetries) {
+                    resp.close()
+                    attempt++
+                    if (retryDelayMs > 0L) delay(retryDelayMs * attempt)
+                    continue
+                }
+                return resp
+            } catch (e: IOException) {
+                lastException = e
+                attempt++
+                if (attempt <= maxTransientRetries && retryDelayMs > 0L) {
+                    delay(retryDelayMs * attempt)
+                }
+            }
+        }
+        throw lastException ?: IOException("Failed to download asset from $url")
+    }
+
+    /**
+     * Executes a GitHub release asset request using a no-redirect client, explicitly stripping
+     * `Authorization` before following any cross-origin redirect
      * (e.g., `api.github.com` -> `release-assets.githubusercontent.com`).
      */
     internal fun executeAssetRequestSafely(
@@ -340,6 +560,7 @@ class UpdateManager(
     }
 
     companion object {
+        const val DEFAULT_CACHE_TTL_MS = 6L * 60L * 60L * 1000L // 6 hours
         private val shaHexRegex = Regex("""\b([0-9a-fA-F]{64})\b""")
 
         fun selectArm64ApkAsset(assets: List<GitHubReleaseAsset>): GitHubReleaseAsset? {

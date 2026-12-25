@@ -82,6 +82,7 @@ fun SettingsScreen(
     var templateInput by remember(settings.filenameTemplate) { mutableStateOf(settings.filenameTemplate) }
     var showPatDialog by remember { mutableStateOf(false) }
     var patDraft by remember { mutableStateOf("") }
+    var showAdvancedUpdates by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -303,33 +304,6 @@ fun SettingsScreen(
                     Text(stringResource(R.string.settings_auto_update), style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = settings.autoCheckUpdates, onCheckedChange = onAutoCheckUpdateChange)
                 }
-                HorizontalDivider()
-                Text(stringResource(R.string.settings_private_pat), style = MaterialTheme.typography.labelLarge)
-                Text(
-                    text = if (accountStatus.hasGitHubPat) stringResource(R.string.settings_pat_configured)
-                    else stringResource(R.string.settings_pat_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = stringResource(R.string.settings_private_pat_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        patDraft = ""
-                        showPatDialog = true
-                    }) {
-                        Text(stringResource(R.string.action_save))
-                    }
-                    if (accountStatus.hasGitHubPat) {
-                        TextButton(onClick = onClearGitHubPat) {
-                            Text(stringResource(R.string.action_clear))
-                        }
-                    }
-                }
-                HorizontalDivider()
                 Button(
                     onClick = onCheckUpdatesNow,
                     enabled = updateState !is UpdateUiState.Checking && updateState !is UpdateUiState.Downloading,
@@ -337,7 +311,42 @@ fun SettingsScreen(
                 ) {
                     Text(stringResource(R.string.action_check_update))
                 }
-                UpdateStatusBanner(updateState = updateState, onInstall = onInstallUpdate)
+                UpdateStatusBanner(
+                    updateState = updateState,
+                    onInstall = onInstallUpdate,
+                    onRetry = onCheckUpdatesNow
+                )
+                HorizontalDivider()
+                TextButton(onClick = { showAdvancedUpdates = !showAdvancedUpdates }) {
+                    Text(stringResource(R.string.settings_advanced_update_options))
+                }
+                if (showAdvancedUpdates) {
+                    Text(stringResource(R.string.settings_private_pat), style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = if (accountStatus.hasGitHubPat) stringResource(R.string.settings_pat_configured)
+                        else stringResource(R.string.settings_pat_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_private_pat_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            patDraft = ""
+                            showPatDialog = true
+                        }) {
+                            Text(stringResource(R.string.action_save))
+                        }
+                        if (accountStatus.hasGitHubPat) {
+                            TextButton(onClick = onClearGitHubPat) {
+                                Text(stringResource(R.string.action_clear))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -470,7 +479,8 @@ private fun AccountRow(
 @Composable
 private fun UpdateStatusBanner(
     updateState: UpdateUiState,
-    onInstall: (ReleaseUpdateInfo) -> Unit
+    onInstall: (ReleaseUpdateInfo) -> Unit,
+    onRetry: () -> Unit
 ) {
     when (updateState) {
         UpdateUiState.Idle -> Unit
@@ -508,6 +518,9 @@ private fun UpdateStatusBanner(
         }
         is UpdateUiState.Error -> {
             Text(updateState.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = onRetry) {
+                Text(stringResource(R.string.action_retry))
+            }
         }
     }
 }

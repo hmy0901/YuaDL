@@ -352,7 +352,7 @@ private fun YuaMainApp(
                         onAutoCheckUpdateChange = viewModel::setAutoCheckUpdates,
                         onSaveGitHubPat = viewModel::saveGitHubPat,
                         onClearGitHubPat = viewModel::clearGitHubPat,
-                        onCheckUpdatesNow = { viewModel.checkForUpdates(silentIfUpToDate = false) },
+                        onCheckUpdatesNow = { viewModel.checkForUpdates(silentIfUpToDate = false, forceRefresh = true) },
                         onInstallUpdate = viewModel::downloadAndInstallUpdate,
                         onDismissUpdateDialog = viewModel::dismissUpdateDialog
                     )

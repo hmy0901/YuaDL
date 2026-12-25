@@ -3,6 +3,20 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.3] - 2026-12-25 (`versionCode: 10003`)
+
+### Changed & Improved
+- **Public GitHub Repository & Public-First Auto-Updater (`UpdateManager`)**:
+  - Completed full Git history, branch, tag, and Release asset security/license audit (zero secrets or unauthorized artifacts) and transitioned `hmy0901/YuaDL` from Private to **Public**, preserving all commits, tags, and releases.
+  - Updated `UpdateManager` to default to the **Public GitHub Releases API (no PAT required)** and prioritize public `browser_download_url` APK/checksum downloads.
+  - Added startup auto-check cooldown (**6 hours**, persisted in DataStore) plus in-memory TTL & ETag (`If-None-Match` / HTTP 304) caching, while keeping manual "Check for Updates" immediate (`forceRefresh = true`).
+  - Configured optional read-only GitHub PAT as **fallback-only** on HTTP 401/403/404/429 (permission or rate-limit responses); transient network errors and GitHub 5xx responses retry cleanly without switching to PAT.
+  - Moved optional PAT configuration into a collapsed **Advanced Settings** section (empty by default; never blocks normal app usage; zero hardcoded tokens).
+  - Preserved cross-origin redirect `Authorization` header stripping, Stable/Beta channels, anti-downgrade SemVer + `versionCode` checks, mandatory SHA-256, Package ID & signing certificate verification, `PackageInstaller` user-confirmed installation, and Room DB v1 data retention.
+  - **Zero modifications to Douyin and Weibo extraction cores.**
+
+---
+
 ## [0.1.0-beta.2] - 2026-12-25 (`versionCode: 10002`)
 
 ### Highlights (P0)
