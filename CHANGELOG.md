@@ -3,6 +3,38 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.2] - 2026-12-25 (`versionCode: 10002`)
+
+### Highlights (P0)
+- **Douyin Anonymous High-Quality Master Discovery (`ratio=default` → `/tos-cn-v-`)**:
+  - Unlocked Douyin's anonymous high-quality master stream bucket without requiring login, verified live end-to-end with `FFprobe` / `FFmpeg` up to **4K UHD (`2160×3840` / `3840×2160`) 10-bit HEVC**, **2K QHD (`1440×2560`) 60fps 10-bit HEVC (32.64 Mbps)**, and **1080p60 HEVC (9.70 Mbps)**.
+  - Added multi-ratio discovery (`default`, `1080p`, `720p`, `540p`, `4k`) using lightweight `Range: bytes=0-0` redirect resolution, preserving distinct same-resolution encodes (e.g. 1080p60 HEVC vs 1080p30 H.264) while merging identical CDN mirrors into `backupUrls`.
+  - Added automatic `www.iesdouyin.com` → `m.douyin.com` share-page fallback when `iesdouyin.com` serves an empty shell without `_ROUTER_DATA`.
+- **Upgraded ISO BMFF Header Probing (`Mp4HeaderParser` & `DefaultMediaInspector`)**:
+  - Added bounded HTTP `206` Range tail-`moov` probing (64 KB initial probe + ≤ 2 MB jump after `mdat`, concurrency capped via `Semaphore(4)`, ETag/size consistency check) supporting multi-gigabyte Douyin masters (verified on 3.20 GB 4K 10-bit HEVC).
+  - Added ISO/IEC 14496-15 `hvcC` / `avcC` / `av1C` bit-depth extraction (detecting 10-bit HEVC Main 10) and graceful truncated container box descent (`isPartialHeaderProbe`).
+  - Strictly separated verified video-only bitrate from container-estimated total bitrate (`ValueSource.PROBED`, `DECLARED`, `ESTIMATED`, `UNKNOWN`).
+- **Weibo Hardening & Zero-Regression 4K Verification**:
+  - Added `locale=zh-CN&isGetLongText=true`, legacy `/tv/api/component` fallback when `playback_list` is empty, top-level `media_info` extra key & `urls` map merging, `/large/` original cover upgrade, `?Expires=` parsing, and transparent non-downloadable `origin_total_bitrate` display.
+  - Added `unwrapPassportVisitorUrl()` fixing `t.cn` short links that redirect through `passport.weibo.com/visitor/visitor?...&url=` when no visitor cookie is present yet.
+  - Re-verified full end-to-end 4K60, 4K30 (15.0 Mbps), 2K60, 1080p, 480p, 9-video `mix_media_info`, and `t.cn` with zero regression.
+- **Three Selection Strategies & Download Quality-Mismatch Guard**:
+  - Added `HIGHEST_OVERALL`, `HIGHEST_VIDEO_BITRATE`, and `HIGHEST_COMPATIBILITY` (H.264/AAC MP4 without transcoding) across both Douyin and Weibo, available in Settings and directly on Home.
+  - Added `DownloadResult.QualityMismatchDetected` in `DownloadEngine` to alert the user and preserve the file instead of silently accepting a CDN resolution downgrade.
+
+### Added & Improved (P1)
+- **Full Traditional Chinese Localization (`values` + explicit `values-zh-rTW`)**:
+  - Added explicit `values-zh-rTW/strings.xml` and automated 100% key-parity verification across `values`, `values-zh-rTW`, `values-zh-rCN`, and `values-en`.
+  - Eliminated hardcoded English strings across extraction notices, error messages, download status/ETA, foreground notification, About card, and updater errors; added `免登入` / `已登入` and `原流 Master` badges.
+- **Original Cover Download & Safe Direct URL Copy**:
+  - Added one-tap original cover image export to `MediaStore` (`Pictures/YuaDL`) or user SAF directory.
+  - Added "Copy Direct Link" guarded by `SafeDirectUrlPolicy` (strictly blocking links with session headers, cookies, tokens, PATs, or user identifiers; displaying short-lived CDN expiry reminder when copied).
+- **Private GitHub Release Updater Hardening**:
+  - Updated `UpdateManager` to follow asset redirects via a dedicated `noRedirectClient`, explicitly stripping `Authorization` headers before any cross-origin redirect (`api.github.com` → `release-assets.githubusercontent.com`).
+  - Signed with the **exact same release keystore** as `v0.1.0-beta.1` (Room schema v1 unchanged) for seamless in-place upgrade.
+
+---
+
 ## [0.1.0-beta.1] - 2026-12-25 (`versionCode: 10001`)
 
 ### Added

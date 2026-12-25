@@ -5,7 +5,7 @@
 - **OS**: Linux (tested on Debian 13 trixie x86_64) / macOS / Windows
 - **JDK**: OpenJDK 17 (Temurin 17 recommended)
 - **Android SDK**: `compileSdk = 36` (`platforms;android-36`, `build-tools;35.0.0`, `platform-tools`)
-- **Gradle**: Included via `./gradlew` (Gradle `8.11.1`)
+- **Gradle**: Included via `./gradlew` (Gradle `8.11.1`, AGP `8.10.1`, Kotlin `2.1.21`)
 
 Ensure `local.properties` (excluded from Git) points to your Android SDK:
 ```properties
@@ -15,14 +15,15 @@ sdk.dir=/path/to/android-sdk
 ## 2. Running Automated Tests
 
 ### Offline Unit & MockWebServer Tests (Default / CI)
+Runs all pure-JVM + Android unit tests (including 4-locale `strings.xml` key parity, `SafeDirectUrlPolicy`, 10-bit `hvcC` & truncated `moov` parsing, 3 selection strategies, download quality-mismatch guard, and cross-origin PAT stripping):
 ```bash
 ./gradlew test
 ```
 
-### Live Platform Extraction Integration Tests (Douyin + Weibo)
-Runs real HTTP extraction + MP4 `moov` header probing against live public Douyin and Weibo videos:
+### Live Platform Extraction & End-to-End Download Benchmark (Douyin + Weibo)
+Runs real anonymous extraction, tail-`moov` Range probing, and full E2E downloads across Douyin (4K, 2K 60fps 10-bit, 1080p60) and Weibo (4K60, 4K30 15 Mbps, 2K60, 1080p, 480p, `mix_media_info`, `t.cn`):
 ```bash
-./gradlew :extractor:douyin:test :extractor:weibo:test -Dyuadl.liveTests=true --rerun-tasks
+./gradlew :extractor:douyin:test :extractor:weibo:test :app:testDebugUnitTest -Dyuadl.liveTests=true --rerun-tasks
 ```
 
 ### Android Lint
@@ -39,9 +40,11 @@ Output: `app/build/outputs/apk/debug/app-debug.apk`
 
 ## 4. Building Signed Release APK (ARM64-v8a)
 
-> **Security Rule**: NEVER commit `.jks` / `.keystore` files, `keystore.properties`, passwords, or GitHub PATs to Git.
+> **Security & Upgrade Rule**:
+> - NEVER commit `.jks` / `.keystore` files, `keystore.properties`, passwords, or GitHub PATs to Git.
+> - **Always reuse the EXACT SAME release keystore** across all versions (`v0.1.0-beta.1` → `v0.1.0-beta.2` → future releases) so Android allows in-place upgrades and YuaDL's `AndroidApkInstaller` signing certificate check passes!
 
-### 4.1 Generate a Consistent Release Signing Keystore (One-Time, Outside Git)
+### 4.1 One-Time Keystore Generation (Only for New Forks, Outside Git)
 ```bash
 keytool -genkeypair -v \
   -keystore "$HOME/.yuadl-signing/yuadl-release.jks" \
@@ -59,13 +62,18 @@ export YUADL_KEY_PASSWORD="<your-key-password>"
 ./gradlew :app:assembleRelease
 ```
 
-### 4.3 Verify APK Signature, Metadata, and SHA-256
+### 4.3 Verify APK Signature, Certificate Consistency, Badging, and SHA-256
 ```bash
 APK="app/build/outputs/apk/release/app-release.apk"
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
-"$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK" | head -n 15
+"$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK" | head -n 20
 sha256sum "$APK" > "${APK}.sha256"
 ```
+Confirm that:
+- `package: name='com.hmy0901.yuadl' versionCode='10002' versionName='0.1.0-beta.2'`
+- `native-code: 'arm64-v8a'`
+- `locales:` includes `'en' 'zh-CN' 'zh-TW'`
+- Signer #1 certificate SHA-256 matches `v0.1.0-beta.1` (`3fa5c7632c75c90181cccb91fdacb6579ea24f3981890667de796cb53d3f4d56`).
 
 ## 5. GitHub Actions CI / Release Setup
 
@@ -75,4 +83,4 @@ For automated tagged releases (`.github/workflows/release.yml`), add these repos
 - `YUADL_KEY_ALIAS`
 - `YUADL_KEY_PASSWORD`
 
-Push a tag matching `v*` (e.g. `v0.1.0-beta.1` for prerelease or `v0.1.0` for stable) to build, sign, hash, and publish the release automatically.
+Push a tag matching `v*` (e.g., `v0.1.0-beta.2` for prerelease or `v0.1.0` for stable) to build, sign, hash, and publish the release automatically.

@@ -1,26 +1,27 @@
 # YuaDL Implementation Plan & Roadmap
 
-## Phase 1: v0.1.0-beta.1 (Implemented & Delivered)
+## Phase 1: `v0.1.0-beta.1` (Completed)
+
+- Built 11-module Kotlin + Compose Material 3 + OkHttp + Room architecture (`com.hmy0901.yuadl`, AGPL-3.0-only, ARM64-v8a, Android 12–17 compliant).
+- Delivered initial Douyin (`iesdouyin` + authenticated `aweme/detail` + 576p anti-downgrade) and Weibo (4K60/4K30/2K60/`mix_media_info`/`t.cn`) extractors, `DownloadEngine`, `AndroidKeystoreVault`, `UpdateManager`, and GitHub Actions CI/Release workflows.
+
+## Phase 2: `v0.1.0-beta.2` — Douyin Anonymous 2K/4K/HEVC Breakthrough, Weibo Hardening & Full zh-TW UX (Implemented & Delivered)
 
 | Workstream | Status | Key Deliverables |
 | :--- | :--- | :--- |
-| 1. Environment & Compliance Research | Completed | Verified Debian 13 + JDK 17 + Android SDK 36 + Gradle 8.11.1 toolchain; documented HiViTool compliance limits; verified AGPL-3.0 compatibility with all Apache-2.0 dependencies. |
-| 2. Live Platform Extraction Research | Completed | Live-tested `yt-dlp 2026.12.12` and direct HTTP flows on 5 Douyin + 6 Weibo videos; discovered and solved Douyin's silent `ratio=1080p -> 576p` downgrade and Weibo's bps bitrate & missing `Accept-Ranges` quirks. |
-| 3. Core Multi-Module Engines | Completed | Built pure-JVM `:core:model`, `:core:network`, `:core:media` (`Mp4HeaderParser`, `MediaInspector`, `LosslessStreamMuxer`), `:core:selector` (`MediaFormatSelector`), `:extractor:douyin`, `:extractor:weibo`, `:core:downloader` (`DownloadEngine`), `:core:updater` (`UpdateManager`, `SemVer`). |
-| 4. Android Platform Layer | Completed | Built `:core:security` (`AndroidKeystoreVault` AES-256-GCM), `:core:database` (Room DB + schema export), `AndroidMediaInspector`, `AndroidLosslessMuxer` (`MediaExtractor`+`MediaMuxer`), `StorageExporter` (MediaStore + SAF), `DownloadForegroundService` (`dataSync` + `onTimeout` WorkManager handoff), `PlatformLoginActivity`, `AndroidApkInstaller` (`PackageInstaller` + Package ID & signer verification). |
-| 5. Adaptive Compose M3 UI & i18n | Completed | Built Home (batch/share/format picker), Downloads, History (search/play/share/dual-delete), Settings screens; Edge-to-Edge + adaptive Phone (`NavigationBar`) / Tablet (`NavigationRail` + two-pane); zh-TW default + zh-CN + en; system Light/Dark + Dynamic Color. |
-| 6. CI/CD, Signed ARM64 APK & Docs | Completed | Built signed ARM64-v8a release APK + SHA-256, GitHub Actions CI & Release workflows, and all 11 documentation files. |
+| 1. P0 Douyin Anonymous High-Quality Discovery | Completed & Live Verified | Unlocked `ratio=default` master bucket (`/tos-cn-v-`) + multi-ratio discovery (`default`, `1080p`, `720p`, `540p`, `4k`) + `iesdouyin.com` → `m.douyin.com` fallback + tail-`moov` bounded Range probing + 10-bit `hvcC` depth detection. Verified live anonymous 4K HEVC, 2K 60fps 10-bit HEVC, 4K 10-bit HEVC (3.20 GB tail `moov`), and 1080p60 HEVC! |
+| 2. P0 Weibo Highest-Quality Exploration & Regression | Completed & Live Verified | Audited `ajax/statuses/show`, `tv/api/component`, `h5.video.weibo.com/api/component`, 3 UAs, and 90+ posts; integrated legacy `/tv/api/component` fallback, `media_info` extra key scanning, non-destructive same-resolution dedup, `/large/` cover upgrade, `origin_total_bitrate` honest reporting, and full 4K60/4K30/2K60/1080p/480p/`mix_media`/`t.cn` regression. |
+| 3. P0 Selection Strategies & Metadata Honesty | Completed & Tested | Added `HIGHEST_OVERALL`, `HIGHEST_VIDEO_BITRATE`, `HIGHEST_COMPATIBILITY` on both platforms; strict separation of `PROBED` / `DECLARED` / `ESTIMATED` / `UNKNOWN`, video vs total bitrate, and `DownloadResult.QualityMismatchDetected` downgrade protection. |
+| 4. P1 Full Traditional Chinese, Cover Save & Safe URL Copy | Completed & Tested | Added explicit `values-zh-rTW/strings.xml`, eliminated hardcoded English strings across UI/errors/notices/notifications/updater, verified 100% key parity across 4 locales, added original cover export (`Pictures/YuaDL` / SAF) and `SafeDirectUrlPolicy`-guarded direct link copy. |
+| 5. P1 Private Release Updater & Beta.1 → Beta.2 Upgrade | Completed & Verified | Hardened `UpdateManager` with explicit `noRedirectClient` cross-origin `Authorization` stripping; signed `v0.1.0-beta.2` (`versionCode = 10002`) with the exact same keystore as `v0.1.0-beta.1` (Room schema v1 unchanged); verified Beta.1 → Beta.2 discovery & SHA-256 against the Private GitHub Release. |
 
-## Phase 2: Real-Device Validation & Quality Parity Hardening (Next)
+## Phase 3: Real-Device Acceptance & Future Enhancements (Next)
 
-1. **Physical Device & Android 17 Testing**:
-   - Install and verify on Galaxy S25 Ultra (Android 16/17), Galaxy Tab S9 (landscape/split-screen/DeX resizing), testing MediaStore gallery indexing, SAF custom folders, Share Intent from official Douyin/Weibo apps, background download stability under Doze/App Standby, network switch/drop recovery, and in-app update via `PackageInstaller` preserving Room DB & Keystore credentials.
-2. **Authenticated High-Tier Extraction Verification**:
-   - Test `DouyinExtractor`'s authenticated `/aweme/v1/web/aweme/detail/` path with a user's logged-in Douyin session across 1080p60, 2K, 4K, HEVC, and HDR10/HLG videos.
-   - Test `WeiboExtractor` with a logged-in Weibo session on HEVC / HDR / VIP-gated posts.
-3. **HiViTool Same-Account Benchmark**:
-   - Once official HiViTool-downloaded samples are provided by the user under identical account & video URLs, run `ffprobe` packet/stream hash and visual quality comparison in [QUALITY_BENCHMARK.md](QUALITY_BENCHMARK.md).
-4. **Expanded Format & Migration Coverage**:
-   - Add automated Room `MigrationTestHelper` instrumented tests when advancing from DB schema v1 -> v2.
-   - Add HLS (`.m3u8`) segment downloader + lossless remuxing if Douyin/Weibo introduces HLS-only streams on future content types.
-   - Evaluate optional Phase 2 platforms only after Douyin & Weibo pass full real-device quality acceptance.
+1. **Physical Device Acceptance (Galaxy S25 Ultra / Galaxy Tab S9 / Android 17)**:
+   - Verify Beta.1 → Beta.2 in-place upgrade via in-app updater (retaining Room DB, settings, and Keystore credentials), full Traditional Chinese visual audit, Share Intent, MediaStore `Movies/YuaDL` & `Pictures/YuaDL` indexing, SAF export, background downloads, and tablet two-pane resizing.
+2. **HiViTool Same-Video Parity Check (`@en王翊恩` 845 MB `超高清HD.mp4`)**:
+   - Once the user supplies the share URL (and optionally the HiViTool output file), run exact same-video FFprobe & stream-hash comparison against YuaDL Beta.2's anonymous `ratio=default` master output.
+3. **Authenticated Account Live Verification**:
+   - Verify Douyin and Weibo signed-in sessions on real user accounts for account-gated / creator-exclusive streams.
+4. **Future Protocol Support**:
+   - Evaluate HLS (`.m3u8`) lossless segment remuxing and Room v1 → v2 automated `MigrationTestHelper` tests when schema changes are introduced.
