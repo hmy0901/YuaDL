@@ -3,6 +3,7 @@ package com.hmy0901.yuadl.extractor.weibo
 import com.hmy0901.yuadl.core.media.DefaultMediaInspector
 import com.hmy0901.yuadl.core.media.MediaInspector
 import com.hmy0901.yuadl.core.model.AudioCodec
+import com.hmy0901.yuadl.core.model.AuthContext
 import com.hmy0901.yuadl.core.model.DeclaredMediaMetadata
 import com.hmy0901.yuadl.core.model.DynamicRange
 import com.hmy0901.yuadl.core.model.ExtractionNotice
@@ -44,6 +45,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.net.URI
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 class WeiboExtractor(
@@ -71,7 +73,7 @@ class WeiboExtractor(
                 ExtractorError.InvalidInput("No valid Weibo URL found in input")
             )
 
-        val resolvedUrl = try {
+        val rawResolvedUrl = try {
             if (isShortWeiboUrl(targetUrl)) {
                 redirectResolver.resolveFinalUrl(targetUrl, YuaHttpClientFactory.DESKTOP_CHROME_UA)
             } else {
@@ -82,6 +84,7 @@ class WeiboExtractor(
                 ExtractorError.NetworkError("Failed to resolve Weibo short link: ${e.message}", e)
             )
         }
+        val resolvedUrl = unwrapPassportVisitorUrl(rawResolvedUrl)
 
         if (ShareTextUrlExtractor.detectPlatform(resolvedUrl) != Platform.WEIBO) {
             return@withContext ExtractionResult.Failure(
@@ -102,9 +105,15 @@ class WeiboExtractor(
                 )
         }
 
+        val authContext = if (!cookieProvider.getCookieHeader(Platform.WEIBO).isNullOrBlank()) {
+            AuthContext.AUTHENTICATED
+        } else {
+            AuthContext.ANONYMOUS
+        }
+
         val statusJson = try {
             fetchWeiboJson(
-                url = "$weiboBaseUrl/ajax/statuses/show?id=$statusId",
+                url = "$weiboBaseUrl/ajax/statuses/show?id=$statusId&locale=zh-CN&isGetLongText=true",
                 referer = "$weiboBaseUrl/"
             )
         } catch (e: IOException) {
@@ -131,32 +140,41 @@ class WeiboExtractor(
         }
 
         val notices = mutableListOf<ExtractionNotice>()
-        val items = parseStatusJson(statusJson, targetUrl, notices)
+        val items = parseStatusJson(statusJson, targetUrl, notices, authContext)
         if (items.isEmpty()) {
             return@withContext ExtractionResult.Failure(
                 ExtractorError.ContentUnavailable("No downloadable videos found in Weibo post $statusId")
             )
         }
 
-        // Probe the top format of the first item (and up to 3 items) via HTTP Range to verify real codec/bitrate/HDR
+        // Probe top 2 distinct formats on each of the first 3 items via bounded HTTP Range
+        // to verify real video-only bitrate, audio bitrate, codec, FPS, and HDR.
         val enrichedItems = if (enableRemoteHeaderProbe) {
             items.mapIndexed { idx, item ->
                 if (idx < 3 && item.formats.isNotEmpty()) {
-                    val topFormat = item.formats.first()
-                    val probed = mediaInspector.probeRemoteMp4(topFormat.videoUrl, topFormat.httpHeaders)
-                    if (probed != null) {
-                        val updated = item.formats.mapIndexed { fIdx, f ->
-                            if (fIdx == 0) f.copy(probed = probed) else f
-                        }
-                        item.copy(formats = formatSelector.rankFormats(updated))
-                    } else item
-                } else item
+                    val topIds = item.formats.take(2).map { it.id }.toSet()
+                    val updatedFormats = coroutineScope {
+                        item.formats.map { fmt ->
+                            if (fmt.id in topIds && fmt.deliveryType == StreamDeliveryType.PROGRESSIVE_MP4) {
+                                async {
+                                    val probed = mediaInspector.probeRemoteMp4(fmt.videoUrl, fmt.httpHeaders)
+                                    if (probed != null) fmt.copy(probed = probed) else fmt
+                                }
+                            } else {
+                                async { fmt }
+                            }
+                        }.awaitAll()
+                    }
+                    item.copy(formats = formatSelector.rankFormats(updatedFormats))
+                } else {
+                    item
+                }
             }
         } else {
             items
         }
 
-        ExtractionResult.Success(items = enrichedItems, notices = notices)
+        ExtractionResult.Success(items = enrichedItems, notices = notices.toList())
     }
 
     private suspend fun resolveMidFromOid(oid: String, referer: String): String? {
@@ -174,10 +192,62 @@ class WeiboExtractor(
             ?.get("mid")?.asStringOrNull()
     }
 
+    private suspend fun fetchComponentPlayUrls(oid: String): List<MediaFormat> {
+        val componentUrl = "$weiboBaseUrl/tv/api/component?page=/tv/show/$oid"
+        val payload = """{"Component_Play_Playinfo":{"oid":"$oid"}}"""
+        val respJson = runCatching {
+            fetchWeiboJson(
+                url = componentUrl,
+                referer = "$weiboBaseUrl/tv/show/$oid",
+                postFormData = mapOf("data" to payload)
+            )
+        }.getOrNull() ?: return emptyList()
+
+        val playInfo = respJson["data"]?.asObjectOrNull()
+            ?.get("Component_Play_Playinfo")?.asObjectOrNull()
+            ?: return emptyList()
+        val urlsObj = playInfo["urls"]?.asObjectOrNull() ?: return emptyList()
+
+        val headers = mapOf(
+            "User-Agent" to YuaHttpClientFactory.DESKTOP_CHROME_UA,
+            "Referer" to "$weiboBaseUrl/"
+        )
+        val seen = linkedSetOf<String>()
+        val results = mutableListOf<MediaFormat>()
+        urlsObj.entries.forEachIndexed { idx, (label, el) ->
+            val rawUrl = el.asStringOrNull()?.trim() ?: return@forEachIndexed
+            val url = normalizeWeiboUrl(rawUrl)
+            if (!url.startsWith("http")) return@forEachIndexed
+            if (!seen.add(normalizeUrlDedupKey(url))) return@forEachIndexed
+            val resMatch = templateResRegex.find(url)
+            val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+            val vcodec = inferCodecFromHint(label, url)
+            results += MediaFormat(
+                id = "wb_comp_$idx",
+                formatLabel = buildWeiboLabel(w, h, null, vcodec, DynamicRange.UNKNOWN, label, label),
+                videoUrl = url,
+                deliveryType = if (url.contains(".m3u8", ignoreCase = true)) StreamDeliveryType.HLS_M3U8 else StreamDeliveryType.PROGRESSIVE_MP4,
+                httpHeaders = headers,
+                watermarkStatus = WatermarkStatus.UNKNOWN,
+                declared = DeclaredMediaMetadata(
+                    width = w,
+                    height = h,
+                    videoCodec = vcodec,
+                    container = if (url.contains(".m3u8", ignoreCase = true)) "m3u8" else "mp4"
+                ),
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(url),
+                sourceNote = "Weibo tv/api/component ($label)"
+            )
+        }
+        return results
+    }
+
     internal suspend fun parseStatusJson(
         status: JsonObject,
         sourceUrl: String,
-        notices: MutableList<ExtractionNotice>
+        notices: MutableList<ExtractionNotice>,
+        authContext: AuthContext = AuthContext.ANONYMOUS
     ): List<MediaItem> {
         val statusId = status["idstr"]?.asStringOrNull()
             ?: status["mid"]?.asStringOrNull()
@@ -198,14 +268,17 @@ class WeiboExtractor(
                 if (videoEntries.size > 1) {
                     notices += ExtractionNotice(
                         code = ExtractionNoticeCode.MULTI_VIDEO_POST_DETECTED,
-                        message = "Detected ${videoEntries.size} videos in this Weibo mix-media post."
+                        message = "Detected ${videoEntries.size} videos in this Weibo mix-media post.",
+                        detailArg = videoEntries.size.toString()
                     )
                 }
                 return videoEntries.mapIndexedNotNull { idx, entry ->
                     val data = entry["data"]?.asObjectOrNull() ?: return@mapIndexedNotNull null
                     val mediaInfo = data["media_info"]?.asObjectOrNull() ?: return@mapIndexedNotNull null
                     val objId = data["object_id"]?.asStringOrNull() ?: "${statusId}_${idx + 1}"
-                    val formats = extractFormatsFromMediaInfo(mediaInfo)
+                    val formats = extractFormatsFromMediaInfo(mediaInfo).ifEmpty {
+                        if (objId.contains(':')) fetchComponentPlayUrls(objId) else emptyList()
+                    }
                     if (formats.isEmpty()) return@mapIndexedNotNull null
                     val ranked = formatSelector.rankFormats(formats)
                     val titleBase = mediaInfo["video_title"]?.asStringOrNull()
@@ -213,19 +286,22 @@ class WeiboExtractor(
                         ?: textRaw.lineSequence().firstOrNull()?.take(72)
                         ?: "Weibo_$objId"
                     val title = if (videoEntries.size > 1) "$titleBase [${idx + 1}/${videoEntries.size}]" else titleBase
+                    val originBitrate = mediaInfo["origin_total_bitrate"]?.asLongOrNull()?.takeIf { it > 0 }
                     MediaItem(
                         id = objId,
                         platform = Platform.WEIBO,
+                        authContext = authContext,
                         sourceUrl = sourceUrl,
                         canonicalUrl = canonicalUrl,
                         title = title.trim(),
                         description = textRaw,
                         authorName = authorName,
                         authorId = authorId,
-                        coverUrl = data["page_pic"]?.asStringOrNull(),
+                        coverUrl = extractBestCoverUrl(mediaInfo, data),
                         durationMs = mediaInfo["duration"]?.asDoubleOrNull()?.let { (it * 1000.0).toLong() }
                             ?: ranked.firstOrNull()?.effectiveDurationMs,
                         createdAtEpochSec = mediaInfo["video_publish_time"]?.asLongOrNull(),
+                        originTotalBitrateBps = originBitrate,
                         formats = ranked
                     )
                 }
@@ -241,7 +317,14 @@ class WeiboExtractor(
 
         val pageInfo = effectiveStatus["page_info"]?.asObjectOrNull() ?: return emptyList()
         val mediaInfo = pageInfo["media_info"]?.asObjectOrNull() ?: return emptyList()
-        val formats = extractFormatsFromMediaInfo(mediaInfo)
+        val objectId = pageInfo["object_id"]?.asStringOrNull()
+        val formats = extractFormatsFromMediaInfo(mediaInfo).ifEmpty {
+            if (!objectId.isNullOrBlank() && objectId.contains(':')) {
+                fetchComponentPlayUrls(objectId)
+            } else {
+                emptyList()
+            }
+        }
         if (formats.isEmpty()) return emptyList()
 
         val ranked = formatSelector.rankFormats(formats)
@@ -251,21 +334,24 @@ class WeiboExtractor(
             ?: pageInfo["page_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
             ?: textRaw.replace('\n', ' ').take(72).takeIf { it.isNotBlank() }
             ?: "Weibo_$statusId"
+        val originBitrate = mediaInfo["origin_total_bitrate"]?.asLongOrNull()?.takeIf { it > 0 }
 
         return listOf(
             MediaItem(
                 id = statusId,
                 platform = Platform.WEIBO,
+                authContext = authContext,
                 sourceUrl = sourceUrl,
                 canonicalUrl = canonicalUrl,
                 title = rawTitle.replace('\n', ' ').trim(),
                 description = textRaw,
                 authorName = authorName,
                 authorId = authorId,
-                coverUrl = pageInfo["page_pic"]?.asStringOrNull(),
+                coverUrl = extractBestCoverUrl(mediaInfo, pageInfo),
                 durationMs = mediaInfo["duration"]?.asDoubleOrNull()?.let { (it * 1000.0).toLong() }
                     ?: ranked.firstOrNull()?.effectiveDurationMs,
                 createdAtEpochSec = mediaInfo["video_publish_time"]?.asLongOrNull(),
+                originTotalBitrateBps = originBitrate,
                 formats = ranked
             )
         )
@@ -277,7 +363,7 @@ class WeiboExtractor(
             "Referer" to "$weiboBaseUrl/"
         )
         val formats = mutableListOf<MediaFormat>()
-        val seenUrls = linkedSetOf<String>()
+        val seenAssets = linkedMapOf<String, Int>()
 
         val playbackList = mediaInfo["playback_list"]?.asArrayOrNull().orEmpty()
         for ((idx, element) in playbackList.withIndex()) {
@@ -297,15 +383,13 @@ class WeiboExtractor(
             val url = normalizeWeiboUrl(rawUrl)
             if (!url.startsWith("http")) continue
 
-            val dedupKey = normalizeUrlDedupKey(url)
-            if (!seenUrls.add(dedupKey)) continue
-
             val width = playInfo["width"]?.asIntOrNull()?.takeIf { it > 0 }
             val height = playInfo["height"]?.asIntOrNull()?.takeIf { it > 0 }
             val fps = playInfo["fps"]?.asDoubleOrNull()?.takeIf { it > 0 }
             val rawVcodec = playInfo["video_codecs"]?.asStringOrNull()
             val rawAcodec = playInfo["audio_codecs"]?.asStringOrNull()
-            val vcodec = VideoCodec.fromString(rawVcodec)
+            val vcodec = VideoCodec.fromString(rawVcodec).takeIf { it != VideoCodec.UNKNOWN }
+                ?: inferCodecFromHint(label, url)
             val acodec = AudioCodec.fromString(rawAcodec)
 
             // IMPORTANT: Weibo API reports bitrate in bits per second (bps), NOT kbps!
@@ -315,6 +399,17 @@ class WeiboExtractor(
             val durationMs = playInfo["duration"]?.asDoubleOrNull()?.takeIf { it > 0 }?.let { (it * 1000.0).toLong() }
             val sampleRate = playInfo["audio_sample_rate"]?.asIntOrNull()?.takeIf { it > 0 }
             val channels = playInfo["audio_channels"]?.asIntOrNull()?.takeIf { it > 0 }
+
+            // Collapse ONLY truly identical CDN object paths; never merge distinct codec/fps/bitrate streams
+            val dedupKey = normalizeUrlDedupKey(url)
+            val existingIdx = seenAssets[dedupKey]
+            if (existingIdx != null) {
+                val existing = formats[existingIdx]
+                if (url != existing.videoUrl && url !in existing.backupUrls) {
+                    formats[existingIdx] = existing.copy(backupUrls = existing.backupUrls + url)
+                }
+                continue
+            }
 
             val watermarkField = playInfo["watermark"]?.asStringOrNull()?.lowercase()
             val watermarkStatus = when {
@@ -340,6 +435,7 @@ class WeiboExtractor(
             val qualityDesc = playInfo["quality_desc"]?.asStringOrNull().orEmpty()
             val displayLabel = buildWeiboLabel(width, height, fps, vcodec, dynamicRange, qualityDesc, label)
 
+            seenAssets[dedupKey] = formats.size
             formats += MediaFormat(
                 id = "wb_${label}_$idx",
                 formatLabel = displayLabel,
@@ -363,37 +459,87 @@ class WeiboExtractor(
                     audioSampleRateHz = sampleRate,
                     audioChannels = channels
                 ),
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(url),
                 sourceNote = "Weibo playback_list ($label)"
             )
         }
 
-        // Fallback if playback_list is missing (older Weibo posts)
-        if (formats.isEmpty()) {
-            val fallbackKeys = listOf("mp4_720p_mp4", "mp4_hd_url", "stream_url_hd", "mp4_sd_url", "stream_url")
-            for (key in fallbackKeys) {
-                val raw = mediaInfo[key]?.asStringOrNull() ?: continue
-                val url = normalizeWeiboUrl(raw)
-                if (!url.startsWith("http")) continue
-                if (!seenUrls.add(normalizeUrlDedupKey(url))) continue
-                val resMatch = templateResRegex.find(url)
-                val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
-                val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
-                formats += MediaFormat(
-                    id = "wb_fallback_$key",
-                    formatLabel = buildWeiboLabel(w, h, null, VideoCodec.H264, DynamicRange.UNKNOWN, "", key),
-                    videoUrl = url,
-                    deliveryType = StreamDeliveryType.PROGRESSIVE_MP4,
-                    httpHeaders = headers,
-                    watermarkStatus = WatermarkStatus.UNKNOWN,
-                    declared = DeclaredMediaMetadata(
-                        width = w,
-                        height = h,
-                        videoCodec = VideoCodec.H264,
-                        container = "mp4"
-                    ),
-                    sourceNote = "Weibo media_info fallback ($key)"
-                )
-            }
+        // Also inspect top-level media_info direct keys & `urls` map so any extra high-tier/HEVC/legacy
+        // streams not listed in playback_list are always discovered without duplicating existing CDN objects.
+        val extraKeys = listOf(
+            "mp4_4k_mp4",
+            "mp4_2160p_mp4",
+            "mp4_2k_mp4",
+            "mp4_1440p_mp4",
+            "hevc_mp4_hd",
+            "h265_mp4_hd",
+            "hevc_mp4_720p",
+            "mp4_1080p_mp4",
+            "mp4_720p_mp4",
+            "mp4_hd_mp4",
+            "mp4_hd_url",
+            "stream_url_hd",
+            "mp4_sd_url",
+            "stream_url"
+        )
+        for (key in extraKeys) {
+            val raw = mediaInfo[key]?.asStringOrNull() ?: continue
+            val url = normalizeWeiboUrl(raw)
+            if (!url.startsWith("http")) continue
+            val dedupKey = normalizeUrlDedupKey(url)
+            if (seenAssets.containsKey(dedupKey)) continue
+            val resMatch = templateResRegex.find(url)
+            val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+            val vcodec = inferCodecFromHint(key, url)
+            seenAssets[dedupKey] = formats.size
+            formats += MediaFormat(
+                id = "wb_extra_$key",
+                formatLabel = buildWeiboLabel(w, h, null, vcodec, DynamicRange.UNKNOWN, "", key),
+                videoUrl = url,
+                deliveryType = if (url.contains(".m3u8", ignoreCase = true)) StreamDeliveryType.HLS_M3U8 else StreamDeliveryType.PROGRESSIVE_MP4,
+                httpHeaders = headers,
+                watermarkStatus = WatermarkStatus.UNKNOWN,
+                declared = DeclaredMediaMetadata(
+                    width = w,
+                    height = h,
+                    videoCodec = vcodec,
+                    container = if (url.contains(".m3u8", ignoreCase = true)) "m3u8" else "mp4"
+                ),
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(url),
+                sourceNote = "Weibo media_info ($key)"
+            )
+        }
+
+        // Legacy `media_info.urls` map (`{"高清 1080P": "https://..."}`)
+        val urlsMap = mediaInfo["urls"]?.asObjectOrNull()
+        urlsMap?.entries?.forEachIndexed { idx, (label, el) ->
+            val raw = el.asStringOrNull() ?: return@forEachIndexed
+            val url = normalizeWeiboUrl(raw)
+            if (!url.startsWith("http")) return@forEachIndexed
+            val dedupKey = normalizeUrlDedupKey(url)
+            if (seenAssets.containsKey(dedupKey)) return@forEachIndexed
+            val resMatch = templateResRegex.find(url)
+            val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+            val vcodec = inferCodecFromHint(label, url)
+            seenAssets[dedupKey] = formats.size
+            formats += MediaFormat(
+                id = "wb_urls_$idx",
+                formatLabel = buildWeiboLabel(w, h, null, vcodec, DynamicRange.UNKNOWN, label, label),
+                videoUrl = url,
+                deliveryType = if (url.contains(".m3u8", ignoreCase = true)) StreamDeliveryType.HLS_M3U8 else StreamDeliveryType.PROGRESSIVE_MP4,
+                httpHeaders = headers,
+                watermarkStatus = WatermarkStatus.UNKNOWN,
+                declared = DeclaredMediaMetadata(
+                    width = w,
+                    height = h,
+                    videoCodec = vcodec,
+                    container = if (url.contains(".m3u8", ignoreCase = true)) "m3u8" else "mp4"
+                ),
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(url),
+                sourceNote = "Weibo media_info.urls ($label)"
+            )
         }
 
         return formats
@@ -545,10 +691,28 @@ class WeiboExtractor(
         private val statusIdRegex = Regex("""https?://(?:m\.weibo\.cn/(?:status|detail)|(?:www\.)?weibo\.com/\d+)/([a-zA-Z0-9]+)""")
         private val layerIdRegex = Regex("""[?&]layerid=(\d+)""")
         private val templateResRegex = Regex("""template=(\d+)x(\d+)""")
+        private val templateParamRegex = Regex("""[?&]template=([^&]+)""", RegexOption.IGNORE_CASE)
+        private val expiresParamRegex = Regex("""[?&]Expires=(\d{9,11})\b""", RegexOption.IGNORE_CASE)
+        private val weiboCoverSizeRegex = Regex("""/(?:orj\d+|mw\d+|bmiddle|thumb\d+|wap\d+)/""", RegexOption.IGNORE_CASE)
 
         fun isShortWeiboUrl(url: String): Boolean {
             val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
             return host == "t.cn"
+        }
+
+        /**
+         * Unwraps Weibo's guest visitor gate URL (`passport.weibo.com/visitor/visitor?...&url=<encoded>`)
+         * which `t.cn` short links or browser redirects land on when no visitor cookie is present yet.
+         */
+        fun unwrapPassportVisitorUrl(url: String): String {
+            val parsed = runCatching { url.toHttpUrl() }.getOrNull() ?: return url
+            if (parsed.host.equals("passport.weibo.com", ignoreCase = true)) {
+                val inner = parsed.queryParameter("url")
+                if (!inner.isNullOrBlank() && inner.startsWith("http", ignoreCase = true)) {
+                    return inner
+                }
+            }
+            return url
         }
 
         fun extractVideoOid(url: String): String? =
@@ -567,14 +731,45 @@ class WeiboExtractor(
             return if (open >= 0 && close > open) trimmed.substring(open + 1, close) else trimmed
         }
 
+        fun upgradeWeiboCoverUrl(rawUrl: String?): String? {
+            if (rawUrl.isNullOrBlank()) return null
+            val normalized = normalizeWeiboUrl(rawUrl.trim())
+            return weiboCoverSizeRegex.replaceFirst(normalized, "/large/")
+        }
+
+        fun parseUrlExpiryEpochSec(url: String): Long? =
+            expiresParamRegex.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+
+        private fun extractBestCoverUrl(mediaInfo: JsonObject, containerObj: JsonObject): String? {
+            val bigPic = mediaInfo["big_pic_info"]?.asObjectOrNull()
+                ?.get("pic_big")?.asObjectOrNull()
+                ?.get("url")?.asStringOrNull()
+            val pagePic = containerObj["page_pic"]?.asStringOrNull()
+            return upgradeWeiboCoverUrl(bigPic ?: pagePic)
+        }
+
         private fun normalizeWeiboUrl(raw: String): String = when {
             raw.startsWith("//") -> "https:$raw"
             raw.startsWith("http://") -> raw.replaceFirst("http://", "https://")
             else -> raw
         }
 
-        private fun normalizeUrlDedupKey(url: String): String =
-            url.substringBefore('?').substringAfter("://")
+        private fun normalizeUrlDedupKey(url: String): String {
+            val path = runCatching { URI(url).path }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: url.substringBefore('?').substringAfter("://")
+            val template = templateParamRegex.find(url)?.groupValues?.getOrNull(1).orEmpty()
+            return "$path|$template"
+        }
+
+        private fun inferCodecFromHint(hint: String, url: String): VideoCodec {
+            val combined = "$hint $url".lowercase()
+            return when {
+                combined.contains("av1") || combined.contains("av01") -> VideoCodec.AV1
+                combined.contains("hevc") || combined.contains("h265") || combined.contains("265") -> VideoCodec.HEVC
+                else -> VideoCodec.H264
+            }
+        }
 
         private fun parseWeiboDynamicRange(colorTransfer: String?, originDr: String?, label: String): DynamicRange {
             val combined = "${colorTransfer.orEmpty()} ${originDr.orEmpty()} $label".lowercase()
@@ -600,11 +795,12 @@ class WeiboExtractor(
             val parts = mutableListOf<String>()
             if (width != null && height != null) {
                 val shortEdge = minOf(width, height)
+                val longEdge = maxOf(width, height)
                 val tier = when {
-                    shortEdge >= 2160 -> "4K"
-                    shortEdge >= 1440 -> "2K"
-                    shortEdge >= 1080 -> "1080p"
-                    shortEdge >= 720 -> "720p"
+                    shortEdge >= 2160 || longEdge >= 3840 -> "4K"
+                    shortEdge >= 1440 || longEdge >= 2560 -> "2K"
+                    shortEdge >= 1080 || longEdge >= 1920 -> "1080p"
+                    shortEdge >= 720 || longEdge >= 1280 -> "720p"
                     else -> "${shortEdge}p"
                 }
                 parts += "$tier (${width}x${height})"
@@ -612,7 +808,7 @@ class WeiboExtractor(
                 parts += qualityDesc.ifBlank { fallbackLabel }
             }
             if (fps != null && fps > 0) {
-                parts += "${fps.toInt()}fps"
+                parts += "${fps.roundToInt()}fps"
             }
             if (codec != VideoCodec.UNKNOWN) {
                 parts += codec.displayName.substringBefore(" ")
