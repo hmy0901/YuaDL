@@ -11,6 +11,7 @@ import com.hmy0901.yuadl.extractor.douyin.DouyinExtractor
 import com.hmy0901.yuadl.extractor.weibo.WeiboExtractor
 import com.hmy0901.yuadl.media.AndroidLosslessMuxer
 import com.hmy0901.yuadl.media.AndroidMediaInspector
+import com.hmy0901.yuadl.media.AndroidSlideshowComposer
 import com.hmy0901.yuadl.media.StorageExporter
 import com.hmy0901.yuadl.service.DownloadForegroundService
 import com.hmy0901.yuadl.service.DownloadOrchestrator
@@ -55,6 +56,7 @@ class AppContainer(application: Application) {
     )
 
     val storageExporter = StorageExporter(application)
+    val slideshowComposer = AndroidSlideshowComposer()
 
     val downloadOrchestrator = DownloadOrchestrator(
         context = application,
@@ -62,7 +64,9 @@ class AppContainer(application: Application) {
         historyDao = database.historyDao(),
         settingsRepository = settingsRepository,
         downloadEngine = downloadEngine,
-        storageExporter = storageExporter
+        storageExporter = storageExporter,
+        mediaInspector = mediaInspector,
+        slideshowComposer = slideshowComposer
     )
 
     val updateManager = UpdateManager(

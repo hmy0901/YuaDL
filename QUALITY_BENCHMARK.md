@@ -1,8 +1,8 @@
-# YuaDL Quality Benchmark Report (`v0.1.0-beta.4`)
+# YuaDL Quality Benchmark Report (`v0.1.0-beta.5`)
 
-**Date**: 2026-12-25  
-**Version Tested**: `v0.1.0-beta.4` (`versionCode = 10004`, building on verified `v0.1.0-beta.2` baseline)  
-**Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), `yt-dlp 2026.12.12`, YuaDL `MediaInspector` (`Mp4HeaderParser`)
+**Date**: 2026-12-31  
+**Version Tested**: `v0.1.0-beta.5` (`versionCode = 10005`, building on verified `v0.1.0-beta.2`–`beta.4` baselines)  
+**Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), YuaDL `MediaInspector` (`Mp4HeaderParser` & `ImageHeaderParser`)
 
 ---
 
@@ -73,7 +73,40 @@
 
 ---
 
-## 5. Pending Benchmarks (Not Yet Verified)
+## 5. Beta.5 Live Photo-Note, Weibo Multi-Photo & Mixed Post Verification (`AuthContext.ANONYMOUS`)
 
-1. **HiViTool Same-Video Comparison (`@en王翊恩` 845 MB `超高清HD.mp4`)**: Pending user-supplied share URL and HiViTool output file.
-2. **Authenticated Douyin & Weibo Account-Gated Streams**: Live testing with user-owned signed-in sessions is pending real-device acceptance.
+### 5.1 Douyin Photo-Note (`https://v.douyin.com/VydVa8AHacg/` → `7725127792552019593`, 58 Photos + M4A BGM)
+- **Root-Cause & Discovery**: User-provided share link resolved cleanly to `iesdouyin.com/share/note/7725127792552019593/` (`aweme_type = 2`, `58` photos in `images[]`, background audio URL stored in `video.play_addr.uri`, no platform-rendered video).
+- **Original Resolution Upgrade (`img_bitrate` `~q80`)**: Photos #1–#5 appear in `img_bitrate` with official watermark-free unresized `~q80.jpeg`/`~q80.webp` URLs delivering **`3238×2160` / `3240×2160`** (2.25× more pixels than `images[].url_list` `2158×1440`!). Photos #6–#58 use watermark-free `images[].url_list` (`~tplv-dy-lqen-new`), while watermarked `download_url_list` (`~tplv-dy-lqen-new-water`) is strictly avoided.
+
+| Slot / Asset | Source Tier | Declared Dims | FFprobe Actual Dims | Format | Size | FFmpeg Decode | SHA-256 (prefix) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Photo #01** | `img_bitrate` `~q80` (Original) | `2158×1440` | **`3238×2160`** | JPEG | `539,928 B` | **Pass (0 err)** | `afcefff6403c6c44` |
+| **Photo #02** | `img_bitrate` `~q80` (Original) | `2158×1440` | **`3238×2160`** | JPEG | `620,594 B` | **Pass (0 err)** | `d85cefd53cafb25e` |
+| **Photo #05** | `img_bitrate` `~q80` (Original) | `2160×1440` | **`3240×2160`** | JPEG | `730,468 B` | **Pass (0 err)** | `4b186475d77b09f2` |
+| **Photo #06** | `images[].url_list` (No WM) | `2160×1440` | `2160×1440` | JPEG | `364,538 B` | **Pass (0 err)** | `7d855e29c59cd605` |
+| **Photo #26** | `images[].url_list` (No WM) | `2564×1440` | `2564×1440` | JPEG | `534,293 B` | **Pass (0 err)** | `1c09624d4d89318d` |
+| **Photo #42** | `images[].url_list` (No WM) | `2028×1288` | `2028×1288` | JPEG | `397,870 B` | **Pass (0 err)** | `eab86729b2e740fb` |
+| **Photo #44** | `images[].url_list` (No WM) | `1598×1002` | `1598×1002` | JPEG | `290,012 B` | **Pass (0 err)** | `c5b88f7162de2a59` |
+| **Background Audio** | `video.play_addr.uri` (`audio/mp4`) | `57s` | `57.00s` · `44.1 kHz` · `2ch` · `128 kbps` | AAC (M4A) | `923,517 B` | **Pass (0 err)** | `8cec577b0c93351e` |
+
+- **Host-Side Slideshow Plan Verification (Host `FFmpeg` `libopenh264` + AAC copy — NOT on-device `MediaCodec`)**: Verified `SlideshowPlanCalculator` geometry (`1616×1080`, 15fps, zero-crop letterbox across mixed aspect ratios, 5 photos × 2.0s = `10.01s`, AAC stream-copy sync, `1,099,259 B`, 0 decode errors, SHA-256 `eaad919034ac9cf6`). On-device Android `MediaCodec` execution remains **Pending Real Device**.
+
+### 5.2 Weibo Multi-Photo (`Ryk8t5vwg`) & Mixed Photo+Video (`RxVVSwSvG`) Verification
+- **Empirical Finding**: Weibo's JSON `"original"` field is capped at `/orj1080/` (`1080px`), `"mw2000"` at `2000px`, while **`"largest"` (`/large/`) serves the true full-resolution original upload** (even when its JSON width/height hint is capped at `2048px`) and preserves animated `.gif` verbatim (`RyiCHklim`).
+
+| Weibo Post | Type / Asset | Declared JSON Dims | FFprobe Actual Dims | Format / Codec | Size | FFmpeg Decode | SHA-256 (prefix) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Ryk8t5vwg`** (10 photos) | Photo #01 (`largest`) | `2048×2730` | **`4805×6407` (30.8 MP)** | JPEG | `7,657,796 B` | **Pass (0 err)** | `b20e4f0193c2a4bd` |
+| **`Ryk8t5vwg`** (10 photos) | Photo #02 (`largest`) | `2048×1536` | **`6989×5242` (36.6 MP)** | JPEG | `9,129,825 B` | **Pass (0 err)** | `3a5786f30557144b` |
+| **`Ryk8t5vwg`** (10 photos) | Photo #03 (`largest`) | `2048×2730` | **`4193×5591` (23.4 MP)** | JPEG | `7,776,496 B` | **Pass (0 err)** | `d07244f91f9ba34f` |
+| **`RxVVSwSvG`** (Mixed) | Video (`mix[0]`) | `1440×2560` | `1440×2560` | H.264 MP4 | `3,321,537 B` | **Pass (0 err)** | `369c02c99778b1be` |
+| **`RxVVSwSvG`** (Mixed) | Photo (`mix[1]`, `largest`) | `1909×16378` | **`1909×16378`** | JPEG | `5,731,240 B` | **Pass (0 err)** | `9fe17d8e077ec556` |
+
+---
+
+## 6. Pending Benchmarks (Not Yet Verified)
+
+1. **On-Device Android `MediaCodec` Local Slideshow Synthesis**: Real hardware encoder verification on Galaxy S25 Ultra / Tab S9 is **Pending Real Device**.
+2. **HiViTool Same-Video Comparison (`@en王翊恩` 845 MB `超高清HD.mp4`)**: Pending user-supplied share URL and HiViTool output file.
+3. **Authenticated Douyin & Weibo Account-Gated Streams**: Live testing with user-owned signed-in sessions is pending real-device acceptance.

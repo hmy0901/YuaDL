@@ -1,8 +1,10 @@
 package com.hmy0901.yuadl.extractor.weibo
 
 import com.hmy0901.yuadl.core.model.DynamicRange
+import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
 import com.hmy0901.yuadl.core.model.ExtractionResult
 import com.hmy0901.yuadl.core.model.ExtractorError
+import com.hmy0901.yuadl.core.model.MediaType
 import com.hmy0901.yuadl.core.model.VideoCodec
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import kotlinx.coroutines.runBlocking
@@ -280,6 +282,141 @@ class WeiboExtractorTest {
     }
 
     @Test
+    fun extractsWeiboMultiPhotoPostPreservingOrderAndSelectingLargestOriginal() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "ok": 1,
+                  "idstr": "5381805571312804",
+                  "mblogid": "Ryk8t5vwg",
+                  "text_raw": "Multi-photo editorial test",
+                  "user": {"idstr": "123", "screen_name": "MarieClaire"},
+                  "pic_ids": ["picA", "picB", "picA"],
+                  "pic_infos": {
+                    "picA": {
+                      "pic_id": "picA",
+                      "type": "pic",
+                      "bmiddle": {"url": "https://wx1.sinaimg.cn/wap360/picA.jpg", "width": 270, "height": 360},
+                      "large": {"url": "https://wx1.sinaimg.cn/orj960/picA.jpg", "width": 960, "height": 1279},
+                      "original": {"url": "https://wx1.sinaimg.cn/orj1080/picA.jpg", "width": 1080, "height": 1439},
+                      "mw2000": {"url": "https://wx1.sinaimg.cn/mw2000/picA.jpg", "width": 2000, "height": 2666},
+                      "largest": {"url": "https://wx1.sinaimg.cn/large/picA.jpg", "width": 2048, "height": 2730}
+                    },
+                    "picB": {
+                      "pic_id": "picB",
+                      "type": "gif",
+                      "bmiddle": {"url": "https://wx4.sinaimg.cn/wap360/picB.gif", "width": 270, "height": 480},
+                      "largest": {"url": "https://wx4.sinaimg.cn/large/picB.gif", "width": 540, "height": 960},
+                      "video": "https://g.us.sinaimg.cn/o0/picB.mp4?label=gif_mp4"
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val extractor = WeiboExtractor(enableRemoteHeaderProbe = false, weiboBaseUrl = base, passportBaseUrl = base)
+            val res = extractor.extract("https://weibo.com/123/Ryk8t5vwg")
+            assertTrue("Expected Success, got $res", res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+            assertEquals(MediaType.PHOTO_NOTE, item.mediaType)
+            assertTrue(item.formats.isEmpty())
+            assertEquals("Must preserve exact order including duplicate pic_id slot", 3, item.photos.size)
+            assertEquals("https://wx1.sinaimg.cn/large/picA.jpg", item.photos[0].bestVariant?.url)
+            assertTrue(item.photos[0].bestVariant!!.isUnresizedOriginal)
+            assertEquals(4, item.photos[0].variants.size)
+            assertTrue(item.photos[1].isAnimatedGif)
+            assertEquals("gif", item.photos[1].effectiveFormat)
+            assertEquals("https://wx1.sinaimg.cn/large/picA.jpg", item.photos[2].bestVariant?.url)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun extractsWeiboMixedPhotoAndVideoPostSeparately() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "ok": 1,
+                  "idstr": "5380875207836036",
+                  "mblogid": "RxVVSwSvG",
+                  "text_raw": "Mixed post with 1 video and 2 photos",
+                  "user": {"idstr": "456", "screen_name": "MixedCreator"},
+                  "mix_media_info": {
+                    "items": [
+                      {
+                        "type": "video",
+                        "id": "1034:5380875064639641",
+                        "data": {
+                          "object_id": "1034:5380875064639641",
+                          "media_info": {
+                            "video_title": "Mixed Clip",
+                            "playback_list": [
+                              {
+                                "play_info": {
+                                  "type": 1, "mime": "video/mp4", "label": "mp4_1080p",
+                                  "url": "https://f.video.weibocdn.com/o0/mixvid.mp4?template=1920x1080.25.0",
+                                  "width": 1920, "height": 1080, "fps": 30, "video_codecs": "avc1.640028",
+                                  "audio_codecs": "mp4a.40.5", "bitrate": 4500000, "size": 5000000, "watermark": "none"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      {
+                        "type": "pic",
+                        "id": "mixPic1",
+                        "data": {
+                          "pic_id": "mixPic1",
+                          "type": "pic",
+                          "largest": {"url": "https://wx2.sinaimg.cn/large/mixPic1.jpg", "width": 1909, "height": 4000},
+                          "mw2000": {"url": "https://wx2.sinaimg.cn/mw2000/mixPic1.jpg", "width": 1909, "height": 4000}
+                        }
+                      },
+                      {
+                        "type": "pic",
+                        "id": "mixPic2",
+                        "data": {
+                          "pic_id": "mixPic2",
+                          "type": "pic",
+                          "largest": {"url": "https://wx3.sinaimg.cn/large/mixPic2.jpg", "width": 2000, "height": 3000}
+                        }
+                      }
+                    ]
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val extractor = WeiboExtractor(enableRemoteHeaderProbe = false, weiboBaseUrl = base, passportBaseUrl = base)
+            val res = extractor.extract("https://weibo.com/456/RxVVSwSvG")
+            assertTrue("Expected Success, got $res", res is ExtractionResult.Success)
+            val success = res as ExtractionResult.Success
+            assertEquals("Mixed post must emit distinct VIDEO item and PHOTO_NOTE item", 2, success.items.size)
+            val vidItem = success.items.first { it.mediaType == MediaType.VIDEO }
+            val photoItem = success.items.first { it.mediaType == MediaType.PHOTO_NOTE }
+            assertEquals(1, vidItem.formats.size)
+            assertEquals(2, photoItem.photos.size)
+            assertEquals("https://wx2.sinaimg.cn/large/mixPic1.jpg", photoItem.photos[0].bestVariant?.url)
+            assertEquals("https://wx3.sinaimg.cn/large/mixPic2.jpg", photoItem.photos[1].bestVariant?.url)
+            assertTrue(success.notices.any { it.code == ExtractionNoticeCode.MIXED_MEDIA_POST_DETECTED })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun liveWeiboExtractionFivePlusVideosIncluding4k60AndMixMedia() = runBlocking {
         assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
         val extractor = WeiboExtractor()
@@ -302,5 +439,31 @@ class WeiboExtractorTest {
             val best = first.formats.first()
             println("[LIVE WEIBO B2] url=$url items=${items.size} id=${first.id} best=${best.resolutionText} ${best.effectiveFps}fps ${best.effectiveVideoCodec} vbr=${best.effectiveVideoBitrateBps} tbr=${best.effectiveTotalBitrateBps} (src=${best.bitrateSource}) originBr=${first.originTotalBitrateBps} cover=${first.coverUrl?.take(45)} wm=${best.watermarkStatus} probed=${best.probed != null}")
         }
+    }
+
+    @Test
+    fun liveWeiboMultiPhotoAndMixedPostExtraction() = runBlocking {
+        assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
+        val extractor = WeiboExtractor(enableRemoteHeaderProbe = true)
+
+        // 1. Pure multi-photo post (10 photos, true >4800px originals via `largest`!)
+        val multiRes = extractor.extract("https://weibo.com/0/Ryk8t5vwg")
+        assertTrue("Expected Success for Weibo multi-photo post, got $multiRes", multiRes is ExtractionResult.Success)
+        val multiItem = (multiRes as ExtractionResult.Success).items.single()
+        assertEquals(MediaType.PHOTO_NOTE, multiItem.mediaType)
+        assertEquals(10, multiItem.photos.size)
+        val mp0 = multiItem.photos.first().bestVariant!!
+        assertTrue("Expected probed full-res original > 2048px, got ${mp0.width}x${mp0.height}", (mp0.width ?: 0) >= 4000)
+        println("[LIVE WEIBO MULTI-PHOTO B5] id=${multiItem.id} photos=${multiItem.photos.size} p0=${mp0.width}x${mp0.height}(${mp0.format},${mp0.resolutionSource},${mp0.fileSizeBytes}B)")
+
+        // 2. Mixed photo + video post (separately emitted!)
+        val mixRes = extractor.extract("https://weibo.com/0/RxVVSwSvG")
+        assertTrue("Expected Success for Weibo mixed post, got $mixRes", mixRes is ExtractionResult.Success)
+        val mixItems = (mixRes as ExtractionResult.Success).items
+        assertTrue("Expected separate VIDEO and PHOTO_NOTE items, got ${mixItems.map { it.mediaType }}",
+            mixItems.any { it.mediaType == MediaType.VIDEO } && mixItems.any { it.mediaType == MediaType.PHOTO_NOTE })
+        val mixPhoto = mixItems.first { it.mediaType == MediaType.PHOTO_NOTE }
+        val mixVideo = mixItems.first { it.mediaType == MediaType.VIDEO }
+        println("[LIVE WEIBO MIX B5] videoFormats=${mixVideo.formats.size} (${mixVideo.formats.first().resolutionText}) photos=${mixPhoto.photos.size} (${mixPhoto.photos.first().bestVariant?.resolutionText})")
     }
 }

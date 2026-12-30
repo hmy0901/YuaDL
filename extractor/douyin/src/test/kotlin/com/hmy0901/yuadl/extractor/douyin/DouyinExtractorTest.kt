@@ -1,11 +1,16 @@
 package com.hmy0901.yuadl.extractor.douyin
 
 import com.hmy0901.yuadl.core.media.MediaInspector
+import com.hmy0901.yuadl.core.media.ProbedImageMetadata
+import com.hmy0901.yuadl.core.model.AudioCodec
 import com.hmy0901.yuadl.core.model.DynamicRange
+import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
 import com.hmy0901.yuadl.core.model.ExtractionResult
 import com.hmy0901.yuadl.core.model.ExtractorError
+import com.hmy0901.yuadl.core.model.MediaType
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.ProbedMediaMetadata
+import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.VideoCodec
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.core.network.InMemoryCookieProvider
@@ -15,6 +20,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -145,7 +151,11 @@ class DouyinExtractorTest {
                     ProbedMediaMetadata(width = 720, height = 1280, fps = 30.0, videoCodec = VideoCodec.H264, totalBitrateBps = 1_850_000, durationMs = 15_070)
                 }
             }
+            override suspend fun probeRemoteImage(url: String, headers: Map<String, String>): ProbedImageMetadata? = null
+            override suspend fun probeRemoteAudio(url: String, headers: Map<String, String>): ProbedMediaMetadata? = null
             override suspend fun inspectLocalFile(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
+            override suspend fun inspectLocalImage(file: File): ProbedImageMetadata = ProbedImageMetadata()
+            override suspend fun inspectLocalAudio(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
         }
 
         try {
@@ -227,7 +237,11 @@ class DouyinExtractorTest {
                     )
                 }
             }
+            override suspend fun probeRemoteImage(url: String, headers: Map<String, String>): ProbedImageMetadata? = null
+            override suspend fun probeRemoteAudio(url: String, headers: Map<String, String>): ProbedMediaMetadata? = null
             override suspend fun inspectLocalFile(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
+            override suspend fun inspectLocalImage(file: File): ProbedImageMetadata = ProbedImageMetadata()
+            override suspend fun inspectLocalAudio(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
         }
 
         try {
@@ -255,6 +269,207 @@ class DouyinExtractorTest {
         } finally {
             primaryServer.shutdown()
             fallbackServer.shutdown()
+        }
+    }
+
+    @Test
+    fun extractsPhotoNoteWithImgBitrateOriginalUpgradeDuplicateSlotsAndAudioTrackWithoutFakeVideo() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        val baseUrl = server.url("").toString().trimEnd('/')
+        val routerJson = """
+            {
+              "loaderData": {
+                "note_(id)/page": {
+                  "videoInfoRes": {
+                    "item_list": [
+                      {
+                        "aweme_id": "7725127792552019593",
+                        "aweme_type": 2,
+                        "desc": "2026 photo gallery test",
+                        "create_time": 1798640000,
+                        "author": {"nickname": "TestArtist", "uid": "12345"},
+                        "images": [
+                          {
+                            "uri": "tos-cn-i-0813c000-ce/imgA",
+                            "width": 2158,
+                            "height": 1440,
+                            "url_list": [
+                              "$baseUrl/imgA_2158.webp",
+                              "$baseUrl/imgA_mirror_2158.webp",
+                              "$baseUrl/imgA_2158.jpeg"
+                            ],
+                            "download_url_list": ["$baseUrl/imgA_water.webp"]
+                          },
+                          {
+                            "uri": "tos-cn-i-0813c000-ce/imgB",
+                            "width": 2160,
+                            "height": 1440,
+                            "url_list": ["$baseUrl/imgB_2160.webp", "$baseUrl/imgB_2160.jpeg"]
+                          },
+                          {
+                            "uri": "tos-cn-i-0813c000-ce/imgA",
+                            "width": 2158,
+                            "height": 1440,
+                            "url_list": ["$baseUrl/imgA_2158.webp", "$baseUrl/imgA_2158.jpeg"]
+                          }
+                        ],
+                        "img_bitrate": [
+                          {
+                            "name": "gear_480p",
+                            "images": [
+                              {
+                                "uri": "tos-cn-i-0813c000-ce/imgA",
+                                "width": 640,
+                                "height": 426,
+                                "url_list": [
+                                  "$baseUrl/imgA~tplv-dy-shrink:640:426.webp",
+                                  "$baseUrl/imgA~q80.webp",
+                                  "$baseUrl/imgA_mirror~q80.webp",
+                                  "$baseUrl/imgA~q80.jpeg"
+                                ]
+                              }
+                            ]
+                          }
+                        ],
+                        "video": {
+                          "width": 3238,
+                          "height": 2160,
+                          "duration": 0,
+                          "play_addr": {
+                            "uri": "$baseUrl/audio_bgm.m4a",
+                            "url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=$baseUrl/audio_bgm.m4a"]
+                          }
+                        },
+                        "music": {
+                          "mid": "7713049819002603535",
+                          "title": "Legend Strings",
+                          "author": "Musician",
+                          "duration": 57
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val html = "<html><script>window._ROUTER_DATA = $routerJson</script></html>"
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path.orEmpty().startsWith("/share/note/") -> MockResponse().setResponseCode(200).setBody(html)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val fakeInspector = object : MediaInspector {
+            override suspend fun probeRemoteMp4(url: String, headers: Map<String, String>, maxMoovFetchBytes: Long) = null
+            override suspend fun probeRemoteImage(url: String, headers: Map<String, String>): ProbedImageMetadata? =
+                if (url.contains("~q80")) {
+                    ProbedImageMetadata(width = 3238, height = 2160, format = "jpeg", mimeType = "image/jpeg", fileSizeBytes = 539_928L, isIntegrityValid = true)
+                } else null
+            override suspend fun probeRemoteAudio(url: String, headers: Map<String, String>): ProbedMediaMetadata? =
+                if (url.contains("audio_bgm")) {
+                    ProbedMediaMetadata(audioCodec = AudioCodec.AAC, container = "m4a", durationMs = 57_000L, audioBitrateBps = 128_019L, audioSampleRateHz = 44100, audioChannels = 2, fileSizeBytes = 923_517L, hasAudioTrack = true, isIntegrityValid = true)
+                } else null
+            override suspend fun inspectLocalFile(file: File) = ProbedMediaMetadata()
+            override suspend fun inspectLocalImage(file: File) = ProbedImageMetadata()
+            override suspend fun inspectLocalAudio(file: File) = ProbedMediaMetadata()
+        }
+
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val extractor = DouyinExtractor(
+                mediaInspector = fakeInspector,
+                enableRemoteHeaderProbe = true,
+                webDetailBaseUrl = base,
+                sharePageBaseUrl = base,
+                fallbackSharePageBaseUrl = base,
+                playApiBaseUrl = base
+            )
+            val res = extractor.extract("https://www.douyin.com/note/7725127792552019593")
+            assertTrue("Expected photo note Success, got $res", res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+
+            assertEquals(MediaType.PHOTO_NOTE, item.mediaType)
+            assertFalse(item.hasPlatformVideo)
+            assertTrue("Must NOT fabricate video formats from audio URI", item.formats.isEmpty())
+            assertTrue(item.notices.any { it.code == ExtractionNoticeCode.PHOTO_POST_NO_PLATFORM_VIDEO })
+
+            assertEquals(3, item.photos.size)
+            assertEquals(0, item.photos[0].index)
+            assertEquals(1, item.photos[1].index)
+            assertEquals(2, item.photos[2].index)
+
+            val p0Best = item.photos[0].bestVariant!!
+            assertTrue(p0Best.isUnresizedOriginal)
+            assertEquals(3238, p0Best.width)
+            assertEquals(2160, p0Best.height)
+            assertEquals(ValueSource.PROBED, p0Best.resolutionSource)
+            assertEquals(WatermarkStatus.NO_WATERMARK, p0Best.watermarkStatus)
+            assertEquals("jpeg", p0Best.format)
+            val p0OrigWebp = item.photos[0].variants.first { it.isUnresizedOriginal && it.format == "webp" }
+            assertEquals(1, p0OrigWebp.backupUrls.size)
+
+            assertEquals(2160, item.photos[1].effectiveWidth)
+            assertEquals(1440, item.photos[1].effectiveHeight)
+
+            val audio = item.audioTrack!!
+            assertEquals("Legend Strings", audio.title)
+            assertEquals("Musician", audio.author)
+            assertEquals(57_000L, audio.durationMs)
+            assertEquals(AudioCodec.AAC, audio.audioCodec)
+            assertEquals("m4a", audio.container)
+            assertEquals(923_517L, audio.fileSizeBytes)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun extractsPhotoNoteWithoutMusicCleanly() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        val base = server.url("").toString().trimEnd('/')
+        val routerJson = """
+            {
+              "loaderData": {
+                "note_(id)/page": {
+                  "videoInfoRes": {
+                    "item_list": [
+                      {
+                        "aweme_id": "7725127792552019999",
+                        "aweme_type": 2,
+                        "desc": "Silent gallery",
+                        "author": {"nickname": "SilentAuthor"},
+                        "images": [
+                          {"uri": "u1", "width": 1080, "height": 1440, "url_list": ["$base/1.webp"]},
+                          {"uri": "u2", "width": 1080, "height": 1440, "url_list": ["$base/2.webp"]}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<script>window._ROUTER_DATA = $routerJson</script>"))
+        try {
+            val extractor = DouyinExtractor(
+                enableRemoteHeaderProbe = false,
+                webDetailBaseUrl = base,
+                sharePageBaseUrl = base,
+                fallbackSharePageBaseUrl = base
+            )
+            val res = extractor.extract("https://www.douyin.com/note/7725127792552019999")
+            assertTrue(res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+            assertEquals(MediaType.PHOTO_NOTE, item.mediaType)
+            assertEquals(2, item.photos.size)
+            assertEquals(null, item.audioTrack)
+            assertTrue(item.formats.isEmpty())
+        } finally {
+            server.shutdown()
         }
     }
 
@@ -287,5 +502,29 @@ class DouyinExtractorTest {
         }
         assertTrue("Expected at least one live anonymous Douyin 4K stream", verified4k)
         assertTrue("Expected at least one live anonymous Douyin 2K stream", verified2k)
+    }
+
+    @Test
+    fun liveDouyinPhotoNoteExtractionFromUserShareUrl() = runBlocking {
+        assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
+        val extractor = DouyinExtractor(enableRemoteHeaderProbe = true)
+        val res = extractor.extract("測試分享網址 https://v.douyin.com/VydVa8AHacg/ 複製此連結")
+        assertTrue("Expected Success for user Douyin photo-note, got $res", res is ExtractionResult.Success)
+        val item = (res as ExtractionResult.Success).items.single()
+        assertEquals(MediaType.PHOTO_NOTE, item.mediaType)
+        assertFalse("Must not fabricate platform video", item.hasPlatformVideo)
+        assertTrue("Must have empty video formats", item.formats.isEmpty())
+        assertEquals("7725127792552019593", item.id)
+        assertEquals(58, item.photos.size)
+        val p0 = item.photos.first().bestVariant!!
+        assertTrue("Photo #1 should upgrade via img_bitrate ~q80", p0.isUnresizedOriginal)
+        assertEquals(3238, p0.width)
+        assertEquals(2160, p0.height)
+        assertEquals(ValueSource.PROBED, p0.resolutionSource)
+        val audio = item.audioTrack
+        assertNotNull("Expected background audio track", audio)
+        assertEquals(AudioCodec.AAC, audio!!.audioCodec)
+        assertEquals("m4a", audio.container)
+        println("[LIVE DOUYIN PHOTO-NOTE B5] id=${item.id} author=${item.authorName} photos=${item.photos.size} p0=${p0.width}x${p0.height}(${p0.format},${p0.resolutionSource}) audio=${audio.title}(${audio.audioCodec},${audio.durationMs}ms,${audio.fileSizeBytes}B)")
     }
 }

@@ -1,7 +1,9 @@
 package com.hmy0901.yuadl.extractor.douyin
 
 import com.hmy0901.yuadl.core.media.DefaultMediaInspector
+import com.hmy0901.yuadl.core.media.ImageHeaderParser
 import com.hmy0901.yuadl.core.media.MediaInspector
+import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.AudioCodec
 import com.hmy0901.yuadl.core.model.AuthContext
 import com.hmy0901.yuadl.core.model.DeclaredMediaMetadata
@@ -10,11 +12,15 @@ import com.hmy0901.yuadl.core.model.ExtractionNotice
 import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
 import com.hmy0901.yuadl.core.model.ExtractionResult
 import com.hmy0901.yuadl.core.model.ExtractorError
+import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.MediaType
+import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.ProbedMediaMetadata
 import com.hmy0901.yuadl.core.model.StreamDeliveryType
+import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.VideoCodec
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.core.network.CookieProvider
@@ -101,12 +107,16 @@ class DouyinExtractor(
                 ExtractorError.UnsupportedUrl("Could not extract Douyin video ID from URL: $resolvedUrl")
             )
 
-        val canonicalUrl = "$webDetailBaseUrl/video/$awemeId"
+        val isNoteUrl = resolvedUrl.contains("/note/", ignoreCase = true) ||
+            resolvedUrl.contains("/slides/", ignoreCase = true) ||
+            targetUrl.contains("/note/", ignoreCase = true) ||
+            targetUrl.contains("/slides/", ignoreCase = true)
+        val canonicalUrl = if (isNoteUrl) "$webDetailBaseUrl/note/$awemeId" else "$webDetailBaseUrl/video/$awemeId"
         val userCookies = cookieProvider.getCookieHeader(Platform.DOUYIN)
         val notices = mutableListOf<ExtractionNotice>()
 
         // Path 1: Authenticated Douyin web detail API (when user optionally signed in)
-        // Also merges anonymous `ratio=default` master discovery if `play_addr.uri` is present!
+        // Also merges anonymous `ratio=default` master discovery if `play_addr.uri` is a real video ID!
         if (!userCookies.isNullOrBlank()) {
             val webDetailItem = tryExtractFromWebDetailApi(
                 awemeId = awemeId,
@@ -115,11 +125,17 @@ class DouyinExtractor(
                 cookieHeader = userCookies,
                 notices = notices
             )
-            if (webDetailItem != null && webDetailItem.formats.isNotEmpty()) {
+            if (webDetailItem != null && (webDetailItem.formats.isNotEmpty() || webDetailItem.photos.isNotEmpty())) {
                 val ranked = formatSelector.rankFormats(webDetailItem.formats)
                 return@withContext ExtractionResult.Success(
-                    items = listOf(webDetailItem.copy(formats = ranked, notices = notices.toList())),
-                    notices = notices.toList()
+                    items = listOf(
+                        webDetailItem.copy(
+                            formats = ranked,
+                            hasPlatformVideo = ranked.isNotEmpty(),
+                            notices = (webDetailItem.notices + notices).distinctBy { it.code to it.detailArg }
+                        )
+                    ),
+                    notices = (webDetailItem.notices + notices).distinctBy { it.code to it.detailArg }
                 )
             }
             notices += ExtractionNotice(
@@ -129,12 +145,13 @@ class DouyinExtractor(
         }
 
         // Path 2: Anonymous public share page (_ROUTER_DATA with iesdouyin -> m.douyin fallback)
-        // + multi-ratio watermark-free stream discovery (including `ratio=default` master bucket `/tos-cn-v-`)
-        // + bounded HTTP Range MP4 moov header probing (front faststart & tail moov after mdat)
+        // Supports both video posts (with multi-ratio master discovery) and photo-note posts
+        // (full original-order photos, img_bitrate unresized upgrades, and background music).
         return@withContext extractFromSharePage(
             awemeId = awemeId,
             sourceUrl = targetUrl,
             canonicalUrl = canonicalUrl,
+            preferNotePath = isNoteUrl,
             notices = notices
         )
     }
@@ -173,12 +190,13 @@ class DouyinExtractor(
                 authContext = AuthContext.AUTHENTICATED
             ) ?: return null
 
-            // Even when authenticated, check `ratio=default` master source if video_id uri exists
+            // Even when authenticated, check `ratio=default` master source if a real video_id uri exists
+            // (never for photo-note audio URLs!)
             val video = detail["video"]?.asObjectOrNull()
             val videoUri = video?.get("play_addr")?.asObjectOrNull()?.get("uri")?.asStringOrNull()
             val declaredW = video?.get("width")?.asIntOrNull()
             val declaredH = video?.get("height")?.asIntOrNull()
-            if (!videoUri.isNullOrBlank()) {
+            if (item.mediaType == MediaType.VIDEO && !videoUri.isNullOrBlank() && !isHttpUrl(videoUri)) {
                 val masterFormats = discoverRatioStreams(
                     videoUri = videoUri,
                     rawPlayUrls = emptyList(),
@@ -213,6 +231,19 @@ class DouyinExtractor(
         canonicalUrl: String,
         authContext: AuthContext = AuthContext.AUTHENTICATED
     ): MediaItem? {
+        // Handle Douyin photo-note / slides posts explicitly before video-only parsing!
+        val imagesArr = detail["images"]?.asArrayOrNull().orEmpty()
+        if (imagesArr.isNotEmpty()) {
+            return parseDouyinPhotoNoteItem(
+                item = detail,
+                awemeId = awemeId,
+                sourceUrl = sourceUrl,
+                canonicalUrl = if (canonicalUrl.contains("/video/")) canonicalUrl.replace("/video/", "/note/") else canonicalUrl,
+                authContext = authContext,
+                notices = mutableListOf()
+            )
+        }
+
         val video = detail["video"]?.asObjectOrNull() ?: return null
         val desc = detail["desc"]?.asStringOrNull()?.trim().orEmpty()
         val author = detail["author"]?.asObjectOrNull()
@@ -394,46 +425,50 @@ class DouyinExtractor(
         awemeId: String,
         sourceUrl: String,
         canonicalUrl: String,
+        preferNotePath: Boolean,
         notices: MutableList<ExtractionNotice>
     ): ExtractionResult {
         val shareBases = listOf(sharePageBaseUrl, fallbackSharePageBaseUrl).distinct()
+        val pathKinds = if (preferNotePath) listOf("note", "video") else listOf("video", "note")
         var routerJsonStr: String? = null
         var lastError: ExtractorError? = null
 
-        for (base in shareBases) {
-            val shareUrl = "$base/share/video/$awemeId/"
-            try {
-                val req = Request.Builder()
-                    .url(shareUrl)
-                    .header("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .header("Accept-Language", "zh-CN,zh;q=0.9")
-                    .get()
-                    .build()
-                val html = httpClient.newCall(req).execute().use { resp ->
-                    if (resp.code == 429) {
-                        lastError = ExtractorError.RateLimited("Douyin rate limited share page request (HTTP 429)")
-                        return@use null
+        outer@ for (base in shareBases) {
+            for (kind in pathKinds) {
+                val shareUrl = "$base/share/$kind/$awemeId/"
+                try {
+                    val req = Request.Builder()
+                        .url(shareUrl)
+                        .header("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        .header("Accept-Language", "zh-CN,zh;q=0.9")
+                        .get()
+                        .build()
+                    val html = httpClient.newCall(req).execute().use { resp ->
+                        if (resp.code == 429) {
+                            lastError = ExtractorError.RateLimited("Douyin rate limited share page request (HTTP 429)")
+                            return@use null
+                        }
+                        if (!resp.isSuccessful) {
+                            lastError = ExtractorError.NetworkError("Douyin share page returned HTTP ${resp.code}")
+                            return@use null
+                        }
+                        resp.body?.string().orEmpty()
                     }
-                    if (!resp.isSuccessful) {
-                        lastError = ExtractorError.NetworkError("Douyin share page returned HTTP ${resp.code}")
-                        return@use null
+                    if (!html.isNullOrBlank()) {
+                        val extracted = extractRouterDataJson(html)
+                        if (extracted != null) {
+                            routerJsonStr = extracted
+                            break@outer
+                        } else {
+                            lastError = ExtractorError.ParseError(
+                                "Unable to locate _ROUTER_DATA in Douyin share page ($base)"
+                            )
+                        }
                     }
-                    resp.body?.string().orEmpty()
+                } catch (e: IOException) {
+                    lastError = ExtractorError.NetworkError("Network error fetching Douyin share page: ${e.message}", e)
                 }
-                if (!html.isNullOrBlank()) {
-                    val extracted = extractRouterDataJson(html)
-                    if (extracted != null) {
-                        routerJsonStr = extracted
-                        break
-                    } else {
-                        lastError = ExtractorError.ParseError(
-                            "Unable to locate _ROUTER_DATA in Douyin share page ($base)"
-                        )
-                    }
-                }
-            } catch (e: IOException) {
-                lastError = ExtractorError.NetworkError("Network error fetching Douyin share page: ${e.message}", e)
             }
         }
 
@@ -462,12 +497,35 @@ class DouyinExtractor(
             val filterReason = videoInfoRes["filter_list"]?.asArrayOrNull()?.firstOrNull()?.asObjectOrNull()
                 ?.get("detail_msg")?.asStringOrNull()
             return ExtractionResult.Failure(
-                ExtractorError.ContentUnavailable(filterReason ?: "Douyin video $awemeId is unavailable, deleted, or private")
+                ExtractorError.ContentUnavailable(filterReason ?: "Douyin post $awemeId is unavailable, deleted, or private")
             )
         }
 
+        // Photo-Note / Slides post detection: check `images[]` BEFORE touching `video`!
+        // On Douyin photo-notes, `video.play_addr.uri` is typically the background audio M4A/MP3 URL,
+        // NOT a video stream. Never misclassify music or cover images as a video!
+        val imagesArr = item["images"]?.asArrayOrNull().orEmpty()
+        if (imagesArr.isNotEmpty()) {
+            val noteCanonical = if (canonicalUrl.contains("/video/")) canonicalUrl.replace("/video/", "/note/") else canonicalUrl
+            val noteItem = parseDouyinPhotoNoteItem(
+                item = item,
+                awemeId = awemeId,
+                sourceUrl = sourceUrl,
+                canonicalUrl = noteCanonical,
+                authContext = AuthContext.ANONYMOUS,
+                notices = notices
+            )
+            return if (noteItem != null) {
+                ExtractionResult.Success(items = listOf(noteItem), notices = noteItem.notices)
+            } else {
+                ExtractionResult.Failure(
+                    ExtractorError.ContentUnavailable("No downloadable photos found in Douyin photo post $awemeId")
+                )
+            }
+        }
+
         val video = item["video"]?.asObjectOrNull()
-            ?: return ExtractionResult.Failure(ExtractorError.ContentUnavailable("Post $awemeId does not contain a downloadable video (may be photo/slides only)"))
+            ?: return ExtractionResult.Failure(ExtractorError.ContentUnavailable("Post $awemeId does not contain downloadable video or photos"))
 
         val desc = item["desc"]?.asStringOrNull()?.trim().orEmpty()
         val author = item["author"]?.asObjectOrNull()
@@ -561,6 +619,7 @@ class DouyinExtractor(
         val mediaItem = MediaItem(
             id = awemeId,
             platform = Platform.DOUYIN,
+            mediaType = MediaType.VIDEO,
             authContext = AuthContext.ANONYMOUS,
             sourceUrl = sourceUrl,
             canonicalUrl = canonicalUrl,
@@ -572,10 +631,463 @@ class DouyinExtractor(
             durationMs = durationMs ?: ranked.firstOrNull()?.effectiveDurationMs,
             createdAtEpochSec = createTime,
             formats = ranked,
+            hasPlatformVideo = true,
             notices = notices.toList()
         )
 
         return ExtractionResult.Success(items = listOf(mediaItem), notices = notices.toList())
+    }
+
+    /**
+     * Parses a Douyin photo-note / slides item (`images[]` non-empty):
+     * - Preserves exact photo order and duplicate image slots (never inflates count via CDN mirrors)
+     * - Discovers unresized original-resolution signed URLs (`~q80.jpeg`/`~q80.webp`) inside `img_bitrate`
+     * - Extracts background music (`music.play_url` or `video.play_addr.uri` when it is an HTTP audio URL)
+     * - Checks whether a real platform-rendered video track exists; never pretends music or cover is a video
+     */
+    internal suspend fun parseDouyinPhotoNoteItem(
+        item: JsonObject,
+        awemeId: String,
+        sourceUrl: String,
+        canonicalUrl: String,
+        authContext: AuthContext,
+        notices: MutableList<ExtractionNotice>
+    ): MediaItem? {
+        val imagesArr = item["images"]?.asArrayOrNull().orEmpty()
+        if (imagesArr.isEmpty()) return null
+
+        val desc = item["desc"]?.asStringOrNull()?.trim().orEmpty()
+        val author = item["author"]?.asObjectOrNull()
+        val authorName = author?.get("nickname")?.asStringOrNull().orEmpty()
+        val authorId = author?.get("uid")?.asStringOrNull() ?: author?.get("sec_uid")?.asStringOrNull().orEmpty()
+        val createTime = item["create_time"]?.asLongOrNull()
+        val videoObj = item["video"]?.asObjectOrNull()
+        val musicObj = item["music"]?.asObjectOrNull()
+        val mobileHeaders = mapOf("User-Agent" to YuaHttpClientFactory.MOBILE_SAFARI_UA)
+
+        // Step 1: Index `img_bitrate` for (a) unresized original URLs (~q80 / ~noop without shrink/water)
+        // and (b) fast thumbnail URLs (~tplv-dy-shrink) keyed by photo `uri`.
+        val originalUrlsByUri = linkedMapOf<String, MutableList<String>>()
+        val thumbUrlByUri = linkedMapOf<String, String>()
+        val imgBitrate = item["img_bitrate"]?.asArrayOrNull().orEmpty()
+        for (gearEl in imgBitrate) {
+            val gearObj = gearEl.asObjectOrNull() ?: continue
+            val gearImgs = gearObj["images"]?.asArrayOrNull().orEmpty()
+            for (gImgEl in gearImgs) {
+                val gImg = gImgEl.asObjectOrNull() ?: continue
+                val uri = gImg["uri"]?.asStringOrNull()?.takeIf { it.isNotBlank() } ?: continue
+                val urls = extractUrlList(gImg)
+                for (u in urls) {
+                    val lower = u.lowercase()
+                    if (lower.contains("shrink") || lower.contains("resize")) {
+                        thumbUrlByUri.putIfAbsent(uri, u)
+                    } else if (!lower.contains("water") && !lower.contains("playwm")) {
+                        val bucket = originalUrlsByUri.getOrPut(uri) { mutableListOf() }
+                        if (u !in bucket) bucket += u
+                    }
+                }
+            }
+        }
+
+        // Step 2: Build PhotoAssets in EXACT original order (preserving duplicate image slots!)
+        val rawPhotos = mutableListOf<PhotoAsset>()
+        val upgradedIndices = mutableListOf<Int>()
+
+        for ((index, imgEl) in imagesArr.withIndex()) {
+            val imgObj = imgEl.asObjectOrNull() ?: continue
+            val uri = imgObj["uri"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            val declW = imgObj["width"]?.asIntOrNull()?.takeIf { it > 0 }
+            val declH = imgObj["height"]?.asIntOrNull()?.takeIf { it > 0 }
+            val cleanUrls = extractUrlList(imgObj)
+            val watermarkUrls = imgObj["download_url_list"]?.asArrayOrNull()
+                ?.mapNotNull { it.asStringOrNull()?.trim()?.takeIf { s -> s.startsWith("http") } }
+                .orEmpty()
+
+            val variants = mutableListOf<ImageVariant>()
+
+            // Tier 1: Unresized original signed URLs from `img_bitrate` (e.g., 3238x2160 instead of 2158x1440!)
+            val origUrls = uri?.let { originalUrlsByUri[it] }.orEmpty()
+            if (origUrls.isNotEmpty()) {
+                upgradedIndices += index
+                variants += groupImageUrlsIntoVariants(
+                    urls = origUrls,
+                    idPrefix = "dy_p${index + 1}_orig",
+                    width = null, // true original dimensions exceed images[] declared dims; probed below
+                    height = null,
+                    resolutionSource = ValueSource.UNKNOWN,
+                    watermarkStatus = WatermarkStatus.NO_WATERMARK,
+                    isUnresizedOriginal = true,
+                    headers = mobileHeaders,
+                    sourceNote = "Douyin img_bitrate original (~q80)"
+                )
+            }
+
+            // Tier 2: Watermark-free full-resolution `images[].url_list`
+            if (cleanUrls.isNotEmpty()) {
+                variants += groupImageUrlsIntoVariants(
+                    urls = cleanUrls,
+                    idPrefix = "dy_p${index + 1}_std",
+                    width = declW,
+                    height = declH,
+                    resolutionSource = if (declW != null && declH != null) ValueSource.DECLARED else ValueSource.UNKNOWN,
+                    watermarkStatus = WatermarkStatus.NO_WATERMARK,
+                    isUnresizedOriginal = false,
+                    headers = mobileHeaders,
+                    sourceNote = "Douyin images.url_list"
+                )
+            }
+
+            // Tier 3: Fallback to `download_url_list` ONLY if no watermark-free URLs exist
+            if (variants.isEmpty() && watermarkUrls.isNotEmpty()) {
+                variants += groupImageUrlsIntoVariants(
+                    urls = watermarkUrls,
+                    idPrefix = "dy_p${index + 1}_dl",
+                    width = declW,
+                    height = declH,
+                    resolutionSource = if (declW != null && declH != null) ValueSource.DECLARED else ValueSource.UNKNOWN,
+                    watermarkStatus = if (watermarkUrls.first().contains("water", ignoreCase = true)) {
+                        WatermarkStatus.HAS_WATERMARK
+                    } else {
+                        WatermarkStatus.UNKNOWN
+                    },
+                    isUnresizedOriginal = false,
+                    headers = mobileHeaders,
+                    sourceNote = "Douyin images.download_url_list"
+                )
+            }
+
+            if (variants.isEmpty()) continue
+
+            // Optional per-photo Live Photo clip (`images[i].video`)
+            val liveVideoUrl = imgObj["video"]?.asObjectOrNull()
+                ?.get("play_addr")?.asObjectOrNull()
+                ?.let { extractUrlList(it) }
+                ?.firstOrNull { !it.contains("/playwm/", ignoreCase = true) }
+
+            val thumb = uri?.let { thumbUrlByUri[it] }
+                ?: cleanUrls.firstOrNull { it.contains(".webp", ignoreCase = true) }
+                ?: variants.first().url
+
+            val slotId = "dy_img_${index + 1}_${(uri ?: "slot").hashCode().toUInt().toString(16)}"
+            rawPhotos += PhotoAsset(
+                index = index,
+                id = slotId,
+                originUri = uri,
+                thumbnailUrl = thumb,
+                width = declW,
+                height = declH,
+                isAnimatedGif = variants.first().format == "gif",
+                livePhotoVideoUrl = liveVideoUrl,
+                livePhotoHeaders = if (liveVideoUrl != null) mobileHeaders else emptyMap(),
+                variants = variants
+            )
+        }
+
+        if (rawPhotos.isEmpty()) return null
+
+        // Step 3: Bounded remote image header probe for unresized `img_bitrate` photos (at most 5 photos)
+        // so true original dimensions (e.g. 3238x2160) are verified without downloading full images!
+        val photos = if (enableRemoteHeaderProbe && upgradedIndices.isNotEmpty()) {
+            val probeSet = upgradedIndices.take(6).toSet()
+            coroutineScope {
+                rawPhotos.map { photo ->
+                    if (photo.index in probeSet) {
+                        async {
+                            val origVariants = photo.variants.filter { it.isUnresizedOriginal }
+                            val firstOrig = origVariants.firstOrNull() ?: return@async photo
+                            val probed = mediaInspector.probeRemoteImage(firstOrig.url, mobileHeaders)
+                                ?: firstOrig.backupUrls.firstNotNullOfOrNull { mediaInspector.probeRemoteImage(it, mobileHeaders) }
+                                ?: origVariants.drop(1).firstNotNullOfOrNull { mediaInspector.probeRemoteImage(it.url, mobileHeaders) }
+                            if (probed?.width != null && probed.height != null) {
+                                val updatedVariants = photo.variants.map { v ->
+                                    if (v.isUnresizedOriginal) {
+                                        val sizeForThis = if (v.url == firstOrig.url) probed.fileSizeBytes else v.fileSizeBytes
+                                        v.copy(
+                                            width = probed.width,
+                                            height = probed.height,
+                                            resolutionSource = ValueSource.PROBED,
+                                            fileSizeBytes = sizeForThis,
+                                            label = buildPhotoVariantLabel(v.format, probed.width, probed.height, true)
+                                        )
+                                    } else v
+                                }
+                                photo.copy(width = probed.width, height = probed.height, variants = updatedVariants)
+                            } else {
+                                photo
+                            }
+                        }
+                    } else {
+                        async { photo }
+                    }
+                }.awaitAll()
+            }
+        } else {
+            rawPhotos
+        }
+
+        if (upgradedIndices.isNotEmpty() && upgradedIndices.size < photos.size) {
+            notices += ExtractionNotice(
+                code = ExtractionNoticeCode.DOUYIN_PARTIAL_ORIGINAL_IMAGES,
+                message = "Discovered unresized original image sources for ${upgradedIndices.size} of ${photos.size} photos.",
+                detailArg = "${upgradedIndices.size}/${photos.size}"
+            )
+        }
+
+        // Step 4: Extract background music (`music.play_url` or `video.play_addr.uri` when it is an HTTP audio URL)
+        val audioTrack = extractDouyinNoteAudio(musicObj, videoObj, awemeId, mobileHeaders)
+
+        // Step 5: Check if platform actually provided a REAL video stream alongside the photos
+        // (ONLY real video bit_rate tracks with width>0 & height>0, or a non-HTTP video_id that probes as video!)
+        val platformVideoFormats = extractDouyinNotePlatformVideo(
+            item = item,
+            videoObj = videoObj,
+            awemeId = awemeId,
+            sourceUrl = sourceUrl,
+            canonicalUrl = canonicalUrl,
+            authContext = authContext
+        )
+
+        val mediaType = if (platformVideoFormats.isNotEmpty()) MediaType.MIXED else MediaType.PHOTO_NOTE
+        if (platformVideoFormats.isEmpty()) {
+            notices += ExtractionNotice(
+                code = ExtractionNoticeCode.PHOTO_POST_NO_PLATFORM_VIDEO,
+                message = "Douyin did not provide a rendered video for this photo post; original photos and music can be downloaded directly."
+            )
+        }
+
+        val coverUrl = photos.firstOrNull()?.thumbnailUrl
+            ?: photos.firstOrNull()?.bestVariant?.url
+            ?: videoObj?.let { extractBestCoverUrl(it) }
+
+        return MediaItem(
+            id = awemeId,
+            platform = Platform.DOUYIN,
+            mediaType = mediaType,
+            authContext = authContext,
+            sourceUrl = sourceUrl,
+            canonicalUrl = canonicalUrl,
+            title = desc.ifBlank { "Douyin_$awemeId" },
+            description = desc,
+            authorName = authorName,
+            authorId = authorId,
+            coverUrl = coverUrl,
+            durationMs = audioTrack?.durationMs ?: platformVideoFormats.firstOrNull()?.effectiveDurationMs,
+            createdAtEpochSec = createTime,
+            formats = formatSelector.rankFormats(platformVideoFormats),
+            photos = photos,
+            audioTrack = audioTrack,
+            hasPlatformVideo = platformVideoFormats.isNotEmpty(),
+            notices = notices.toList()
+        )
+    }
+
+    private suspend fun extractDouyinNoteAudio(
+        musicObj: JsonObject?,
+        videoObj: JsonObject?,
+        awemeId: String,
+        headers: Map<String, String>
+    ): AudioAsset? {
+        val candidateUrls = linkedSetOf<String>()
+
+        // Source 1: `music.play_url.url_list` or `music.play_url.uri` (present in Web Detail & some share pages)
+        val musicPlayUrl = musicObj?.get("play_url")?.asObjectOrNull()
+        if (musicPlayUrl != null) {
+            extractUrlList(musicPlayUrl).forEach { candidateUrls += it }
+            musicPlayUrl["uri"]?.asStringOrNull()?.takeIf { isHttpUrl(it) }?.let { candidateUrls += it }
+        }
+
+        // Source 2: `video.play_addr.uri` when it is an HTTP URL (Douyin share/note stores the BGM M4A/MP3 URL here!)
+        val playAddrUri = videoObj?.get("play_addr")?.asObjectOrNull()?.get("uri")?.asStringOrNull()?.trim()
+        if (!playAddrUri.isNullOrBlank() && isHttpUrl(playAddrUri)) {
+            candidateUrls += playAddrUri
+        }
+
+        if (candidateUrls.isEmpty()) return null
+
+        val primaryUrl = candidateUrls.first()
+        val backupUrls = candidateUrls.drop(1)
+        val musicTitle = musicObj?.get("title")?.asStringOrNull()?.trim().orEmpty()
+        val musicAuthor = musicObj?.get("author")?.asStringOrNull()?.trim().orEmpty()
+        val musicId = musicObj?.get("mid")?.asStringOrNull()
+            ?: musicObj?.get("id_str")?.asStringOrNull()
+            ?: "dy_audio_$awemeId"
+        val rawDur = musicObj?.get("duration")?.asLongOrNull()?.takeIf { it > 0 }
+        val declaredDurationMs = rawDur?.let { if (it > 10_000L) it else it * 1000L }
+        val musicCover = musicObj?.get("cover_hd")?.asObjectOrNull()?.let { extractUrlList(it).firstOrNull() }
+            ?: musicObj?.get("cover_large")?.asObjectOrNull()?.let { extractUrlList(it).firstOrNull() }
+
+        val probed = if (enableRemoteHeaderProbe) {
+            mediaInspector.probeRemoteAudio(primaryUrl, headers)
+        } else null
+
+        val ext = ImageHeaderParser.extensionForFormat(
+            format = probed?.container,
+            mimeType = null,
+            fallbackUrl = primaryUrl
+        ).takeIf { it in setOf("m4a", "mp3", "aac", "ogg", "flac") } ?: "m4a"
+        val mime = ImageHeaderParser.mimeForExtension(ext)
+        val codec = probed?.audioCodec?.takeIf { it != AudioCodec.UNKNOWN } ?: when (ext) {
+            "mp3" -> AudioCodec.MP3
+            "ogg" -> AudioCodec.OPUS
+            "flac" -> AudioCodec.FLAC
+            else -> AudioCodec.AAC
+        }
+
+        return AudioAsset(
+            id = "dy_audio_$musicId",
+            title = musicTitle.ifBlank { "Douyin Audio" },
+            author = musicAuthor,
+            url = primaryUrl,
+            backupUrls = backupUrls,
+            coverUrl = musicCover,
+            durationMs = probed?.durationMs ?: declaredDurationMs,
+            audioCodec = codec,
+            container = ext,
+            mimeType = mime,
+            bitrateBps = probed?.audioBitrateBps ?: probed?.totalBitrateBps,
+            sampleRateHz = probed?.audioSampleRateHz,
+            channels = probed?.audioChannels,
+            fileSizeBytes = probed?.fileSizeBytes,
+            httpHeaders = headers,
+            sourceNote = if (musicPlayUrl != null) "Douyin music.play_url" else "Douyin note audio stream"
+        )
+    }
+
+    private suspend fun extractDouyinNotePlatformVideo(
+        item: JsonObject,
+        videoObj: JsonObject?,
+        awemeId: String,
+        sourceUrl: String,
+        canonicalUrl: String,
+        authContext: AuthContext
+    ): List<MediaFormat> {
+        if (videoObj == null) return emptyList()
+        val bitRates = videoObj["bit_rate"]?.asArrayOrNull().orEmpty()
+        if (bitRates.isNotEmpty()) {
+            // Only keep genuine video tracks (width > 0 && height > 0)
+            val parsed = parseVideoBitRatesOnly(item, videoObj, awemeId, sourceUrl, canonicalUrl, authContext)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        // Only try `/aweme/v1/play/` if `video.play_addr.uri` is a real non-HTTP video ID
+        val videoUri = videoObj["play_addr"]?.asObjectOrNull()?.get("uri")?.asStringOrNull()?.trim()
+        val videoDur = videoObj["duration"]?.asLongOrNull()?.takeIf { it > 0 }
+        if (!videoUri.isNullOrBlank() && !isHttpUrl(videoUri) && videoDur != null) {
+            val discovered = discoverRatioStreams(
+                videoUri = videoUri,
+                rawPlayUrls = emptyList(),
+                ratios = listOf("default", "1080p", "720p"),
+                declaredW = videoObj["width"]?.asIntOrNull(),
+                declaredH = videoObj["height"]?.asIntOrNull(),
+                durationMs = videoDur
+            )
+            // Require verified video track (never accidentally accept audio-only MP4 as platform video)
+            return discovered.filter { fmt ->
+                val p = fmt.probed
+                if (p != null) p.hasVideoTrack && (p.width ?: 0) > 0 && (p.height ?: 0) > 0
+                else (fmt.declared.width ?: 0) > 0 && (fmt.declared.height ?: 0) > 0
+            }
+        }
+        return emptyList()
+    }
+
+    private fun parseVideoBitRatesOnly(
+        detail: JsonObject,
+        video: JsonObject,
+        awemeId: String,
+        sourceUrl: String,
+        canonicalUrl: String,
+        authContext: AuthContext
+    ): List<MediaFormat> {
+        val durationMs = video["duration"]?.asLongOrNull()?.takeIf { it > 0 }
+        val headers = mapOf(
+            "User-Agent" to YuaHttpClientFactory.DESKTOP_CHROME_UA,
+            "Referer" to "$webDetailBaseUrl/"
+        )
+        val candidates = mutableListOf<MediaFormat>()
+        val seen = linkedSetOf<String>()
+        val bitRates = video["bit_rate"]?.asArrayOrNull().orEmpty()
+        for ((index, el) in bitRates.withIndex()) {
+            val brObj = el.asObjectOrNull() ?: continue
+            val playAddr = brObj["play_addr"]?.asObjectOrNull() ?: continue
+            val urlList = extractUrlList(playAddr)
+            if (urlList.isEmpty()) continue
+            val w = playAddr["width"]?.asIntOrNull() ?: 0
+            val h = playAddr["height"]?.asIntOrNull() ?: 0
+            if (w <= 0 || h <= 0) continue
+            val primaryUrl = urlList.first()
+            if (!seen.add(normalizeAssetKey(primaryUrl))) continue
+            val gearName = brObj["gear_name"]?.asStringOrNull() ?: "tier_$index"
+            val vcodec = if (brObj["is_h265"]?.asIntOrNull() == 1 || gearName.contains("265", true)) VideoCodec.HEVC else VideoCodec.H264
+            val fps = brObj["FPS"]?.asDoubleOrNull() ?: brObj["fps"]?.asDoubleOrNull()
+            candidates += MediaFormat(
+                id = "dy_note_vid_${gearName}_$index",
+                formatLabel = buildDouyinLabel(w, h, fps, vcodec, null, DynamicRange.UNKNOWN, gearName),
+                videoUrl = primaryUrl,
+                backupUrls = urlList.drop(1),
+                deliveryType = StreamDeliveryType.PROGRESSIVE_MP4,
+                httpHeaders = headers,
+                watermarkStatus = if (primaryUrl.contains("/playwm/")) WatermarkStatus.HAS_WATERMARK else WatermarkStatus.NO_WATERMARK,
+                declared = DeclaredMediaMetadata(
+                    width = w,
+                    height = h,
+                    fps = fps,
+                    videoCodec = vcodec,
+                    audioCodec = AudioCodec.AAC,
+                    totalBitrateBps = brObj["bit_rate"]?.asLongOrNull()?.takeIf { it > 0 },
+                    container = "mp4",
+                    fileSizeBytes = playAddr["data_size"]?.asLongOrNull()?.takeIf { it > 0 },
+                    durationMs = durationMs
+                ),
+                isMasterSource = isMasterCdnUrl(primaryUrl),
+                urlExpiresAtEpochSec = parseUrlExpiryEpochSec(primaryUrl),
+                sourceNote = "Douyin note platform video ($gearName)"
+            )
+        }
+        return candidates
+    }
+
+    private fun groupImageUrlsIntoVariants(
+        urls: List<String>,
+        idPrefix: String,
+        width: Int?,
+        height: Int?,
+        resolutionSource: ValueSource,
+        watermarkStatus: WatermarkStatus,
+        isUnresizedOriginal: Boolean,
+        headers: Map<String, String>,
+        sourceNote: String
+    ): List<ImageVariant> {
+        // Collapse CDN mirror hosts of the SAME image format into backupUrls (never inflate photo count!)
+        val byFormat = linkedMapOf<String, MutableList<String>>()
+        for (u in urls) {
+            val fmt = detectImageFormatFromUrl(u)
+            val list = byFormat.getOrPut(fmt) { mutableListOf() }
+            if (u !in list) list += u
+        }
+        // Order formats by compatibility & fidelity: png -> jpeg -> webp -> heic -> gif -> other
+        val order = listOf("png", "jpeg", "webp", "heic", "avif", "gif")
+        val sortedFormats = byFormat.keys.sortedBy { k ->
+            val idx = order.indexOf(k)
+            if (idx >= 0) idx else order.size
+        }
+        return sortedFormats.map { fmt ->
+            val groupUrls = byFormat[fmt].orEmpty()
+            ImageVariant(
+                id = "${idPrefix}_$fmt",
+                label = buildPhotoVariantLabel(fmt, width, height, isUnresizedOriginal),
+                url = groupUrls.first(),
+                backupUrls = groupUrls.drop(1),
+                width = width,
+                height = height,
+                resolutionSource = resolutionSource,
+                format = fmt,
+                mimeType = ImageHeaderParser.mimeForExtension(if (fmt == "jpeg") "jpg" else fmt),
+                watermarkStatus = watermarkStatus,
+                isUnresizedOriginal = isUnresizedOriginal,
+                httpHeaders = headers,
+                sourceNote = sourceNote
+            )
+        }
     }
 
     private suspend fun discoverRatioStreams(
@@ -747,6 +1259,43 @@ class DouyinExtractor(
         private val rawIdRegex = Regex("""^\s*(\d{15,22})\s*$""")
         private val routerDataRegex = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>""", setOf(RegexOption.DOT_MATCHES_ALL))
         private val expiryParamRegex = Regex("""[?&](?:x-expires|expires|dy_q)=(\d{9,11})\b""", RegexOption.IGNORE_CASE)
+
+        fun isHttpUrl(raw: String): Boolean =
+            raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true)
+
+        fun detectImageFormatFromUrl(url: String): String {
+            val path = url.substringBefore('?').lowercase()
+            return when {
+                path.endsWith(".jpeg") || path.endsWith(".jpg") -> "jpeg"
+                path.endsWith(".webp") -> "webp"
+                path.endsWith(".png") -> "png"
+                path.endsWith(".gif") -> "gif"
+                path.endsWith(".heic") || path.endsWith(".heif") -> "heic"
+                path.endsWith(".avif") -> "avif"
+                else -> "webp"
+            }
+        }
+
+        fun buildPhotoVariantLabel(format: String?, width: Int?, height: Int?, isUnresizedOriginal: Boolean): String {
+            val fmtLabel = when (format?.lowercase()) {
+                "jpeg", "jpg" -> "JPEG"
+                "webp" -> "WebP"
+                "png" -> "PNG"
+                "gif" -> "GIF"
+                "heic" -> "HEIC"
+                "avif" -> "AVIF"
+                else -> format?.uppercase() ?: "IMG"
+            }
+            val resPart = if (width != null && height != null && width > 0 && height > 0) "${width}x${height}" else null
+            return buildString {
+                if (isUnresizedOriginal) append("Original ")
+                if (resPart != null) {
+                    append(resPart)
+                    append(" ")
+                }
+                append(fmtLabel)
+            }.trim()
+        }
 
         fun isTikTokUrl(url: String): Boolean {
             val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")

@@ -142,6 +142,31 @@ class AndroidMediaInspector(
         )
     }
 
+    override suspend fun inspectLocalAudio(file: File): ProbedMediaMetadata = withContext(Dispatchers.IO) {
+        val base = super.inspectLocalAudio(file)
+        if (!file.exists() || file.length() < 64L) return@withContext base
+        var durationMs = base.durationMs
+        var bitrate = base.audioBitrateBps ?: base.totalBitrateBps
+        val mmr = MediaMetadataRetriever()
+        try {
+            mmr.setDataSource(file.absolutePath)
+            if (durationMs == null) {
+                durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            }
+            if (bitrate == null) {
+                bitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull()
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { mmr.release() }
+        }
+        base.copy(
+            durationMs = durationMs,
+            audioBitrateBps = bitrate,
+            totalBitrateBps = bitrate ?: base.totalBitrateBps
+        )
+    }
+
     private fun MediaFormat.intOrNull(key: String): Int? =
         if (containsKey(key)) runCatching { getInteger(key) }.getOrNull() else null
 

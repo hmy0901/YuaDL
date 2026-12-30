@@ -11,14 +11,18 @@ import com.hmy0901.yuadl.auth.PlatformLoginActivity
 import com.hmy0901.yuadl.core.database.DownloadTaskEntity
 import com.hmy0901.yuadl.core.database.HistoryEntity
 import com.hmy0901.yuadl.core.downloader.FilenameFormatter
+import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.CodecPreference
 import com.hmy0901.yuadl.core.model.ExtractionResult
 import com.hmy0901.yuadl.core.model.ExtractorError
+import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import com.hmy0901.yuadl.core.network.ShareTextUrlExtractor
 import com.hmy0901.yuadl.core.network.YuaHttpClientFactory
@@ -80,6 +84,8 @@ data class HomeUiState(
     val isParsing: Boolean = false,
     val parsedItems: List<MediaItem> = emptyList(),
     val selectedFormatIds: Map<String, String> = emptyMap(),
+    val selectedPhotoIds: Map<String, Set<String>> = emptyMap(),
+    val selectedPhotoVariantIds: Map<String, String> = emptyMap(),
     val parseErrors: List<ParseErrorItem> = emptyList(),
     val duplicatePrompt: DuplicatePromptState? = null,
     val snackbarMessage: String? = null
@@ -150,10 +156,118 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _homeState.value = _homeState.value.copy(duplicatePrompt = null)
     }
 
-    fun showDirectUrlSnackbar(isSafe: Boolean) {
+    fun showDirectUrlSnackbar(isSafe: Boolean, kind: String = "video") {
         _homeState.value = _homeState.value.copy(
-            snackbarMessage = if (isSafe) "direct_url_copied" else "direct_url_blocked"
+            snackbarMessage = if (isSafe) {
+                when (kind) {
+                    "audio" -> "audio_url_copied"
+                    "photo" -> "photo_url_copied"
+                    else -> "direct_url_copied"
+                }
+            } else {
+                "direct_url_blocked"
+            }
         )
+    }
+
+    fun togglePhotoSelection(item: MediaItem, photoId: String) {
+        val key = itemKey(item)
+        val currentMap = _homeState.value.selectedPhotoIds.toMutableMap()
+        val currentSet = currentMap[key].orEmpty().toMutableSet()
+        if (!currentSet.add(photoId)) {
+            currentSet.remove(photoId)
+        }
+        currentMap[key] = currentSet
+        _homeState.value = _homeState.value.copy(selectedPhotoIds = currentMap)
+    }
+
+    fun selectAllPhotos(item: MediaItem) {
+        val key = itemKey(item)
+        val currentMap = _homeState.value.selectedPhotoIds.toMutableMap()
+        currentMap[key] = item.photos.map { it.id }.toSet()
+        _homeState.value = _homeState.value.copy(selectedPhotoIds = currentMap)
+    }
+
+    fun clearPhotoSelection(item: MediaItem) {
+        val key = itemKey(item)
+        val currentMap = _homeState.value.selectedPhotoIds.toMutableMap()
+        currentMap.remove(key)
+        _homeState.value = _homeState.value.copy(selectedPhotoIds = currentMap)
+    }
+
+    fun selectPhotoVariant(photoId: String, variantId: String) {
+        val updated = _homeState.value.selectedPhotoVariantIds.toMutableMap()
+        updated[photoId] = variantId
+        _homeState.value = _homeState.value.copy(selectedPhotoVariantIds = updated)
+    }
+
+    fun downloadPhotos(item: MediaItem, photos: List<PhotoAsset>) {
+        if (photos.isEmpty()) return
+        val variantOverrides = buildPhotoVariantOverrides(photos)
+        viewModelScope.launch {
+            val outcome = container.downloadOrchestrator.enqueuePhotoBatch(
+                item = item,
+                photos = photos,
+                variantOverrides = variantOverrides,
+                allowDuplicateHistory = true
+            )
+            val msg = if (outcome.enqueuedCount > 0) {
+                "photo_batch:${outcome.enqueuedCount}"
+            } else {
+                "photo_batch_dup"
+            }
+            _homeState.value = _homeState.value.copy(snackbarMessage = msg)
+        }
+    }
+
+    fun downloadAudio(item: MediaItem, audio: AudioAsset) {
+        viewModelScope.launch {
+            when (container.downloadOrchestrator.enqueueAudioTrack(item, audio, allowDuplicateHistory = true)) {
+                is EnqueueOutcome.Enqueued -> {
+                    _homeState.value = _homeState.value.copy(
+                        snackbarMessage = "enqueued:${audio.title.ifBlank { item.title }.take(28)}"
+                    )
+                }
+                is EnqueueOutcome.DuplicateInQueue -> {
+                    _homeState.value = _homeState.value.copy(snackbarMessage = "already_in_queue")
+                }
+                is EnqueueOutcome.DuplicateInHistory -> {
+                    _homeState.value = _homeState.value.copy(snackbarMessage = "already_in_queue")
+                }
+            }
+        }
+    }
+
+    fun composeLocalSlideshow(
+        item: MediaItem,
+        photos: List<PhotoAsset>,
+        audio: AudioAsset?,
+        options: SlideshowComposeOptions
+    ) {
+        if (photos.isEmpty()) return
+        val variantOverrides = buildPhotoVariantOverrides(photos)
+        viewModelScope.launch {
+            when (container.downloadOrchestrator.enqueueLocalSlideshow(item, photos, variantOverrides, audio, options)) {
+                is EnqueueOutcome.Enqueued -> {
+                    _homeState.value = _homeState.value.copy(snackbarMessage = "slideshow_enqueued")
+                }
+                is EnqueueOutcome.DuplicateInQueue -> {
+                    _homeState.value = _homeState.value.copy(snackbarMessage = "already_in_queue")
+                }
+                is EnqueueOutcome.DuplicateInHistory -> {
+                    _homeState.value = _homeState.value.copy(snackbarMessage = "already_in_queue")
+                }
+            }
+        }
+    }
+
+    private fun buildPhotoVariantOverrides(photos: List<PhotoAsset>): Map<String, ImageVariant> {
+        val selections = _homeState.value.selectedPhotoVariantIds
+        return photos.mapNotNull { p ->
+            val chosenId = selections[p.id] ?: return@mapNotNull null
+            val chosen = p.variants.firstOrNull { it.id == chosenId } ?: return@mapNotNull null
+            p.id to chosen
+        }.toMap()
     }
 
     fun handleIncomingShareText(sharedText: String) {
@@ -171,7 +285,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isParsing = true,
                 parseErrors = emptyList(),
                 parsedItems = emptyList(),
-                selectedFormatIds = emptyMap()
+                selectedFormatIds = emptyMap(),
+                selectedPhotoIds = emptyMap(),
+                selectedPhotoVariantIds = emptyMap()
             )
 
             val parsedUrls = ShareTextUrlExtractor.parseBatch(raw)
@@ -336,11 +452,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var count = 0
             for (item in items) {
-                val chosen = item.formats.firstOrNull { it.id == _homeState.value.selectedFormatIds[itemKey(item)] }
-                    ?: item.formats.firstOrNull()
-                    ?: continue
-                val res = container.downloadOrchestrator.enqueue(item, chosen, allowDuplicateHistory = true)
-                if (res is EnqueueOutcome.Enqueued) count++
+                if (item.formats.isNotEmpty()) {
+                    val chosen = item.formats.firstOrNull { it.id == _homeState.value.selectedFormatIds[itemKey(item)] }
+                        ?: item.formats.firstOrNull()
+                    if (chosen != null) {
+                        val res = container.downloadOrchestrator.enqueue(item, chosen, allowDuplicateHistory = true)
+                        if (res is EnqueueOutcome.Enqueued) count++
+                    }
+                }
+                if (item.photos.isNotEmpty()) {
+                    val selectedIds = _homeState.value.selectedPhotoIds[itemKey(item)].orEmpty()
+                    val photosToDownload = if (selectedIds.isNotEmpty()) {
+                        item.photos.filter { it.id in selectedIds }
+                    } else {
+                        item.photos
+                    }
+                    val batch = container.downloadOrchestrator.enqueuePhotoBatch(
+                        item = item,
+                        photos = photosToDownload,
+                        variantOverrides = buildPhotoVariantOverrides(photosToDownload),
+                        allowDuplicateHistory = true
+                    )
+                    count += batch.enqueuedCount
+                }
             }
             if (count > 0) {
                 _homeState.value = _homeState.value.copy(snackbarMessage = "batch:$count")
@@ -353,6 +487,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resumeDownload(taskId: String) = container.downloadOrchestrator.resumeTask(taskId)
     fun retryDownload(taskId: String) = container.downloadOrchestrator.retryTask(taskId)
     fun cancelDownload(taskId: String) = container.downloadOrchestrator.cancelTask(taskId)
+    fun cancelBatch(batchId: String) = container.downloadOrchestrator.cancelBatch(batchId)
+    fun retryFailedBatch(batchId: String) = container.downloadOrchestrator.retryFailedInBatch(batchId)
     fun clearFinishedDownloads() {
         viewModelScope.launch { container.downloadOrchestrator.clearCompletedTasks() }
     }

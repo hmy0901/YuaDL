@@ -4,6 +4,7 @@ import com.hmy0901.yuadl.core.media.DefaultMediaInspector
 import com.hmy0901.yuadl.core.media.LosslessStreamMuxer
 import com.hmy0901.yuadl.core.media.MediaInspector
 import com.hmy0901.yuadl.core.media.MuxResult
+import com.hmy0901.yuadl.core.media.ProbedImageMetadata
 import com.hmy0901.yuadl.core.media.UnsupportedJvmMuxer
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.ProbedMediaMetadata
@@ -81,6 +82,19 @@ sealed class DownloadResult {
         val recoverableTempFile: File? = null,
         val cause: Throwable? = null
     ) : DownloadResult()
+}
+
+sealed class ImageDownloadResult {
+    data class Completed(
+        val outputFile: File,
+        val fileSizeBytes: Long,
+        val verifiedImage: ProbedImageMetadata
+    ) : ImageDownloadResult()
+
+    data class Paused(val tempFile: File, val downloadedBytes: Long, val totalBytes: Long?) : ImageDownloadResult()
+    data class Cancelled(val message: String = "Download cancelled") : ImageDownloadResult()
+    data class InsufficientStorage(val requiredBytes: Long, val availableBytes: Long) : ImageDownloadResult()
+    data class Failed(val reason: String, val recoverableTempFile: File? = null, val cause: Throwable? = null) : ImageDownloadResult()
 }
 
 class DownloadControlHandle {
@@ -228,6 +242,144 @@ class DownloadEngine(
                         outputFile = destinationFile,
                         fileSizeBytes = destinationFile.length(),
                         verifiedMetadata = finalMeta
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloads a single photo asset verbatim (zero re-encoding, zero resizing) with CDN mirror failover
+     * and verifies real image header + trailer integrity via [MediaInspector.inspectLocalImage].
+     */
+    suspend fun downloadImageAsset(
+        urls: List<String>,
+        headers: Map<String, String>,
+        destinationFile: File,
+        tempDir: File = destinationFile.parentFile ?: File(System.getProperty("java.io.tmpdir")),
+        expectedSize: Long? = null,
+        control: DownloadControlHandle = DownloadControlHandle(),
+        verifyIntegrity: Boolean = true,
+        onProgress: (DownloadProgress) -> Unit = {}
+    ): ImageDownloadResult = concurrencySemaphore.withPermit {
+        withContext(Dispatchers.IO) {
+            tempDir.mkdirs()
+            destinationFile.parentFile?.mkdirs()
+
+            val partFile = File(tempDir, "${destinationFile.name}.yuadl.part")
+            val streamResult = downloadSingleStreamWithFailover(
+                urls = urls.distinct(),
+                headers = headers,
+                partFile = partFile,
+                expectedSize = expectedSize,
+                control = control,
+                onProgress = onProgress
+            )
+            when (streamResult) {
+                is SingleStreamResult.Paused -> ImageDownloadResult.Paused(partFile, streamResult.downloadedBytes, streamResult.totalBytes)
+                is SingleStreamResult.Cancelled -> {
+                    partFile.delete()
+                    ImageDownloadResult.Cancelled()
+                }
+                is SingleStreamResult.InsufficientStorage -> ImageDownloadResult.InsufficientStorage(
+                    streamResult.requiredBytes, streamResult.availableBytes
+                )
+                is SingleStreamResult.Failed -> ImageDownloadResult.Failed(
+                    reason = streamResult.reason,
+                    recoverableTempFile = partFile.takeIf { it.exists() && it.length() > 0 },
+                    cause = streamResult.cause
+                )
+                is SingleStreamResult.Success -> {
+                    onProgress(DownloadProgress(streamResult.fileSizeBytes, streamResult.fileSizeBytes, 0L, 0L, DownloadPhase.VERIFYING))
+                    val verified = if (verifyIntegrity) {
+                        mediaInspector.inspectLocalImage(partFile)
+                    } else {
+                        ProbedImageMetadata(fileSizeBytes = streamResult.fileSizeBytes, isIntegrityValid = true)
+                    }
+                    if (verifyIntegrity && !verified.isIntegrityValid) {
+                        partFile.delete()
+                        return@withContext ImageDownloadResult.Failed(
+                            reason = "Image integrity verification failed: ${verified.integrityDetails ?: "corrupt image"}"
+                        )
+                    }
+                    if (destinationFile.exists()) destinationFile.delete()
+                    if (!partFile.renameTo(destinationFile)) {
+                        partFile.copyTo(destinationFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    ImageDownloadResult.Completed(
+                        outputFile = destinationFile,
+                        fileSizeBytes = destinationFile.length(),
+                        verifiedImage = verified.copy(fileSizeBytes = destinationFile.length())
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloads a standalone audio track verbatim (M4A/MP3/AAC/OGG) with mirror failover
+     * and verifies audio header/container integrity.
+     */
+    suspend fun downloadAudioAsset(
+        urls: List<String>,
+        headers: Map<String, String>,
+        destinationFile: File,
+        tempDir: File = destinationFile.parentFile ?: File(System.getProperty("java.io.tmpdir")),
+        expectedSize: Long? = null,
+        control: DownloadControlHandle = DownloadControlHandle(),
+        verifyIntegrity: Boolean = true,
+        onProgress: (DownloadProgress) -> Unit = {}
+    ): DownloadResult = concurrencySemaphore.withPermit {
+        withContext(Dispatchers.IO) {
+            tempDir.mkdirs()
+            destinationFile.parentFile?.mkdirs()
+
+            val partFile = File(tempDir, "${destinationFile.name}.yuadl.part")
+            val streamResult = downloadSingleStreamWithFailover(
+                urls = urls.distinct(),
+                headers = headers,
+                partFile = partFile,
+                expectedSize = expectedSize,
+                control = control,
+                onProgress = onProgress
+            )
+            when (streamResult) {
+                is SingleStreamResult.Paused -> DownloadResult.Paused(partFile, streamResult.downloadedBytes, streamResult.totalBytes)
+                is SingleStreamResult.Cancelled -> {
+                    partFile.delete()
+                    DownloadResult.Cancelled()
+                }
+                is SingleStreamResult.InsufficientStorage -> DownloadResult.InsufficientStorage(
+                    streamResult.requiredBytes, streamResult.availableBytes
+                )
+                is SingleStreamResult.Failed -> DownloadResult.Failed(
+                    reason = streamResult.reason,
+                    recoverableTempFile = partFile.takeIf { it.exists() && it.length() > 0 },
+                    cause = streamResult.cause
+                )
+                is SingleStreamResult.Success -> {
+                    onProgress(DownloadProgress(streamResult.fileSizeBytes, streamResult.fileSizeBytes, 0L, 0L, DownloadPhase.VERIFYING))
+                    val verified = if (verifyIntegrity) {
+                        mediaInspector.inspectLocalAudio(partFile)
+                    } else {
+                        ProbedMediaMetadata(fileSizeBytes = streamResult.fileSizeBytes, hasAudioTrack = true, isIntegrityValid = true)
+                    }
+                    if (verifyIntegrity && !verified.isIntegrityValid) {
+                        return@withContext DownloadResult.Failed(
+                            reason = "Media integrity verification failed: ${verified.integrityDetails ?: "corrupt audio"}",
+                            recoverableTempFile = partFile
+                        )
+                    }
+                    if (destinationFile.exists()) destinationFile.delete()
+                    if (!partFile.renameTo(destinationFile)) {
+                        partFile.copyTo(destinationFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    DownloadResult.Completed(
+                        outputFile = destinationFile,
+                        fileSizeBytes = destinationFile.length(),
+                        verifiedMetadata = verified.copy(fileSizeBytes = destinationFile.length())
                     )
                 }
             }

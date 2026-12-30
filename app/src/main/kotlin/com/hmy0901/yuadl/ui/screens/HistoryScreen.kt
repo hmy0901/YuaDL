@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
@@ -40,13 +42,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.core.database.HistoryEntity
+import com.hmy0901.yuadl.service.DownloadOrchestrator
 import com.hmy0901.yuadl.ui.components.UiFormatters
 
 @Composable
@@ -112,14 +117,14 @@ fun HistoryScreen(
                         onDelete(target.id, false)
                         pendingDelete = null
                     }) {
-                        Text(stringResource(R.string.history_delete_record_only))
+                        Text(stringResource(R.string.history_delete_record_only_generic))
                     }
                     TextButton(onClick = {
                         onDelete(target.id, true)
                         pendingDelete = null
                     }) {
                         Text(
-                            text = stringResource(R.string.history_delete_record_and_file),
+                            text = stringResource(R.string.history_delete_record_and_file_generic),
                             color = MaterialTheme.colorScheme.error
                         )
                     }
@@ -142,7 +147,13 @@ private fun HistoryItemCard(
     onShare: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val unknown = stringResource(R.string.meta_unknown)
+    val mediaType = entity.mediaType.uppercase()
+    val isImage = mediaType == DownloadOrchestrator.MEDIA_TYPE_IMAGE
+    val isAudio = mediaType == DownloadOrchestrator.MEDIA_TYPE_AUDIO
+    val isSynth = entity.isLocallySynthesized || mediaType == DownloadOrchestrator.MEDIA_TYPE_SYNTH_VIDEO
+
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -153,8 +164,16 @@ private fun HistoryItemCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (!entity.coverUrl.isNullOrBlank()) {
+                    val referer = if (entity.platform.equals("WEIBO", true)) "https://weibo.com/" else "https://www.douyin.com/"
+                    val imgModel = remember(entity.coverUrl, referer) {
+                        ImageRequest.Builder(context)
+                            .data(entity.coverUrl)
+                            .addHeader("Referer", referer)
+                            .crossfade(true)
+                            .build()
+                    }
                     AsyncImage(
-                        model = entity.coverUrl,
+                        model = imgModel,
                         contentDescription = entity.title,
                         modifier = Modifier
                             .size(width = 76.dp, height = 92.dp)
@@ -166,6 +185,25 @@ private fun HistoryItemCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val typePill = when {
+                            isImage -> stringResource(R.string.media_type_image)
+                            isAudio -> stringResource(R.string.media_type_audio)
+                            isSynth -> stringResource(R.string.media_type_synth_video)
+                            else -> stringResource(R.string.media_type_video)
+                        }
+                        Surface(
+                            color = if (isSynth) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = typePill,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSynth) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
                     Text(
                         text = entity.title,
                         style = MaterialTheme.typography.titleSmall,
@@ -193,29 +231,53 @@ private fun HistoryItemCard(
                 }
             }
 
+            // Show ONLY metadata applicable to this media type (never video FPS/codec on images or audio!)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val res = if (entity.width != null && entity.height != null) "${entity.width}x${entity.height}" else unknown
-                val codecDisplay = when (entity.videoCodec.uppercase()) {
-                    "HEVC" -> "HEVC (H.265)"
-                    "H264" -> "H.264 (AVC)"
-                    "AV1" -> "AV1"
-                    "VP9" -> "VP9"
-                    else -> unknown
+                when {
+                    isImage -> {
+                        if (entity.width != null && entity.height != null) {
+                            HistoryChip("${entity.width}x${entity.height}")
+                        }
+                        entity.container?.takeIf { it.isNotBlank() }?.let { HistoryChip(it.uppercase()) }
+                        HistoryChip(UiFormatters.formatFileSize(entity.fileSizeBytes, unknown))
+                    }
+                    isAudio -> {
+                        entity.durationMs?.takeIf { it > 0 }?.let {
+                            HistoryChip(UiFormatters.formatDuration(it, unknown))
+                        }
+                        val aCodec = entity.audioCodec.takeIf { it.isNotBlank() && it != "UNKNOWN" && it != "NA" }
+                        if (aCodec != null) HistoryChip(aCodec)
+                        entity.container?.takeIf { it.isNotBlank() }?.let { HistoryChip(it.uppercase()) }
+                        (entity.audioBitrateBps ?: entity.totalBitrateBps)?.takeIf { it > 0 }?.let {
+                            HistoryChip(UiFormatters.formatBitrate(it, unknown))
+                        }
+                        HistoryChip(UiFormatters.formatFileSize(entity.fileSizeBytes, unknown))
+                    }
+                    else -> {
+                        val res = if (entity.width != null && entity.height != null) "${entity.width}x${entity.height}" else unknown
+                        val codecDisplay = when (entity.videoCodec.uppercase()) {
+                            "HEVC" -> "HEVC (H.265)"
+                            "H264" -> "H.264 (AVC)"
+                            "AV1" -> "AV1"
+                            "VP9" -> "VP9"
+                            else -> unknown
+                        }
+                        HistoryChip(res)
+                        HistoryChip(UiFormatters.formatFps(entity.fps, unknown))
+                        HistoryChip(codecDisplay)
+                        if (entity.dynamicRange != "UNKNOWN") HistoryChip(entity.dynamicRange)
+                        val brDisplay = if ((entity.videoBitrateBps ?: 0L) > 0L) {
+                            "${stringResource(R.string.meta_video_bitrate)} ${UiFormatters.formatBitrate(entity.videoBitrateBps, unknown)}"
+                        } else {
+                            UiFormatters.formatBitrate(entity.totalBitrateBps, unknown)
+                        }
+                        HistoryChip(brDisplay)
+                        HistoryChip(UiFormatters.formatFileSize(entity.fileSizeBytes, unknown))
+                    }
                 }
-                HistoryChip(res)
-                HistoryChip(UiFormatters.formatFps(entity.fps, unknown))
-                HistoryChip(codecDisplay)
-                if (entity.dynamicRange != "UNKNOWN") HistoryChip(entity.dynamicRange)
-                val brDisplay = if ((entity.videoBitrateBps ?: 0L) > 0L) {
-                    "${stringResource(R.string.meta_video_bitrate)} ${UiFormatters.formatBitrate(entity.videoBitrateBps, unknown)}"
-                } else {
-                    UiFormatters.formatBitrate(entity.totalBitrateBps, unknown)
-                }
-                HistoryChip(brDisplay)
-                HistoryChip(UiFormatters.formatFileSize(entity.fileSizeBytes, unknown))
                 if (entity.metadataVerified) {
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer,
@@ -242,9 +304,17 @@ private fun HistoryItemCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
             ) {
                 OutlinedButton(onClick = onPlay) {
-                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                    Icon(
+                        when {
+                            isImage -> Icons.Default.Image
+                            isAudio -> Icons.Default.MusicNote
+                            else -> Icons.Default.PlayArrow
+                        },
+                        null,
+                        Modifier.size(16.dp)
+                    )
                     Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.action_play))
+                    Text(if (isImage) stringResource(R.string.action_view_media) else stringResource(R.string.action_play))
                 }
                 OutlinedButton(onClick = onShare) {
                     Icon(Icons.Default.Share, null, Modifier.size(16.dp))

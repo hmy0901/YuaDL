@@ -11,6 +11,29 @@ enum class Platform {
 }
 
 @Serializable
+enum class MediaType {
+    VIDEO,
+    PHOTO_NOTE,
+    MIXED,
+    AUDIO
+}
+
+@Serializable
+enum class MusicLengthPolicy {
+    MATCH_PHOTOS_TRIM_OR_LOOP,
+    MATCH_MUSIC_DURATION,
+    NO_AUDIO
+}
+
+@Serializable
+data class SlideshowComposeOptions(
+    val secondsPerPhoto: Double = 3.0,
+    val musicPolicy: MusicLengthPolicy = MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP,
+    val fps: Int = 15,
+    val maxShortEdge: Int = 1080
+)
+
+@Serializable
 enum class AuthContext {
     ANONYMOUS,
     AUTHENTICATED
@@ -36,6 +59,9 @@ enum class StreamDeliveryType {
     PROGRESSIVE_MP4,
     SEPARATE_AV,
     HLS_M3U8,
+    IMAGE_ASSET,
+    AUDIO_ASSET,
+    LOCAL_SLIDESHOW_SYNTH,
     UNKNOWN
 }
 
@@ -355,7 +381,10 @@ enum class ExtractionNoticeCode {
     MULTI_VIDEO_POST_DETECTED,
     SOME_FORMATS_UNPROBED,
     MASTER_STREAM_DISCOVERED,
-    PARTIAL_MOOV_PROBED
+    PARTIAL_MOOV_PROBED,
+    PHOTO_POST_NO_PLATFORM_VIDEO,
+    DOUYIN_PARTIAL_ORIGINAL_IMAGES,
+    MIXED_MEDIA_POST_DETECTED
 }
 
 @Serializable
@@ -366,9 +395,79 @@ data class ExtractionNotice(
 )
 
 @Serializable
+data class ImageVariant(
+    val id: String,
+    val label: String,
+    val url: String,
+    val backupUrls: List<String> = emptyList(),
+    val width: Int? = null,
+    val height: Int? = null,
+    val resolutionSource: ValueSource = ValueSource.DECLARED,
+    val format: String? = null,
+    val mimeType: String? = null,
+    val fileSizeBytes: Long? = null,
+    val watermarkStatus: WatermarkStatus = WatermarkStatus.UNKNOWN,
+    val isUnresizedOriginal: Boolean = false,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val sourceNote: String? = null
+) {
+    val resolutionText: String?
+        get() = if (width != null && height != null && width > 0 && height > 0) "${width}x${height}" else null
+
+    val isDirectUrlSafeToCopy: Boolean
+        get() = SafeDirectUrlPolicy.evaluate(url, httpHeaders).isSafe
+}
+
+@Serializable
+data class PhotoAsset(
+    val index: Int,
+    val id: String,
+    val originUri: String? = null,
+    val thumbnailUrl: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val isAnimatedGif: Boolean = false,
+    val livePhotoVideoUrl: String? = null,
+    val livePhotoHeaders: Map<String, String> = emptyMap(),
+    val variants: List<ImageVariant> = emptyList()
+) {
+    val bestVariant: ImageVariant? get() = variants.firstOrNull()
+    val effectiveWidth: Int? get() = bestVariant?.width ?: width
+    val effectiveHeight: Int? get() = bestVariant?.height ?: height
+    val effectiveFormat: String? get() = bestVariant?.format
+    val effectiveMimeType: String? get() = bestVariant?.mimeType
+    val effectiveSizeBytes: Long? get() = bestVariant?.fileSizeBytes
+    val previewUrl: String? get() = thumbnailUrl ?: bestVariant?.url
+}
+
+@Serializable
+data class AudioAsset(
+    val id: String,
+    val title: String = "",
+    val author: String = "",
+    val url: String,
+    val backupUrls: List<String> = emptyList(),
+    val coverUrl: String? = null,
+    val durationMs: Long? = null,
+    val audioCodec: AudioCodec = AudioCodec.UNKNOWN,
+    val container: String? = null,
+    val mimeType: String? = null,
+    val bitrateBps: Long? = null,
+    val sampleRateHz: Int? = null,
+    val channels: Int? = null,
+    val fileSizeBytes: Long? = null,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val sourceNote: String? = null
+) {
+    val isDirectUrlSafeToCopy: Boolean
+        get() = SafeDirectUrlPolicy.evaluate(url, httpHeaders).isSafe
+}
+
+@Serializable
 data class MediaItem(
     val id: String,
     val platform: Platform,
+    val mediaType: MediaType = MediaType.VIDEO,
     val authContext: AuthContext = AuthContext.ANONYMOUS,
     val sourceUrl: String,
     val canonicalUrl: String,
@@ -381,9 +480,21 @@ data class MediaItem(
     val createdAtEpochSec: Long? = null,
     val originTotalBitrateBps: Long? = null,
     val formats: List<MediaFormat> = emptyList(),
+    val photos: List<PhotoAsset> = emptyList(),
+    val audioTrack: AudioAsset? = null,
+    val hasPlatformVideo: Boolean = formats.isNotEmpty(),
     val notices: List<ExtractionNotice> = emptyList(),
     val extractedAtEpochMs: Long = System.currentTimeMillis()
-)
+) {
+    val isPhotoPost: Boolean
+        get() = mediaType == MediaType.PHOTO_NOTE || (photos.isNotEmpty() && formats.isEmpty())
+
+    val isMixedPost: Boolean
+        get() = mediaType == MediaType.MIXED || (photos.isNotEmpty() && formats.isNotEmpty())
+
+    val photoCount: Int
+        get() = photos.size
+}
 
 @Serializable
 enum class SelectionStrategy {
@@ -415,6 +526,7 @@ enum class DownloadStatus {
     DOWNLOADING,
     PAUSED,
     MUXING,
+    COMPOSING,
     VERIFYING,
     COMPLETED,
     FAILED,

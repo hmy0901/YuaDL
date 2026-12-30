@@ -54,6 +54,7 @@ import com.hmy0901.yuadl.auth.PlatformLoginActivity
 import com.hmy0901.yuadl.core.database.HistoryEntity
 import com.hmy0901.yuadl.core.model.DownloadStatus
 import com.hmy0901.yuadl.core.model.Platform
+import com.hmy0901.yuadl.service.DownloadOrchestrator
 import com.hmy0901.yuadl.settings.AppLanguage
 import com.hmy0901.yuadl.ui.MainViewModel
 import com.hmy0901.yuadl.ui.screens.DownloadsScreen
@@ -180,19 +181,29 @@ class MainActivity : AppCompatActivity() {
         AppCompatDelegate.setApplicationLocales(localeList)
     }
 
+    private fun resolveHistoryMime(entity: HistoryEntity): String =
+        entity.mimeType?.takeIf { it.isNotBlank() } ?: when (entity.mediaType.uppercase()) {
+            DownloadOrchestrator.MEDIA_TYPE_IMAGE -> "image/*"
+            DownloadOrchestrator.MEDIA_TYPE_AUDIO -> "audio/*"
+            else -> "video/*"
+        }
+
     private fun playHistoryVideo(entity: HistoryEntity) {
         val uriStr = entity.contentUri ?: return
+        val mime = resolveHistoryMime(entity)
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(uriStr), "video/*")
+            setDataAndType(Uri.parse(uriStr), mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        runCatching { startActivity(Intent.createChooser(intent, getString(R.string.action_play))) }
+        val title = if (mime.startsWith("image/")) getString(R.string.action_view_media) else getString(R.string.action_play)
+        runCatching { startActivity(Intent.createChooser(intent, title)) }
     }
 
     private fun shareHistoryVideo(entity: HistoryEntity) {
         val uriStr = entity.contentUri ?: return
+        val mime = resolveHistoryMime(entity)
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "video/*"
+            type = mime
             putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -225,17 +236,27 @@ private fun YuaMainApp(
     val enqueuedMsg = stringResource(R.string.home_enqueued_snackbar)
     val alreadyQueuedMsg = stringResource(R.string.home_already_in_queue)
     val directUrlCopiedMsg = stringResource(R.string.home_direct_url_copied)
+    val audioUrlCopiedMsg = stringResource(R.string.audio_url_copied)
+    val photoUrlCopiedMsg = stringResource(R.string.photo_url_copied)
     val directUrlBlockedMsg = stringResource(R.string.home_direct_url_blocked)
     val coverSavedPattern = stringResource(R.string.home_cover_saved, "%s")
     val coverFailedPattern = stringResource(R.string.home_cover_failed, "%s")
+    val photoBatchPattern = stringResource(R.string.photo_batch_enqueued, 0)
+    val photoBatchDupMsg = stringResource(R.string.photo_batch_all_duplicate)
+    val slideshowEnqueuedMsg = stringResource(R.string.slideshow_enqueued)
 
     LaunchedEffect(homeState.snackbarMessage) {
         val msg = homeState.snackbarMessage ?: return@LaunchedEffect
         val display = when {
             msg.startsWith("enqueued:") -> "$enqueuedMsg · ${msg.removePrefix("enqueued:")}"
             msg.startsWith("batch:") -> "$enqueuedMsg (${msg.removePrefix("batch:")})"
+            msg.startsWith("photo_batch:") -> photoBatchPattern.replace("0", msg.removePrefix("photo_batch:"))
+            msg == "photo_batch_dup" -> photoBatchDupMsg
+            msg == "slideshow_enqueued" -> slideshowEnqueuedMsg
             msg == "already_in_queue" -> alreadyQueuedMsg
             msg == "direct_url_copied" -> directUrlCopiedMsg
+            msg == "audio_url_copied" -> audioUrlCopiedMsg
+            msg == "photo_url_copied" -> photoUrlCopiedMsg
             msg == "direct_url_blocked" -> directUrlBlockedMsg
             msg.startsWith("cover_saved:") -> coverSavedPattern.replace("%s", msg.removePrefix("cover_saved:"))
             msg.startsWith("cover_failed:") -> coverFailedPattern.replace("%s", msg.removePrefix("cover_failed:"))
@@ -249,6 +270,7 @@ private fun YuaMainApp(
         it.status == DownloadStatus.DOWNLOADING.name ||
             it.status == DownloadStatus.QUEUED.name ||
             it.status == DownloadStatus.MUXING.name ||
+            it.status == DownloadStatus.COMPOSING.name ||
             it.status == DownloadStatus.VERIFYING.name
     }
 
@@ -316,8 +338,15 @@ private fun YuaMainApp(
                         onSelectFormat = viewModel::selectFormatForItem,
                         onDownloadItem = { item, fmt -> viewModel.downloadItem(item, fmt) },
                         onDownloadCover = viewModel::downloadCover,
-                        onDirectUrlCopied = viewModel::showDirectUrlSnackbar,
+                        onDirectUrlCopied = { safe, kind -> viewModel.showDirectUrlSnackbar(safe, kind) },
                         onDownloadAll = viewModel::downloadAllParsedItems,
+                        onTogglePhotoSelect = viewModel::togglePhotoSelection,
+                        onSelectAllPhotos = viewModel::selectAllPhotos,
+                        onClearPhotoSelection = viewModel::clearPhotoSelection,
+                        onSelectPhotoVariant = viewModel::selectPhotoVariant,
+                        onDownloadPhotos = viewModel::downloadPhotos,
+                        onDownloadAudio = viewModel::downloadAudio,
+                        onComposeSlideshow = viewModel::composeLocalSlideshow,
                         onConfirmDuplicateDownload = {
                             homeState.duplicatePrompt?.let { dup ->
                                 viewModel.downloadItem(dup.item, dup.format, allowDuplicate = true)
@@ -331,6 +360,8 @@ private fun YuaMainApp(
                         onResume = viewModel::resumeDownload,
                         onRetry = viewModel::retryDownload,
                         onCancel = viewModel::cancelDownload,
+                        onCancelBatch = viewModel::cancelBatch,
+                        onRetryFailedBatch = viewModel::retryFailedBatch,
                         onClearFinished = viewModel::clearFinishedDownloads
                     )
                     AppTab.HISTORY -> HistoryScreen(

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
+import com.hmy0901.yuadl.core.media.ImageHeaderParser
 import com.hmy0901.yuadl.settings.AppSettings
 import com.hmy0901.yuadl.settings.StorageLocationMode
 import kotlinx.coroutines.Dispatchers
@@ -27,10 +28,55 @@ class StorageExporter(private val context: Context) {
         desiredFileName: String,
         settings: AppSettings
     ): ExportedMediaLocation = withContext(Dispatchers.IO) {
+        val mime = guessMime(desiredFileName)
         if (settings.storageMode == StorageLocationMode.SAF_CUSTOM && !settings.safTreeUri.isNullOrBlank()) {
-            exportToSaf(sourceFile, desiredFileName, Uri.parse(settings.safTreeUri))
+            exportFileToSaf(sourceFile, mime, desiredFileName, Uri.parse(settings.safTreeUri))
         } else {
-            exportToMediaStore(sourceFile, desiredFileName)
+            exportFileToMediaStore(
+                sourceFile = sourceFile,
+                desiredFileName = desiredFileName,
+                mimeType = mime,
+                collectionUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                relativePath = "${Environment.DIRECTORY_MOVIES}/YuaDL"
+            )
+        }
+    }
+
+    suspend fun exportImageFile(
+        sourceFile: File,
+        mimeType: String,
+        desiredFileName: String,
+        settings: AppSettings
+    ): ExportedMediaLocation = withContext(Dispatchers.IO) {
+        if (settings.storageMode == StorageLocationMode.SAF_CUSTOM && !settings.safTreeUri.isNullOrBlank()) {
+            exportFileToSaf(sourceFile, mimeType, desiredFileName, Uri.parse(settings.safTreeUri))
+        } else {
+            exportFileToMediaStore(
+                sourceFile = sourceFile,
+                desiredFileName = desiredFileName,
+                mimeType = mimeType,
+                collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                relativePath = "${Environment.DIRECTORY_PICTURES}/YuaDL"
+            )
+        }
+    }
+
+    suspend fun exportAudioFile(
+        sourceFile: File,
+        mimeType: String,
+        desiredFileName: String,
+        settings: AppSettings
+    ): ExportedMediaLocation = withContext(Dispatchers.IO) {
+        if (settings.storageMode == StorageLocationMode.SAF_CUSTOM && !settings.safTreeUri.isNullOrBlank()) {
+            exportFileToSaf(sourceFile, mimeType, desiredFileName, Uri.parse(settings.safTreeUri))
+        } else {
+            exportFileToMediaStore(
+                sourceFile = sourceFile,
+                desiredFileName = desiredFileName,
+                mimeType = mimeType,
+                collectionUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                relativePath = "${Environment.DIRECTORY_MUSIC}/YuaDL"
+            )
         }
     }
 
@@ -90,14 +136,7 @@ class StorageExporter(private val context: Context) {
     ): ExportedMediaLocation {
         val dir = DocumentFile.fromTreeUri(context, treeUri)
             ?: throw IOException("Cannot access selected SAF directory")
-        val baseName = desiredFileName.substringBeforeLast('.')
-        val ext = desiredFileName.substringAfterLast('.', "jpg")
-        var candidate = desiredFileName
-        var counter = 1
-        while (dir.findFile(candidate) != null && counter < 999) {
-            candidate = "${baseName}_($counter).$ext"
-            counter++
-        }
+        val candidate = uniqueSafName(dir, desiredFileName)
         val doc = dir.createFile(mimeType, candidate)
             ?: throw IOException("Failed to create cover image $candidate in SAF directory")
         context.contentResolver.openOutputStream(doc.uri)?.use { out ->
@@ -111,18 +150,22 @@ class StorageExporter(private val context: Context) {
         )
     }
 
-    private fun exportToMediaStore(sourceFile: File, desiredFileName: String): ExportedMediaLocation {
+    private fun exportFileToMediaStore(
+        sourceFile: File,
+        desiredFileName: String,
+        mimeType: String,
+        collectionUri: Uri,
+        relativePath: String
+    ): ExportedMediaLocation {
         val resolver = context.contentResolver
-        val relativePath = "${Environment.DIRECTORY_MOVIES}/YuaDL"
-        val mime = guessMime(desiredFileName)
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, desiredFileName)
-            put(MediaStore.Video.Media.MIME_TYPE, mime)
-            put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
-            put(MediaStore.Video.Media.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, desiredFileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
 
-        val itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        val itemUri = resolver.insert(collectionUri, values)
             ?: throw IOException("Failed to create MediaStore entry for $desiredFileName")
 
         try {
@@ -134,7 +177,7 @@ class StorageExporter(private val context: Context) {
             } ?: throw IOException("Failed to open output stream for MediaStore URI $itemUri")
 
             val publishValues = ContentValues().apply {
-                put(MediaStore.Video.Media.IS_PENDING, 0)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
             resolver.update(itemUri, publishValues, null, null)
             return ExportedMediaLocation(
@@ -148,18 +191,16 @@ class StorageExporter(private val context: Context) {
         }
     }
 
-    private fun exportToSaf(sourceFile: File, desiredFileName: String, treeUri: Uri): ExportedMediaLocation {
+    private fun exportFileToSaf(
+        sourceFile: File,
+        mimeType: String,
+        desiredFileName: String,
+        treeUri: Uri
+    ): ExportedMediaLocation {
         val dir = DocumentFile.fromTreeUri(context, treeUri)
             ?: throw IOException("Cannot access selected SAF directory; please re-select save folder in Settings.")
-        val baseName = desiredFileName.substringBeforeLast('.')
-        val ext = desiredFileName.substringAfterLast('.', "mp4")
-        var candidate = desiredFileName
-        var counter = 1
-        while (dir.findFile(candidate) != null && counter < 999) {
-            candidate = "${baseName}_($counter).$ext"
-            counter++
-        }
-        val doc = dir.createFile(guessMime(candidate), candidate)
+        val candidate = uniqueSafName(dir, desiredFileName)
+        val doc = dir.createFile(mimeType, candidate)
             ?: throw IOException("Failed to create file $candidate in SAF directory")
 
         context.contentResolver.openOutputStream(doc.uri)?.use { out ->
@@ -174,6 +215,18 @@ class StorageExporter(private val context: Context) {
             filePath = doc.name ?: candidate,
             finalFileName = doc.name ?: candidate
         )
+    }
+
+    private fun uniqueSafName(dir: DocumentFile, desiredFileName: String): String {
+        val baseName = desiredFileName.substringBeforeLast('.')
+        val ext = desiredFileName.substringAfterLast('.', "bin")
+        var candidate = desiredFileName
+        var counter = 1
+        while (dir.findFile(candidate) != null && counter < 999) {
+            candidate = "${baseName}_($counter).$ext"
+            counter++
+        }
+        return candidate
     }
 
     suspend fun deleteExportedMedia(contentUri: String?, filePath: String?): Boolean = withContext(Dispatchers.IO) {
@@ -191,10 +244,6 @@ class StorageExporter(private val context: Context) {
         false
     }
 
-    private fun guessMime(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
-        "mkv" -> "video/x-matroska"
-        "webm" -> "video/webm"
-        "mov" -> "video/quicktime"
-        else -> "video/mp4"
-    }
+    private fun guessMime(fileName: String): String =
+        ImageHeaderParser.mimeForExtension(fileName.substringAfterLast('.', "mp4"))
 }
