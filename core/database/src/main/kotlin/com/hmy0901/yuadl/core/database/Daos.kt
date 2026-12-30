@@ -11,8 +11,11 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks ORDER BY createdAtEpochMs DESC")
     fun observeAll(): Flow<List<DownloadTaskEntity>>
 
-    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'DOWNLOADING', 'PAUSED', 'MUXING', 'VERIFYING') ORDER BY createdAtEpochMs ASC")
+    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'DOWNLOADING', 'PAUSED', 'MUXING', 'COMPOSING', 'VERIFYING') ORDER BY createdAtEpochMs ASC")
     suspend fun getRecoverableTasks(): List<DownloadTaskEntity>
+
+    @Query("SELECT * FROM download_tasks WHERE batchId = :batchId ORDER BY batchIndex ASC, createdAtEpochMs ASC")
+    suspend fun getByBatchId(batchId: String): List<DownloadTaskEntity>
 
     @Query("SELECT * FROM download_tasks WHERE taskId = :taskId LIMIT 1")
     suspend fun getById(taskId: String): DownloadTaskEntity?
@@ -61,6 +64,9 @@ interface HistoryDao {
 
     @Query("SELECT * FROM download_history WHERE platform = :platform AND itemId = :itemId LIMIT 1")
     suspend fun findByPlatformAndItemId(platform: String, itemId: String): HistoryEntity?
+
+    @Query("SELECT * FROM download_history WHERE platform = :platform AND itemId = :itemId AND formatId = :formatId LIMIT 1")
+    suspend fun findByPlatformItemAndFormat(platform: String, itemId: String, formatId: String): HistoryEntity?
 
     @Query("SELECT * FROM download_history WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): HistoryEntity?

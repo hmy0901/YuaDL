@@ -60,22 +60,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.hmy0901.yuadl.R
+import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.AuthContext
 import com.hmy0901.yuadl.core.model.DynamicRange
 import com.hmy0901.yuadl.core.model.ExtractionNotice
 import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
+import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.ui.HomeUiState
@@ -95,21 +101,50 @@ fun HomeScreen(
     onSelectFormat: (MediaItem, String) -> Unit,
     onDownloadItem: (MediaItem, MediaFormat?) -> Unit,
     onDownloadCover: (MediaItem) -> Unit,
-    onDirectUrlCopied: (Boolean) -> Unit,
+    onDirectUrlCopied: (Boolean, String) -> Unit,
     onDownloadAll: () -> Unit,
+    onTogglePhotoSelect: (MediaItem, String) -> Unit,
+    onSelectAllPhotos: (MediaItem) -> Unit,
+    onClearPhotoSelection: (MediaItem) -> Unit,
+    onSelectPhotoVariant: (String, String) -> Unit,
+    onDownloadPhotos: (MediaItem, List<PhotoAsset>) -> Unit,
+    onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
+    onComposeSlideshow: (MediaItem, List<PhotoAsset>, AudioAsset?, SlideshowComposeOptions) -> Unit,
     onConfirmDuplicateDownload: () -> Unit,
     onDismissDuplicate: () -> Unit
 ) {
     var pickerItem by remember { mutableStateOf<MediaItem?>(null) }
+    var lightboxState by remember { mutableStateOf<Pair<MediaItem, Int>?>(null) }
+    var composerState by remember { mutableStateOf<Pair<MediaItem, List<PhotoAsset>>?>(null) }
     val clipboard = LocalClipboardManager.current
 
     val copyDirectUrlSafely: (MediaFormat) -> Unit = { fmt ->
         val safety = SafeDirectUrlPolicy.evaluate(fmt.videoUrl, fmt.httpHeaders)
         if (safety.isSafe) {
             clipboard.setText(AnnotatedString(fmt.videoUrl))
-            onDirectUrlCopied(true)
+            onDirectUrlCopied(true, "video")
         } else {
-            onDirectUrlCopied(false)
+            onDirectUrlCopied(false, "video")
+        }
+    }
+
+    val copyAudioUrlSafely: (AudioAsset) -> Unit = { audio ->
+        val safety = SafeDirectUrlPolicy.evaluate(audio.url, audio.httpHeaders)
+        if (safety.isSafe) {
+            clipboard.setText(AnnotatedString(audio.url))
+            onDirectUrlCopied(true, "audio")
+        } else {
+            onDirectUrlCopied(false, "audio")
+        }
+    }
+
+    val copyPhotoUrlSafely: (ImageVariant) -> Unit = { variant ->
+        val safety = SafeDirectUrlPolicy.evaluate(variant.url, variant.httpHeaders)
+        if (safety.isSafe) {
+            clipboard.setText(AnnotatedString(variant.url))
+            onDirectUrlCopied(true, "photo")
+        } else {
+            onDirectUrlCopied(false, "photo")
         }
     }
 
@@ -146,7 +181,15 @@ fun HomeScreen(
                     onDownloadItem = onDownloadItem,
                     onDownloadCover = onDownloadCover,
                     onCopyDirectUrl = copyDirectUrlSafely,
-                    onDownloadAll = onDownloadAll
+                    onDownloadAll = onDownloadAll,
+                    onTogglePhotoSelect = onTogglePhotoSelect,
+                    onSelectAllPhotos = onSelectAllPhotos,
+                    onClearPhotoSelection = onClearPhotoSelection,
+                    onOpenPhotoPreview = { item, idx -> lightboxState = item to idx },
+                    onDownloadPhotos = onDownloadPhotos,
+                    onDownloadAudio = onDownloadAudio,
+                    onCopyAudioUrl = copyAudioUrlSafely,
+                    onOpenSlideshowComposer = { item, photos -> composerState = item to photos }
                 )
             }
         }
@@ -180,16 +223,36 @@ fun HomeScreen(
                     )
                 }
                 items(state.parsedItems, key = { MainViewModel.itemKey(it) }) { item ->
-                    val selectedId = state.selectedFormatIds[MainViewModel.itemKey(item)]
+                    val key = MainViewModel.itemKey(item)
+                    val selectedId = state.selectedFormatIds[key]
                     val selectedFmt = item.formats.firstOrNull { it.id == selectedId } ?: item.formats.firstOrNull()
-                    MediaItemCard(
-                        item = item,
-                        selectedFormat = selectedFmt,
-                        onChooseQuality = { pickerItem = item },
-                        onDownloadBest = { onDownloadItem(item, selectedFmt) },
-                        onDownloadCover = { onDownloadCover(item) },
-                        onCopyDirectUrl = { selectedFmt?.let(copyDirectUrlSafely) }
-                    )
+                    if (item.photos.isNotEmpty()) {
+                        PhotoNoteCard(
+                            item = item,
+                            selectedPhotoIds = state.selectedPhotoIds[key].orEmpty(),
+                            selectedPhotoVariantIds = state.selectedPhotoVariantIds,
+                            selectedPlatformVideoFormat = selectedFmt,
+                            onTogglePhotoSelect = { pid -> onTogglePhotoSelect(item, pid) },
+                            onSelectAllPhotos = { onSelectAllPhotos(item) },
+                            onClearPhotoSelection = { onClearPhotoSelection(item) },
+                            onOpenPhotoPreview = { idx -> lightboxState = item to idx },
+                            onDownloadPhotos = { photos -> onDownloadPhotos(item, photos) },
+                            onDownloadAudio = { audio -> onDownloadAudio(item, audio) },
+                            onCopyAudioUrl = copyAudioUrlSafely,
+                            onOpenPlatformVideoPicker = { pickerItem = item },
+                            onDownloadPlatformVideo = { onDownloadItem(item, selectedFmt) },
+                            onOpenSlideshowComposer = { photos -> composerState = item to photos }
+                        )
+                    } else {
+                        MediaItemCard(
+                            item = item,
+                            selectedFormat = selectedFmt,
+                            onChooseQuality = { pickerItem = item },
+                            onDownloadBest = { onDownloadItem(item, selectedFmt) },
+                            onDownloadCover = { onDownloadCover(item) },
+                            onCopyDirectUrl = { selectedFmt?.let(copyDirectUrlSafely) }
+                        )
+                    }
                 }
             } else if (!state.isParsing && state.parseErrors.isEmpty()) {
                 item { EmptyHomeHintCard() }
@@ -214,6 +277,37 @@ fun HomeScreen(
                     pickerItem = null
                 },
                 onCopyDirectUrl = copyDirectUrlSafely
+            )
+        }
+    }
+
+    lightboxState?.let { (lbItem, initIdx) ->
+        val latestItem = state.parsedItems.firstOrNull { MainViewModel.itemKey(it) == MainViewModel.itemKey(lbItem) } ?: lbItem
+        val key = MainViewModel.itemKey(latestItem)
+        PhotoLightboxDialog(
+            item = latestItem,
+            initialIndex = initIdx,
+            selectedPhotoIds = state.selectedPhotoIds[key].orEmpty(),
+            selectedPhotoVariantIds = state.selectedPhotoVariantIds,
+            onToggleSelect = { pid -> onTogglePhotoSelect(latestItem, pid) },
+            onSelectVariant = onSelectPhotoVariant,
+            onDownloadSingle = { photo -> onDownloadPhotos(latestItem, listOf(photo)) },
+            onCopyPhotoUrl = copyPhotoUrlSafely,
+            onDismiss = { lightboxState = null }
+        )
+    }
+
+    composerState?.let { (compItem, compPhotos) ->
+        val latestItem = state.parsedItems.firstOrNull { MainViewModel.itemKey(it) == MainViewModel.itemKey(compItem) } ?: compItem
+        ModalBottomSheet(onDismissRequest = { composerState = null }) {
+            SlideshowComposerSheetContent(
+                item = latestItem,
+                photos = compPhotos,
+                onStartCompose = { opts ->
+                    onComposeSlideshow(latestItem, compPhotos, latestItem.audioTrack, opts)
+                    composerState = null
+                },
+                onDismiss = { composerState = null }
             )
         }
     }
@@ -346,7 +440,15 @@ private fun ResultsPanel(
     onDownloadItem: (MediaItem, MediaFormat?) -> Unit,
     onDownloadCover: (MediaItem) -> Unit,
     onCopyDirectUrl: (MediaFormat) -> Unit,
-    onDownloadAll: () -> Unit
+    onDownloadAll: () -> Unit,
+    onTogglePhotoSelect: (MediaItem, String) -> Unit,
+    onSelectAllPhotos: (MediaItem) -> Unit,
+    onClearPhotoSelection: (MediaItem) -> Unit,
+    onOpenPhotoPreview: (MediaItem, Int) -> Unit,
+    onDownloadPhotos: (MediaItem, List<PhotoAsset>) -> Unit,
+    onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
+    onCopyAudioUrl: (AudioAsset) -> Unit,
+    onOpenSlideshowComposer: (MediaItem, List<PhotoAsset>) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -363,16 +465,36 @@ private fun ResultsPanel(
                 ResultsHeaderRow(count = state.parsedItems.size, onDownloadAll = onDownloadAll)
             }
             items(state.parsedItems, key = { MainViewModel.itemKey(it) }) { item ->
-                val selectedId = state.selectedFormatIds[MainViewModel.itemKey(item)]
+                val key = MainViewModel.itemKey(item)
+                val selectedId = state.selectedFormatIds[key]
                 val selectedFmt = item.formats.firstOrNull { it.id == selectedId } ?: item.formats.firstOrNull()
-                MediaItemCard(
-                    item = item,
-                    selectedFormat = selectedFmt,
-                    onChooseQuality = { onOpenPicker(item) },
-                    onDownloadBest = { onDownloadItem(item, selectedFmt) },
-                    onDownloadCover = { onDownloadCover(item) },
-                    onCopyDirectUrl = { selectedFmt?.let(onCopyDirectUrl) }
-                )
+                if (item.photos.isNotEmpty()) {
+                    PhotoNoteCard(
+                        item = item,
+                        selectedPhotoIds = state.selectedPhotoIds[key].orEmpty(),
+                        selectedPhotoVariantIds = state.selectedPhotoVariantIds,
+                        selectedPlatformVideoFormat = selectedFmt,
+                        onTogglePhotoSelect = { pid -> onTogglePhotoSelect(item, pid) },
+                        onSelectAllPhotos = { onSelectAllPhotos(item) },
+                        onClearPhotoSelection = { onClearPhotoSelection(item) },
+                        onOpenPhotoPreview = { idx -> onOpenPhotoPreview(item, idx) },
+                        onDownloadPhotos = { photos -> onDownloadPhotos(item, photos) },
+                        onDownloadAudio = { audio -> onDownloadAudio(item, audio) },
+                        onCopyAudioUrl = onCopyAudioUrl,
+                        onOpenPlatformVideoPicker = { onOpenPicker(item) },
+                        onDownloadPlatformVideo = { onDownloadItem(item, selectedFmt) },
+                        onOpenSlideshowComposer = { photos -> onOpenSlideshowComposer(item, photos) }
+                    )
+                } else {
+                    MediaItemCard(
+                        item = item,
+                        selectedFormat = selectedFmt,
+                        onChooseQuality = { onOpenPicker(item) },
+                        onDownloadBest = { onDownloadItem(item, selectedFmt) },
+                        onDownloadCover = { onDownloadCover(item) },
+                        onCopyDirectUrl = { selectedFmt?.let(onCopyDirectUrl) }
+                    )
+                }
             }
         } else if (!state.isParsing && state.parseErrors.isEmpty()) {
             item { EmptyHomeHintCard() }
@@ -412,6 +534,7 @@ private fun MediaItemCard(
     onDownloadCover: () -> Unit,
     onCopyDirectUrl: () -> Unit
 ) {
+    val context = LocalContext.current
     val unknown = stringResource(R.string.meta_unknown)
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -425,8 +548,20 @@ private fun MediaItemCard(
                 verticalAlignment = Alignment.Top
             ) {
                 if (!item.coverUrl.isNullOrBlank()) {
+                    val referer = when (item.platform) {
+                        Platform.WEIBO -> "https://weibo.com/"
+                        Platform.DOUYIN -> "https://www.douyin.com/"
+                        Platform.UNKNOWN -> ""
+                    }
+                    val coverModel = remember(item.coverUrl, referer) {
+                        ImageRequest.Builder(context)
+                            .data(item.coverUrl)
+                            .apply { if (referer.isNotBlank()) addHeader("Referer", referer) }
+                            .crossfade(true)
+                            .build()
+                    }
                     AsyncImage(
-                        model = item.coverUrl,
+                        model = coverModel,
                         contentDescription = item.title,
                         modifier = Modifier
                             .size(width = 96.dp, height = 112.dp)
@@ -549,7 +684,7 @@ private fun MediaItemCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text(text = localizeNotice(notice), style = MaterialTheme.typography.bodySmall)
+                        Text(text = localizeExtractionNotice(notice), style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -647,7 +782,7 @@ private fun dynamicRangeLabel(dr: DynamicRange): String? = when (dr) {
 }
 
 @Composable
-private fun localizeNotice(notice: ExtractionNotice): String = when (notice.code) {
+internal fun localizeExtractionNotice(notice: ExtractionNotice): String = when (notice.code) {
     ExtractionNoticeCode.MASTER_STREAM_DISCOVERED -> {
         if (!notice.detailArg.isNullOrBlank()) {
             stringResource(R.string.notice_master_discovered, notice.detailArg!!)
@@ -662,6 +797,11 @@ private fun localizeNotice(notice: ExtractionNotice): String = when (notice.code
         stringResource(R.string.notice_multi_video_detected, notice.detailArg ?: "2+")
     ExtractionNoticeCode.SOME_FORMATS_UNPROBED -> stringResource(R.string.notice_some_unprobed)
     ExtractionNoticeCode.PARTIAL_MOOV_PROBED -> stringResource(R.string.notice_partial_moov)
+    ExtractionNoticeCode.PHOTO_POST_NO_PLATFORM_VIDEO -> stringResource(R.string.notice_photo_no_platform_video)
+    ExtractionNoticeCode.DOUYIN_PARTIAL_ORIGINAL_IMAGES ->
+        stringResource(R.string.notice_douyin_partial_original_images, notice.detailArg ?: "")
+    ExtractionNoticeCode.MIXED_MEDIA_POST_DETECTED ->
+        stringResource(R.string.notice_mixed_media_detected, notice.detailArg ?: "")
 }
 
 @OptIn(ExperimentalLayoutApi::class)

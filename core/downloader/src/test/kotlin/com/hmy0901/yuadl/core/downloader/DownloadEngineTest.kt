@@ -182,6 +182,8 @@ class DownloadEngineTest {
         try {
             val fakeInspector = object : com.hmy0901.yuadl.core.media.MediaInspector {
                 override suspend fun probeRemoteMp4(url: String, headers: Map<String, String>, maxMoovFetchBytes: Long) = null
+                override suspend fun probeRemoteImage(url: String, headers: Map<String, String>) = null
+                override suspend fun probeRemoteAudio(url: String, headers: Map<String, String>) = null
                 override suspend fun inspectLocalFile(file: File) = com.hmy0901.yuadl.core.model.ProbedMediaMetadata(
                     width = 576,
                     height = 1024,
@@ -190,6 +192,8 @@ class DownloadEngineTest {
                     hasVideoTrack = true,
                     isIntegrityValid = true
                 )
+                override suspend fun inspectLocalImage(file: File) = com.hmy0901.yuadl.core.media.ProbedImageMetadata()
+                override suspend fun inspectLocalAudio(file: File) = com.hmy0901.yuadl.core.model.ProbedMediaMetadata()
             }
             val engine = DownloadEngine(mediaInspector = fakeInspector)
             val dest = File(tempDir, "mismatch.mp4")
@@ -209,6 +213,82 @@ class DownloadEngineTest {
             assertEquals("2160x3840", mismatch.expectedResolution)
             assertEquals("576x1024", mismatch.actualResolution)
             assertTrue("File should still be preserved for user inspection", mismatch.outputFile.exists())
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun photoAndAudioFilenamesAreSortableNonCollidingAndAssetsVerifyIntegrity() = runBlocking {
+        val item1 = MediaItem(
+            id = "7725127792552019593",
+            platform = Platform.DOUYIN,
+            sourceUrl = "https://v.douyin.com/VydVa8AHacg/",
+            canonicalUrl = "https://www.douyin.com/note/7725127792552019593",
+            title = "Same Title",
+            authorName = "Author/Name*"
+        )
+        val item2 = item1.copy(id = "7725127792552019999")
+        val p1 = com.hmy0901.yuadl.core.model.PhotoAsset(index = 0, id = "p1")
+        val p12 = com.hmy0901.yuadl.core.model.PhotoAsset(index = 11, id = "p12")
+
+        val f1 = FilenameFormatter.formatPhotoFilename(item1, p1, totalPhotos = 58, extension = "jpeg")
+        val f12 = FilenameFormatter.formatPhotoFilename(item1, p12, totalPhotos = 58, extension = "webp")
+        val fOtherPost = FilenameFormatter.formatPhotoFilename(item2, p1, totalPhotos = 58, extension = "jpeg")
+        assertTrue("Expected zero-padded _p01.jpg, got $f1", f1.endsWith("_p01.jpg"))
+        assertTrue("Expected _p12.webp, got $f12", f12.endsWith("_p12.webp"))
+        assertTrue("Sortable order p01 < p12", f1 < f12)
+        assertTrue("Distinct posts with same title must not collide", f1 != fOtherPost)
+
+        val audioName = FilenameFormatter.formatAudioFilename(
+            item1,
+            com.hmy0901.yuadl.core.model.AudioAsset(id = "a1", title = "Song:Title", author = "Singer", url = "https://x/a.m4a"),
+            extension = "m4a"
+        )
+        assertTrue(audioName.endsWith("_audio.m4a"))
+        val slideName = FilenameFormatter.formatSlideshowFilename(item1, photoCount = 5, durationSeconds = 15)
+        assertTrue(slideName.endsWith("_slideshow_5p_15s.mp4"))
+
+        // DownloadEngine.downloadImageAsset with failover + integrity check
+        val server = MockWebServer()
+        val validGif = byteArrayOf(
+            'G'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(),
+            '8'.code.toByte(), '9'.code.toByte(), 'a'.code.toByte(),
+            0x20, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x3B
+        )
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when (request.path) {
+                "/bad_cdn.gif" -> MockResponse().setResponseCode(503)
+                "/good_cdn.gif" -> MockResponse().setResponseCode(200).setBody(okio.Buffer().write(validGif))
+                "/html_error.jpg" -> MockResponse().setResponseCode(200).setBody("<html>Not an image</html>")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val tempDir = Files.createTempDirectory("yuadl_img_dl").toFile()
+        try {
+            val engine = DownloadEngine(maxRetries = 0)
+            val okRes = engine.downloadImageAsset(
+                urls = listOf(server.url("/bad_cdn.gif").toString(), server.url("/good_cdn.gif").toString()),
+                headers = emptyMap(),
+                destinationFile = File(tempDir, "ok.gif"),
+                tempDir = tempDir,
+                verifyIntegrity = true
+            )
+            assertTrue("Expected image failover success, got $okRes", okRes is ImageDownloadResult.Completed)
+            val completed = okRes as ImageDownloadResult.Completed
+            assertEquals("gif", completed.verifiedImage.format)
+            assertEquals(32, completed.verifiedImage.width)
+
+            val badRes = engine.downloadImageAsset(
+                urls = listOf(server.url("/html_error.jpg").toString()),
+                headers = emptyMap(),
+                destinationFile = File(tempDir, "bad.jpg"),
+                tempDir = tempDir,
+                verifyIntegrity = true
+            )
+            assertTrue("HTML error must fail image integrity check, got $badRes", badRes is ImageDownloadResult.Failed)
         } finally {
             server.shutdown()
             tempDir.deleteRecursively()

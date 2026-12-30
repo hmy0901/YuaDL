@@ -21,7 +21,21 @@ interface MediaInspector {
         maxMoovFetchBytes: Long = 2L * 1024 * 1024
     ): ProbedMediaMetadata?
 
+    suspend fun probeRemoteImage(
+        url: String,
+        headers: Map<String, String> = emptyMap()
+    ): ProbedImageMetadata?
+
+    suspend fun probeRemoteAudio(
+        url: String,
+        headers: Map<String, String> = emptyMap()
+    ): ProbedMediaMetadata?
+
     suspend fun inspectLocalFile(file: File): ProbedMediaMetadata
+
+    suspend fun inspectLocalImage(file: File): ProbedImageMetadata
+
+    suspend fun inspectLocalAudio(file: File): ProbedMediaMetadata
 }
 
 open class DefaultMediaInspector(
@@ -130,15 +144,61 @@ open class DefaultMediaInspector(
         }
     }
 
+    override suspend fun probeRemoteImage(
+        url: String,
+        headers: Map<String, String>
+    ): ProbedImageMetadata? = probeSemaphore.withPermit {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val resp = fetchRange(url, 0L, 65_535L, headers) ?: return@withContext null
+                val parsed = ImageHeaderParser.parseImageBytes(resp.bytes, totalFileSizeBytes = resp.totalSize)
+                if (parsed.isIntegrityValid) parsed else null
+            }.getOrNull()
+        }
+    }
+
+    override suspend fun probeRemoteAudio(
+        url: String,
+        headers: Map<String, String>
+    ): ProbedMediaMetadata? = probeSemaphore.withPermit {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val resp = fetchRange(url, 0L, 65_535L, headers) ?: return@withContext null
+                // Try full MP4/M4A probe if ISO BMFF (handles faststart & tail moov cleanly)
+                if (resp.bytes.size >= 12 &&
+                    resp.bytes[4] == 'f'.code.toByte() &&
+                    resp.bytes[5] == 't'.code.toByte() &&
+                    resp.bytes[6] == 'y'.code.toByte() &&
+                    resp.bytes[7] == 'p'.code.toByte()
+                ) {
+                    val mp4 = probeRemoteMp4(url, headers, maxMoovFetchBytes = 512L * 1024L)
+                    if (mp4 != null) {
+                        return@withContext mp4.copy(container = "m4a")
+                    }
+                }
+                ImageHeaderParser.inspectAudioHeaderBytes(resp.bytes, resp.contentType, resp.totalSize)
+            }.getOrNull()
+        }
+    }
+
     override suspend fun inspectLocalFile(file: File): ProbedMediaMetadata = withContext(Dispatchers.IO) {
         Mp4HeaderParser.parseLocalFile(file)
+    }
+
+    override suspend fun inspectLocalImage(file: File): ProbedImageMetadata = withContext(Dispatchers.IO) {
+        ImageHeaderParser.parseImageFile(file)
+    }
+
+    override suspend fun inspectLocalAudio(file: File): ProbedMediaMetadata = withContext(Dispatchers.IO) {
+        ImageHeaderParser.inspectAudioFile(file)
     }
 
     private data class RangeResponse(
         val bytes: ByteArray,
         val totalSize: Long?,
         val supportsRange: Boolean,
-        val etag: String?
+        val etag: String?,
+        val contentType: String?
     )
 
     private fun isConsistentResource(a: RangeResponse, b: RangeResponse): Boolean {
@@ -184,7 +244,8 @@ open class DefaultMediaInspector(
                 bytes = bytes,
                 totalSize = totalSize,
                 supportsRange = supportsRange,
-                etag = etag
+                etag = etag,
+                contentType = resp.header("Content-Type")
             )
         }
     }

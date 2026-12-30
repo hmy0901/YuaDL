@@ -1,6 +1,7 @@
 package com.hmy0901.yuadl.extractor.weibo
 
 import com.hmy0901.yuadl.core.media.DefaultMediaInspector
+import com.hmy0901.yuadl.core.media.ImageHeaderParser
 import com.hmy0901.yuadl.core.media.MediaInspector
 import com.hmy0901.yuadl.core.model.AudioCodec
 import com.hmy0901.yuadl.core.model.AuthContext
@@ -10,10 +11,14 @@ import com.hmy0901.yuadl.core.model.ExtractionNotice
 import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
 import com.hmy0901.yuadl.core.model.ExtractionResult
 import com.hmy0901.yuadl.core.model.ExtractorError
+import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.MediaType
+import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.StreamDeliveryType
+import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.VideoCodec
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.core.network.CookieProvider
@@ -143,31 +148,75 @@ class WeiboExtractor(
         val items = parseStatusJson(statusJson, targetUrl, notices, authContext)
         if (items.isEmpty()) {
             return@withContext ExtractionResult.Failure(
-                ExtractorError.ContentUnavailable("No downloadable videos found in Weibo post $statusId")
+                ExtractorError.ContentUnavailable("No downloadable videos or photos found in Weibo post $statusId")
             )
         }
 
-        // Probe top 2 distinct formats on each of the first 3 items via bounded HTTP Range
-        // to verify real video-only bitrate, audio bitrate, codec, FPS, and HDR.
+        // Probe top 2 distinct video formats on each of the first 3 video items,
+        // and bounded image headers on the first 5 photos (to reveal true full-res dimensions
+        // behind Weibo's capped `largest` JSON declaration, e.g. 4805x6407 vs declared 2048x2730).
         val enrichedItems = if (enableRemoteHeaderProbe) {
             items.mapIndexed { idx, item ->
-                if (idx < 3 && item.formats.isNotEmpty()) {
-                    val topIds = item.formats.take(2).map { it.id }.toSet()
-                    val updatedFormats = coroutineScope {
-                        item.formats.map { fmt ->
-                            if (fmt.id in topIds && fmt.deliveryType == StreamDeliveryType.PROGRESSIVE_MP4) {
-                                async {
-                                    val probed = mediaInspector.probeRemoteMp4(fmt.videoUrl, fmt.httpHeaders)
-                                    if (probed != null) fmt.copy(probed = probed) else fmt
+                when {
+                    idx < 3 && item.formats.isNotEmpty() -> {
+                        val topIds = item.formats.take(2).map { it.id }.toSet()
+                        val updatedFormats = coroutineScope {
+                            item.formats.map { fmt ->
+                                if (fmt.id in topIds && fmt.deliveryType == StreamDeliveryType.PROGRESSIVE_MP4) {
+                                    async {
+                                        val probed = mediaInspector.probeRemoteMp4(fmt.videoUrl, fmt.httpHeaders)
+                                        if (probed != null) fmt.copy(probed = probed) else fmt
+                                    }
+                                } else {
+                                    async { fmt }
                                 }
-                            } else {
-                                async { fmt }
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                        }
+                        item.copy(formats = formatSelector.rankFormats(updatedFormats))
                     }
-                    item.copy(formats = formatSelector.rankFormats(updatedFormats))
-                } else {
-                    item
+                    item.photos.isNotEmpty() -> {
+                        val updatedPhotos = coroutineScope {
+                            item.photos.mapIndexed { pIdx, photo ->
+                                if (pIdx < 5 && photo.bestVariant != null) {
+                                    async {
+                                        val best = photo.bestVariant!!
+                                        val probed = mediaInspector.probeRemoteImage(best.url, best.httpHeaders)
+                                        if (probed?.width != null && probed.height != null) {
+                                            val updatedVariants = photo.variants.mapIndexed { vIdx, v ->
+                                                if (vIdx == 0) {
+                                                    v.copy(
+                                                        width = probed.width,
+                                                        height = probed.height,
+                                                        resolutionSource = ValueSource.PROBED,
+                                                        format = probed.format ?: v.format,
+                                                        mimeType = probed.mimeType ?: v.mimeType,
+                                                        fileSizeBytes = probed.fileSizeBytes ?: v.fileSizeBytes,
+                                                        label = buildWeiboPhotoVariantLabel(
+                                                            tier = if (v.isUnresizedOriginal) "Original" else v.label.substringBefore(' '),
+                                                            width = probed.width,
+                                                            height = probed.height,
+                                                            format = probed.format ?: v.format
+                                                        )
+                                                    )
+                                                } else v
+                                            }
+                                            photo.copy(
+                                                width = probed.width,
+                                                height = probed.height,
+                                                variants = updatedVariants
+                                            )
+                                        } else {
+                                            photo
+                                        }
+                                    }
+                                } else {
+                                    async { photo }
+                                }
+                            }.awaitAll()
+                        }
+                        item.copy(photos = updatedPhotos)
+                    }
+                    else -> item
                 }
             }
         } else {
@@ -260,11 +309,18 @@ class WeiboExtractor(
         val textRaw = status["text_raw"]?.asStringOrNull()?.trim().orEmpty()
         val canonicalUrl = if (authorId.isNotBlank()) "$weiboBaseUrl/$authorId/$mblogId" else "$weiboBaseUrl/0/$statusId"
 
+        val imageHeaders = mapOf(
+            "User-Agent" to YuaHttpClientFactory.DESKTOP_CHROME_UA,
+            "Referer" to "$weiboBaseUrl/"
+        )
+
         val mixItems = status["mix_media_info"]?.asObjectOrNull()?.get("items")?.asArrayOrNull()
         if (!mixItems.isNullOrEmpty()) {
-            val videoEntries = mixItems.mapNotNull { it.asObjectOrNull() }
-                .filter { it["type"]?.asStringOrNull()?.lowercase() != "pic" }
-            if (videoEntries.isNotEmpty()) {
+            val allEntries = mixItems.mapNotNull { it.asObjectOrNull() }
+            val videoEntries = allEntries.filter { it["type"]?.asStringOrNull()?.lowercase() != "pic" }
+            val picEntries = allEntries.filter { it["type"]?.asStringOrNull()?.lowercase() == "pic" }
+
+            val videoItems = if (videoEntries.isNotEmpty()) {
                 if (videoEntries.size > 1) {
                     notices += ExtractionNotice(
                         code = ExtractionNoticeCode.MULTI_VIDEO_POST_DETECTED,
@@ -272,7 +328,7 @@ class WeiboExtractor(
                         detailArg = videoEntries.size.toString()
                     )
                 }
-                return videoEntries.mapIndexedNotNull { idx, entry ->
+                videoEntries.mapIndexedNotNull { idx, entry ->
                     val data = entry["data"]?.asObjectOrNull() ?: return@mapIndexedNotNull null
                     val mediaInfo = data["media_info"]?.asObjectOrNull() ?: return@mapIndexedNotNull null
                     val objId = data["object_id"]?.asStringOrNull() ?: "${statusId}_${idx + 1}"
@@ -290,6 +346,7 @@ class WeiboExtractor(
                     MediaItem(
                         id = objId,
                         platform = Platform.WEIBO,
+                        mediaType = MediaType.VIDEO,
                         authContext = authContext,
                         sourceUrl = sourceUrl,
                         canonicalUrl = canonicalUrl,
@@ -302,58 +359,233 @@ class WeiboExtractor(
                             ?: ranked.firstOrNull()?.effectiveDurationMs,
                         createdAtEpochSec = mediaInfo["video_publish_time"]?.asLongOrNull(),
                         originTotalBitrateBps = originBitrate,
-                        formats = ranked
+                        formats = ranked,
+                        hasPlatformVideo = true
                     )
                 }
+            } else {
+                emptyList()
+            }
+
+            val mixPhotos = picEntries.mapIndexedNotNull { idx, entry ->
+                val data = entry["data"]?.asObjectOrNull() ?: return@mapIndexedNotNull null
+                val picId = entry["id"]?.asStringOrNull() ?: data["pic_id"]?.asStringOrNull() ?: "mix_pic_$idx"
+                extractWeiboPhotoAsset(index = idx, picId = picId, picInfo = data, headers = imageHeaders)
+            }
+
+            val photoItems = if (mixPhotos.isNotEmpty()) {
+                val photoNotices = mutableListOf<ExtractionNotice>()
+                if (videoItems.isNotEmpty()) {
+                    val mixedNotice = ExtractionNotice(
+                        code = ExtractionNoticeCode.MIXED_MEDIA_POST_DETECTED,
+                        message = "Detected mixed Weibo post with ${mixPhotos.size} photos and ${videoItems.size} videos.",
+                        detailArg = "${mixPhotos.size}/${videoItems.size}"
+                    )
+                    notices += mixedNotice
+                    photoNotices += mixedNotice
+                }
+                listOf(
+                    MediaItem(
+                        id = if (videoItems.isNotEmpty()) "${statusId}_photos" else statusId,
+                        platform = Platform.WEIBO,
+                        mediaType = MediaType.PHOTO_NOTE,
+                        authContext = authContext,
+                        sourceUrl = sourceUrl,
+                        canonicalUrl = canonicalUrl,
+                        title = textRaw.replace('\n', ' ').take(72).trim().ifBlank { "Weibo_$statusId" },
+                        description = textRaw,
+                        authorName = authorName,
+                        authorId = authorId,
+                        coverUrl = mixPhotos.firstOrNull()?.previewUrl,
+                        formats = emptyList(),
+                        photos = mixPhotos,
+                        hasPlatformVideo = false,
+                        notices = photoNotices
+                    )
+                )
+            } else {
+                emptyList()
+            }
+
+            val combined = videoItems + photoItems
+            if (combined.isNotEmpty()) {
+                return combined
             }
         }
 
         // Single video post (also check retweeted_status if main post has no page_info)
-        val effectiveStatus = if (status["page_info"]?.asObjectOrNull()?.get("media_info") != null) {
-            status
-        } else {
-            status["retweeted_status"]?.asObjectOrNull() ?: status
+        val effectiveStatus = when {
+            status["page_info"]?.asObjectOrNull()?.get("media_info") != null -> status
+            !status["pic_ids"]?.asArrayOrNull().isNullOrEmpty() && status["pic_infos"]?.asObjectOrNull() != null -> status
+            else -> status["retweeted_status"]?.asObjectOrNull() ?: status
         }
 
-        val pageInfo = effectiveStatus["page_info"]?.asObjectOrNull() ?: return emptyList()
-        val mediaInfo = pageInfo["media_info"]?.asObjectOrNull() ?: return emptyList()
-        val objectId = pageInfo["object_id"]?.asStringOrNull()
-        val formats = extractFormatsFromMediaInfo(mediaInfo).ifEmpty {
-            if (!objectId.isNullOrBlank() && objectId.contains(':')) {
-                fetchComponentPlayUrls(objectId)
-            } else {
-                emptyList()
+        val pageInfo = effectiveStatus["page_info"]?.asObjectOrNull()
+        val mediaInfo = pageInfo?.get("media_info")?.asObjectOrNull()
+        val videoItem = if (pageInfo != null && mediaInfo != null) {
+            val objectId = pageInfo["object_id"]?.asStringOrNull()
+            val formats = extractFormatsFromMediaInfo(mediaInfo).ifEmpty {
+                if (!objectId.isNullOrBlank() && objectId.contains(':')) {
+                    fetchComponentPlayUrls(objectId)
+                } else {
+                    emptyList()
+                }
             }
-        }
-        if (formats.isEmpty()) return emptyList()
+            if (formats.isNotEmpty()) {
+                val ranked = formatSelector.rankFormats(formats)
+                val rawTitle = mediaInfo["video_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: mediaInfo["kol_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: mediaInfo["name"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: pageInfo["page_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: textRaw.replace('\n', ' ').take(72).takeIf { it.isNotBlank() }
+                    ?: "Weibo_$statusId"
+                val originBitrate = mediaInfo["origin_total_bitrate"]?.asLongOrNull()?.takeIf { it > 0 }
+                MediaItem(
+                    id = statusId,
+                    platform = Platform.WEIBO,
+                    mediaType = MediaType.VIDEO,
+                    authContext = authContext,
+                    sourceUrl = sourceUrl,
+                    canonicalUrl = canonicalUrl,
+                    title = rawTitle.replace('\n', ' ').trim(),
+                    description = textRaw,
+                    authorName = authorName,
+                    authorId = authorId,
+                    coverUrl = extractBestCoverUrl(mediaInfo, pageInfo),
+                    durationMs = mediaInfo["duration"]?.asDoubleOrNull()?.let { (it * 1000.0).toLong() }
+                        ?: ranked.firstOrNull()?.effectiveDurationMs,
+                    createdAtEpochSec = mediaInfo["video_publish_time"]?.asLongOrNull(),
+                    originTotalBitrateBps = originBitrate,
+                    formats = ranked,
+                    hasPlatformVideo = true
+                )
+            } else null
+        } else null
 
-        val ranked = formatSelector.rankFormats(formats)
-        val rawTitle = mediaInfo["video_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
-            ?: mediaInfo["kol_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
-            ?: mediaInfo["name"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
-            ?: pageInfo["page_title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
-            ?: textRaw.replace('\n', ' ').take(72).takeIf { it.isNotBlank() }
-            ?: "Weibo_$statusId"
-        val originBitrate = mediaInfo["origin_total_bitrate"]?.asLongOrNull()?.takeIf { it > 0 }
-
-        return listOf(
+        // Multi-photo / single-photo post (`pic_ids` + `pic_infos`, preserving exact order!)
+        val photos = extractPhotosFromStatus(effectiveStatus, imageHeaders)
+        val photoItem = if (photos.isNotEmpty()) {
+            val photoNotices = mutableListOf<ExtractionNotice>()
+            if (videoItem != null) {
+                val mixedNotice = ExtractionNotice(
+                    code = ExtractionNoticeCode.MIXED_MEDIA_POST_DETECTED,
+                    message = "Detected mixed Weibo post with ${photos.size} photos and 1 video.",
+                    detailArg = "${photos.size}/1"
+                )
+                notices += mixedNotice
+                photoNotices += mixedNotice
+            }
+            val effectiveText = effectiveStatus["text_raw"]?.asStringOrNull()?.trim().orEmpty().ifBlank { textRaw }
             MediaItem(
-                id = statusId,
+                id = if (videoItem != null) "${statusId}_photos" else statusId,
                 platform = Platform.WEIBO,
+                mediaType = MediaType.PHOTO_NOTE,
                 authContext = authContext,
                 sourceUrl = sourceUrl,
                 canonicalUrl = canonicalUrl,
-                title = rawTitle.replace('\n', ' ').trim(),
-                description = textRaw,
+                title = effectiveText.replace('\n', ' ').take(72).trim().ifBlank { "Weibo_$statusId" },
+                description = effectiveText,
                 authorName = authorName,
                 authorId = authorId,
-                coverUrl = extractBestCoverUrl(mediaInfo, pageInfo),
-                durationMs = mediaInfo["duration"]?.asDoubleOrNull()?.let { (it * 1000.0).toLong() }
-                    ?: ranked.firstOrNull()?.effectiveDurationMs,
-                createdAtEpochSec = mediaInfo["video_publish_time"]?.asLongOrNull(),
-                originTotalBitrateBps = originBitrate,
-                formats = ranked
+                coverUrl = photos.firstOrNull()?.previewUrl,
+                formats = emptyList(),
+                photos = photos,
+                hasPlatformVideo = false,
+                notices = photoNotices
             )
+        } else null
+
+        return listOfNotNull(videoItem, photoItem)
+    }
+
+    internal fun extractPhotosFromStatus(status: JsonObject, headers: Map<String, String>): List<PhotoAsset> {
+        val picInfos = status["pic_infos"]?.asObjectOrNull() ?: return emptyList()
+        val picIds = status["pic_ids"]?.asArrayOrNull()
+            ?.mapNotNull { it.asStringOrNull()?.takeIf { id -> id.isNotBlank() } }
+            ?.takeIf { it.isNotEmpty() }
+            ?: picInfos.keys.toList()
+
+        return picIds.mapIndexedNotNull { index, picId ->
+            val info = picInfos[picId]?.asObjectOrNull() ?: return@mapIndexedNotNull null
+            extractWeiboPhotoAsset(index = index, picId = picId, picInfo = info, headers = headers)
+        }
+    }
+
+    /**
+     * Extracts official Weibo image variants strictly from JSON (never fabricating URLs by string mutation).
+     * Empirically verified highest-resolution order on Weibo:
+     *   `largest` (`/large/` = true full-resolution original, e.g. 4805x6407, preserves GIF)
+     *   > `mw2000` (`/mw2000/`, capped at 2000px wide)
+     *   > `original` (`/orj1080/`, capped at 1080px wide)
+     *   > `large` (`/orj960/`, capped at 960px wide)
+     */
+    internal fun extractWeiboPhotoAsset(
+        index: Int,
+        picId: String,
+        picInfo: JsonObject,
+        headers: Map<String, String>
+    ): PhotoAsset? {
+        val picType = picInfo["type"]?.asStringOrNull()?.lowercase().orEmpty()
+        val variants = mutableListOf<ImageVariant>()
+        val seenUrls = linkedSetOf<String>()
+
+        val orderedTiers = listOf(
+            Triple("largest", "Original", true),
+            Triple("mw2000", "2000px", false),
+            Triple("original", "1080px", false),
+            Triple("large", "960px", false)
+        )
+
+        for ((key, tierLabel, isOrig) in orderedTiers) {
+            val obj = picInfo[key]?.asObjectOrNull() ?: continue
+            val rawUrl = obj["url"]?.asStringOrNull()?.trim() ?: continue
+            val url = normalizeWeiboUrl(rawUrl)
+            if (!url.startsWith("http") || !seenUrls.add(url)) continue
+
+            val w = obj["width"]?.asIntOrNull()?.takeIf { it > 0 }
+            val h = obj["height"]?.asIntOrNull()?.takeIf { it > 0 }
+            val format = detectWeiboImageFormat(url, picType)
+            val mime = ImageHeaderParser.mimeForExtension(if (format == "jpeg") "jpg" else format)
+
+            variants += ImageVariant(
+                id = "wb_p${index + 1}_$key",
+                label = buildWeiboPhotoVariantLabel(tierLabel, w, h, format),
+                url = url,
+                width = w,
+                height = h,
+                resolutionSource = if (w != null && h != null) ValueSource.DECLARED else ValueSource.UNKNOWN,
+                format = format,
+                mimeType = mime,
+                watermarkStatus = WatermarkStatus.UNKNOWN,
+                isUnresizedOriginal = isOrig,
+                httpHeaders = headers,
+                sourceNote = "Weibo pic_infos.$key"
+            )
+        }
+
+        if (variants.isEmpty()) return null
+
+        val thumbUrl = listOf("bmiddle", "large", "thumbnail", "largest")
+            .firstNotNullOfOrNull { k -> picInfo[k]?.asObjectOrNull()?.get("url")?.asStringOrNull()?.trim() }
+            ?.let { normalizeWeiboUrl(it) }
+            ?: variants.first().url
+
+        val liveVideo = picInfo["video"]?.asStringOrNull()?.trim()
+            ?.takeIf { it.startsWith("http") }
+            ?.let { normalizeWeiboUrl(it) }
+
+        val best = variants.first()
+        return PhotoAsset(
+            index = index,
+            id = "wb_img_${index + 1}_$picId",
+            originUri = picId,
+            thumbnailUrl = thumbUrl,
+            width = best.width,
+            height = best.height,
+            isAnimatedGif = picType == "gif" || best.format == "gif",
+            livePhotoVideoUrl = liveVideo,
+            livePhotoHeaders = if (liveVideo != null) headers else emptyMap(),
+            variants = variants
         )
     }
 
@@ -565,7 +797,13 @@ class WeiboExtractor(
             runCatching { json.parseToJsonElement(firstResp.body).jsonObject }.getOrNull()
         } else null
         val looksLikeGuestBlock = firstParsed == null ||
-            (firstParsed["page_info"] == null && firstParsed["mix_media_info"] == null && firstParsed["data"] == null && firstParsed["user"] == null && firstParsed["ok"]?.asIntOrNull() != 0)
+            (firstParsed["page_info"] == null &&
+                firstParsed["mix_media_info"] == null &&
+                firstParsed["pic_infos"] == null &&
+                firstParsed["pic_ids"] == null &&
+                firstParsed["data"] == null &&
+                firstParsed["user"] == null &&
+                firstParsed["ok"]?.asIntOrNull() != 0)
 
         if (firstResp.redirectedToPassport || firstResp.code == 403 || looksLikeGuestBlock) {
             if (!userCookies.isNullOrBlank() && firstResp.code == 403) {
@@ -753,6 +991,29 @@ class WeiboExtractor(
                 ?.get("url")?.asStringOrNull()
             val pagePic = containerObj["page_pic"]?.asStringOrNull()
             return upgradeWeiboCoverUrl(bigPic ?: pagePic)
+        }
+
+        private fun detectWeiboImageFormat(url: String, picType: String): String {
+            val path = url.substringBefore('?').lowercase()
+            return when {
+                picType == "gif" || path.endsWith(".gif") -> "gif"
+                path.endsWith(".png") -> "png"
+                path.endsWith(".webp") -> "webp"
+                path.endsWith(".heic") || path.endsWith(".heif") -> "heic"
+                else -> "jpeg"
+            }
+        }
+
+        private fun buildWeiboPhotoVariantLabel(tier: String, width: Int?, height: Int?, format: String?): String {
+            val fmtLabel = when (format?.lowercase()) {
+                "jpeg", "jpg" -> "JPEG"
+                "png" -> "PNG"
+                "gif" -> "GIF"
+                "webp" -> "WebP"
+                else -> format?.uppercase() ?: "JPEG"
+            }
+            val resPart = if (width != null && height != null && width > 0 && height > 0) "${width}x${height}" else null
+            return listOfNotNull(tier.takeIf { it.isNotBlank() }, resPart, fmtLabel).joinToString(" ")
         }
 
         private fun normalizeWeiboUrl(raw: String): String = when {

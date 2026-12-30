@@ -3,6 +3,33 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.5] - 2026-12-31 (`versionCode: 10005`)
+
+### Added & Fixed (P0 — Douyin Photo-Notes)
+- **Root-Cause Fix for Douyin Photo-Notes (`https://v.douyin.com/VydVa8AHacg/` → `7725127792552019593`)**:
+  - Identified why Beta.4 showed all-unknown video specs on Douyin photo posts: Douyin's `_ROUTER_DATA` stores the background music M4A/MP3 URL inside `video.play_addr.uri` while `images[]` holds all photos.
+  - Introduced explicit `MediaType` (`VIDEO`, `PHOTO_NOTE`, `MIXED`, `AUDIO`), `PhotoAsset`, `ImageVariant`, and `AudioAsset` models in `:core:model`, strictly distinguishing unknown vs not-applicable metadata fields.
+  - Upgraded `DouyinExtractor` to extract all photos in original order (preserving duplicate photo slots while collapsing CDN mirror hosts into `backupUrls`), discover unresized watermark-free original URLs (`~q80.jpeg`/`~q80.webp`) inside `img_bitrate` (empirically verified `3238×2160` / `3240×2160` vs `images[]` declared `2158×1440`!), extract background music (`music.play_url` / HTTP `video.play_addr.uri`) with bounded header probing, and explicitly report when no platform-rendered video exists.
+  - Added pure-Kotlin `ImageHeaderParser` (JPEG SOF + EXIF orientation, WebP VP8/VP8L/VP8X, PNG IHDR + IEND, GIF87a/89a, audio magic detection) and bounded remote image/audio probing in `:core:media`.
+- **Photo Gallery UI, Multi-Select, Lightbox, Batch Downloads & MediaStore Routing**:
+  - Added dedicated `PhotoNoteCard`, full-screen `HorizontalPager` swipe lightbox (`PhotoLightboxDialog`), variant picker, single/multi-select/download-all actions, independent background music download, and safe direct link copy.
+  - Added batch task grouping (`batchId`) in `DownloadOrchestrator` & `DownloadsScreen` with live batch progress, partial-success reporting, batch cancel, and one-tap failed-item retry.
+  - Routed exported assets cleanly: images → `Pictures/YuaDL` (`MediaStore.Images`), videos → `Movies/YuaDL` (`MediaStore.Video`), audio → `Music/YuaDL` (`MediaStore.Audio`), or user SAF directory, with zero-padded sortable non-colliding filenames (`FilenameFormatter`).
+- **Optional Lightweight Local Slideshow Video Composer (`AndroidSlideshowComposer`)**:
+  - Implemented optional local photo+music slideshow synthesis using 100% native Android `MediaCodec` + `MediaMuxer` + `MediaExtractor` + `BitmapFactory` (zero FFmpeg APK bloat), with `SlideshowPlanCalculator` preserving original aspect ratios without cropping, EXIF orientation support, `inSampleSize` OOM guard, configurable hold duration (`1.5s`/`2s`/`3s`/`5s`), and music length policies (trim/loop, fit-to-music, silent).
+  - Explicitly labeled as **「本機合成影片（需編碼）」** (NOT an original platform stream) with clear disclaimer and graceful encoder-unsupported fallback.
+- **Non-Destructive Room Database Migration (`v1 → v2`)**:
+  - Added explicit `MIGRATION_1_2` preserving 100% of legacy download tasks & history rows (defaulting legacy rows to `mediaType = 'VIDEO'`, `isLocallySynthesized = 0`), verified with an automated real SQLite migration test against exported schemas `1.json` and `2.json`.
+
+### Added (P1 — Weibo Multi-Photo & Mixed Photo+Video Posts)
+- Upgraded `WeiboExtractor` to parse pure multi-photo/single-photo posts (`pic_ids` / `pic_infos`, preserving exact order, GIFs, and LivePhoto metadata) and mixed photo+video posts (`mix_media_info`, emitting separate Video and Photo cards for independent downloading).
+- Empirically verified official JSON variants (`largest` `/large/` > `mw2000` > `original` `/orj1080/` > `large` `/orj960/`), proving `largest` serves true unresized originals up to `4805×6407` / `6989×5242` / `1909×16378` without fabricating URLs.
+
+### Verified Regressions
+- Re-verified live anonymous Douyin 4K HEVC, 2K60 10-bit HEVC, 4K 10-bit HEVC, Weibo 4K60/4K30/2K60/9-video mix/`t.cn`, 3 selection strategies, 4-locale parity & zero Simplified Chinese leakage in `zh-TW`, and public no-PAT GitHub Releases auto-update.
+
+---
+
 ## [0.1.0-beta.4] - 2026-12-25 (`versionCode: 10004`)
 
 ### Research & Improvements (P0)

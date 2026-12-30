@@ -1,5 +1,6 @@
 package com.hmy0901.yuadl.core.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -41,7 +42,14 @@ data class DownloadTaskEntity(
     val recoverableVideoTempPath: String?,
     val recoverableAudioTempPath: String?,
     val createdAtEpochMs: Long,
-    val updatedAtEpochMs: Long
+    val updatedAtEpochMs: Long,
+    @ColumnInfo(defaultValue = "'VIDEO'") val mediaType: String = "VIDEO",
+    val batchId: String? = null,
+    val batchLabel: String? = null,
+    val batchIndex: Int? = null,
+    val batchTotal: Int? = null,
+    val mimeType: String? = null,
+    val composerPayloadJson: String? = null
 )
 
 @Entity(
@@ -78,5 +86,8 @@ data class HistoryEntity(
     val container: String?,
     val watermarkStatus: String,
     val metadataVerified: Boolean,
-    val completedAtEpochMs: Long
+    val completedAtEpochMs: Long,
+    @ColumnInfo(defaultValue = "'VIDEO'") val mediaType: String = "VIDEO",
+    val mimeType: String? = null,
+    @ColumnInfo(defaultValue = "0") val isLocallySynthesized: Boolean = false
 )
