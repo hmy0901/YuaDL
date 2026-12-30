@@ -3,6 +3,45 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.6] - 2026-12-31 (`versionCode: 10006`)
+
+### Fixed & Rebuilt (P0 — Local Slideshow `IllegalArgumentException` Diagnostic Candidate — Pending Real Device Acceptance)
+- **Deep Audit & Architecture Rebuild of `AndroidSlideshowComposer` + `EglSurfaceRenderer`**:
+  - Audited Beta.5's `AndroidSlideshowComposer` and identified concrete `IllegalArgumentException` failure paths on Snapdragon/Samsung `MediaCodec`: unvalidated encoder selection (including `.secure` risk and unchecked `VideoCapabilities.areSizeAndRateSupported`/alignment/bitrateRange), `COLOR_FormatYUV420Flexible` `getInputImage()`/`queueInputBuffer()` stride/size mismatch on vendor hardware buffers, raw `BufferInfo` flags/B-frame PTS ordering in `MediaMuxer`, and fixed 512 KB `MediaExtractor` read buffer.
+  - Rebuilt primary encoding path onto **`COLOR_FormatSurface` + lightweight EGL14/GLES2 (`EGLExt.eglPresentationTimeANDROID`)** with bounded-stride `ByteBuffer` fallback, single-pass MP4 muxing (video + lossless AAC copy or MediaCodec AAC transcode), dynamic audio buffer sizing, explicit SDR BT.709 signaling (`KEY_MAX_B_FRAMES = 0` with minimal-format configure retry), strict monotonic PTS, and sanitized muxer flags.
+  - **Honest Verification Status (`BLOCKED / Pending Real Device`)**: Host environment has no connected ADB device and `/dev/kvm` lacks user ACL for Android 15 x86_64 emulator launch. Therefore `v0.1.0-beta.6` is shipped as a signed diagnostic candidate with compiling `androidTest` instrumentation suite (`SlideshowComposerReproTest`); final bug-fix acceptance awaits real-device verification on **Galaxy S25 Ultra / Tab S9**.
+- **In-App Privacy-Sanitized Diagnostic Reports (Zero Root / ADB)**:
+  - Added `DiagnosticsSanitizer` redacting Cookies, Bearer/Authorization headers, GitHub PATs (`github_pat_`/`ghp_`), signed CDN query parameters, and private filesystem paths.
+  - Every failed slideshow or download task records its failure stage, localized guidance, and raw exception/stack trace; users can one-tap **Copy Diagnostics** or **Export Diagnostics (.txt)** via Android SAF `CreateDocument`.
+- **Verified Staging Asset Preservation & Badge Fix**:
+  - Fixed misleading `本機合成（已編碼）` badge on queued/encoding/failed tasks: Downloads UI now displays **`本機合成（需編碼）`** until encoding and output integrity verification complete (`status == COMPLETED`).
+  - Preserved verified slideshow staging assets (`staging/synth_<taskId>/` + `manifest.json` with SHA-256) on failure so retries skip re-downloading all 58 photos; added **Clear Staging Cache** in Settings + startup 7-day TTL / 1.5 GB hygiene (never touching exported MediaStore/SAF media).
+
+### Added (P0 — Highest-Quality Local Slideshow Options)
+- Upgraded `SlideshowPlanCalculator` & `SlideshowComposerSheetContent` with:
+  - Output resolution presets: **Max Original Photo Size (`ORIGINAL_MAX`, default, zero meaningless upscaling)**, **4K**, **2K**, **1080p**, **720p**.
+  - Selectable canvas aspect ratios (`AUTO_MATCH_PHOTOS`, `9:16`, `3:4`, `16:9`, `3:2`, `1:1`) with centered aspect-preserving letterboxing (zero cropping).
+  - Dynamic hardware `MediaCodec` capability query for **HEVC (H.265, default when supported)** and **H.264 (AVC)**, **24 / 30 / 60 FPS (default 30)**, **Auto High** or **Manual bitrate (`5–100 Mbps`, clamped to encoder range)**, live aligned-dimension preview, estimated MP4 size, honest SDR BT.709 disclosure, and explicit `PlanAdjustment` notices (zero silent downgrade).
+  - Non-degrading `computeInSampleSize` guaranteeing decoded photos are never smaller than their target draw rectangle.
+- Downloaded & FFprobe-verified **all 58/58 photos + 57.0s M4A BGM** from `https://v.douyin.com/VydVa8AHacg/` (`7725127792552019593`) and verified the full 58-photo `ORIGINAL_MAX` (`3232×2048`, 30fps, 116.01s, AAC stream-copy) pipeline on Host FFmpeg/FFprobe (0 decode errors; explicitly distinguished from on-device MediaCodec verification).
+
+### Added (P0 — Download & History Detail Sheets, Full Original Copy & Safe Delete)
+- **Complete Original Copy (`ExpandableCopySection`)**:
+  - Home (`MediaItemCard` & `PhotoNoteCard`), Download Detail Sheet, and History Detail Sheet now render full original post copy inside `SelectionContainer` (native partial selection & copy) with expand/collapse and one-tap **Copy All**, preserving raw line breaks, Emoji, Hashtags, punctuation, and original language.
+  - Upgraded `WeiboExtractor` to read `longText.longTextContent` (with safe `/ajax/statuses/longtext` fallback) so long Weibo posts are never truncated.
+- **Download & History Detail Sheets (`MediaDetailSheets.kt`)**:
+  - Tap any Download or History card to inspect full copy, author, post ID, canonical/source URL, media type, status, probed resolution/codec/FPS/bitrate/size/timestamp/file path, and failure diagnostics (strictly separating **N/A** vs **Unknown**).
+  - Supports Open/Play & Share with file-existence checks, Open Original Post, **Re-parse & Download** (resolves expired CDN links & automatically backfills missing copy on legacy Beta.1–Beta.5 rows), and batch photo inspection/retry.
+- **Safe Single/Batch Delete, Clear Failed & Legacy Misclassified Video Guard**:
+  - Added long-press multi-select & batch removal in Downloads and History, plus **Clear Failed** in Downloads.
+  - Deleting active tasks requires cancel confirmation first and cleans up all internal staging/temp files atomically without touching exported media.
+  - History delete defaults to **record-only**; opting into physical file deletion checks shared `contentUri`/`filePath` reference counts so shared files are protected.
+  - Added `isLegacyMisclassifiedPhotoNoteVideo()` guard preventing Beta.4 misclassified Douyin photo-note audio records from being retried as broken videos, routing directly to Re-parse instead.
+- **Non-Destructive Room Migration (`v2 → v3`)**:
+  - Added `MIGRATION_2_3` preserving 100% of Beta.1–Beta.5 history & queue rows, verified in real `sqlite3` for both `v1 → v2 → v3` and `v2 → v3` against exported Room schemas `1.json`, `2.json`, and `3.json`.
+
+---
+
 ## [0.1.0-beta.5] - 2026-12-31 (`versionCode: 10005`)
 
 ### Added & Fixed (P0 — Douyin Photo-Notes)

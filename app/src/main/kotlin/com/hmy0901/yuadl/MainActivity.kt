@@ -1,6 +1,9 @@
 package com.hmy0901.yuadl
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -52,11 +55,13 @@ import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hmy0901.yuadl.auth.PlatformLoginActivity
 import com.hmy0901.yuadl.core.database.HistoryEntity
+import com.hmy0901.yuadl.core.model.DiagnosticsSanitizer
 import com.hmy0901.yuadl.core.model.DownloadStatus
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.service.DownloadOrchestrator
 import com.hmy0901.yuadl.settings.AppLanguage
 import com.hmy0901.yuadl.ui.MainViewModel
+import com.hmy0901.yuadl.ui.components.UiFormatters
 import com.hmy0901.yuadl.ui.screens.DownloadsScreen
 import com.hmy0901.yuadl.ui.screens.HistoryScreen
 import com.hmy0901.yuadl.ui.screens.HomeScreen
@@ -73,6 +78,7 @@ enum class AppTab(val labelRes: Int, val icon: ImageVector) {
 class MainActivity : AppCompatActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private var pendingDiagnosticsText: String? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -92,6 +98,21 @@ class MainActivity : AppCompatActivity() {
             runCatching { contentResolver.takePersistableUriPermission(uri, flags) }
             viewModel.setStorageSafUri(uri.toString())
         }
+    }
+
+    private val exportDiagnosticsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        val content = pendingDiagnosticsText
+        pendingDiagnosticsText = null
+        if (uri == null || content.isNullOrBlank()) return@registerForActivityResult
+        val ok = runCatching {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } != null
+        }.getOrDefault(false)
+        viewModel.showSnackbar(if (ok) "diagnostics_exported" else "diagnostics_export_failed")
     }
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
@@ -129,8 +150,13 @@ class MainActivity : AppCompatActivity() {
                         viewModel.setLanguage(lang)
                         applyAppLanguage(lang)
                     },
-                    onPlayVideo = { entity -> playHistoryVideo(entity) },
-                    onShareVideo = { entity -> shareHistoryVideo(entity) }
+                    onOpenHistoryMedia = { entity -> openHistoryMediaSafely(entity) },
+                    onShareHistoryMedia = { entity -> shareHistoryMediaSafely(entity) },
+                    onOpenRawMedia = { uriOrPath, mime, mediaType -> openRawMediaSafely(uriOrPath, mime, mediaType) },
+                    onShareRawMedia = { uriOrPath, mime, _ -> shareRawMediaSafely(uriOrPath, mime) },
+                    onOpenOriginalUrl = { url -> openOriginalUrl(url) },
+                    onCopyDiagnostics = { report -> copyDiagnosticsToClipboard(report) },
+                    onExportDiagnostics = { name, report -> exportDiagnosticsFile(name, report) }
                 )
             }
         }
@@ -138,10 +164,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Keep in-app preference synchronized when user changes language in Android System Settings
         val appLocales = AppCompatDelegate.getApplicationLocales()
         val activeTag = if (appLocales.isEmpty) "" else appLocales.toLanguageTags().substringBefore(',')
         viewModel.syncLanguageFromSystem(AppLanguage.fromLanguageTag(activeTag))
+        viewModel.refreshStagingCacheSize()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -188,26 +214,97 @@ class MainActivity : AppCompatActivity() {
             else -> "video/*"
         }
 
-    private fun playHistoryVideo(entity: HistoryEntity) {
-        val uriStr = entity.contentUri ?: return
-        val mime = resolveHistoryMime(entity)
+    private fun openHistoryMediaSafely(entity: HistoryEntity) {
+        val uri = entity.contentUri
+        viewModel.checkMediaExists(uri, entity.filePath) { exists ->
+            if (!exists || uri.isNullOrBlank()) {
+                viewModel.showSnackbar("file_missing")
+                return@checkMediaExists
+            }
+            launchMediaView(uri, resolveHistoryMime(entity))
+        }
+    }
+
+    private fun shareHistoryMediaSafely(entity: HistoryEntity) {
+        val uri = entity.contentUri
+        viewModel.checkMediaExists(uri, entity.filePath) { exists ->
+            if (!exists || uri.isNullOrBlank()) {
+                viewModel.showSnackbar("file_missing")
+                return@checkMediaExists
+            }
+            launchMediaShare(uri, resolveHistoryMime(entity))
+        }
+    }
+
+    private fun openRawMediaSafely(uriOrPath: String, mime: String, mediaType: String) {
+        val contentUri = uriOrPath.takeIf { it.startsWith("content://") }
+        val filePath = uriOrPath.takeUnless { it.startsWith("content://") }
+        viewModel.checkMediaExists(contentUri, filePath) { exists ->
+            if (!exists || contentUri == null) {
+                viewModel.showSnackbar("file_missing")
+                return@checkMediaExists
+            }
+            val effectiveMime = mime.ifBlank {
+                when (mediaType) {
+                    DownloadOrchestrator.MEDIA_TYPE_IMAGE -> "image/*"
+                    DownloadOrchestrator.MEDIA_TYPE_AUDIO -> "audio/*"
+                    else -> "video/*"
+                }
+            }
+            launchMediaView(contentUri, effectiveMime)
+        }
+    }
+
+    private fun shareRawMediaSafely(uriOrPath: String, mime: String) {
+        val contentUri = uriOrPath.takeIf { it.startsWith("content://") }
+        val filePath = uriOrPath.takeUnless { it.startsWith("content://") }
+        viewModel.checkMediaExists(contentUri, filePath) { exists ->
+            if (!exists || contentUri == null) {
+                viewModel.showSnackbar("file_missing")
+                return@checkMediaExists
+            }
+            launchMediaShare(contentUri, mime.ifBlank { "*/*" })
+        }
+    }
+
+    private fun launchMediaView(contentUri: String, mime: String) {
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(uriStr), mime)
+            setDataAndType(Uri.parse(contentUri), mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val title = if (mime.startsWith("image/")) getString(R.string.action_view_media) else getString(R.string.action_play)
-        runCatching { startActivity(Intent.createChooser(intent, title)) }
+        val launched = runCatching { startActivity(Intent.createChooser(intent, title)); true }.getOrDefault(false)
+        if (!launched) viewModel.showSnackbar("file_missing")
     }
 
-    private fun shareHistoryVideo(entity: HistoryEntity) {
-        val uriStr = entity.contentUri ?: return
-        val mime = resolveHistoryMime(entity)
+    private fun launchMediaShare(contentUri: String, mime: String) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
-            putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
+            putExtra(Intent.EXTRA_STREAM, Uri.parse(contentUri))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        runCatching { startActivity(Intent.createChooser(intent, getString(R.string.action_share))) }
+        val launched = runCatching { startActivity(Intent.createChooser(intent, getString(R.string.action_share))); true }.getOrDefault(false)
+        if (!launched) viewModel.showSnackbar("file_missing")
+    }
+
+    private fun openOriginalUrl(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) return
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
+        runCatching { startActivity(intent) }
+    }
+
+    private fun copyDiagnosticsToClipboard(report: String) {
+        val sanitized = DiagnosticsSanitizer.sanitize(report)
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("YuaDL Diagnostics", sanitized))
+        viewModel.showSnackbar("diagnostics_copied")
+    }
+
+    private fun exportDiagnosticsFile(suggestedName: String, report: String) {
+        pendingDiagnosticsText = DiagnosticsSanitizer.sanitize(report)
+        val safeName = suggestedName.ifBlank { "yuadl_diagnostics.txt" }
+        exportDiagnosticsLauncher.launch(safeName)
     }
 }
 
@@ -220,8 +317,13 @@ private fun YuaMainApp(
     onPickSafDirectory: () -> Unit,
     onLaunchPlatformLogin: (Platform) -> Unit,
     onApplyLanguage: (AppLanguage) -> Unit,
-    onPlayVideo: (HistoryEntity) -> Unit,
-    onShareVideo: (HistoryEntity) -> Unit
+    onOpenHistoryMedia: (HistoryEntity) -> Unit,
+    onShareHistoryMedia: (HistoryEntity) -> Unit,
+    onOpenRawMedia: (String, String, String) -> Unit,
+    onShareRawMedia: (String, String, String) -> Unit,
+    onOpenOriginalUrl: (String) -> Unit,
+    onCopyDiagnostics: (String) -> Unit,
+    onExportDiagnostics: (String, String) -> Unit
 ) {
     var currentTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
@@ -231,6 +333,8 @@ private fun YuaMainApp(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val accountStatus by viewModel.accountStatus.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val encoderCapabilities by viewModel.encoderCapabilities.collectAsStateWithLifecycle()
+    val stagingCacheBytes by viewModel.stagingCacheBytes.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val enqueuedMsg = stringResource(R.string.home_enqueued_snackbar)
@@ -244,6 +348,23 @@ private fun YuaMainApp(
     val photoBatchPattern = stringResource(R.string.photo_batch_enqueued, 0)
     val photoBatchDupMsg = stringResource(R.string.photo_batch_all_duplicate)
     val slideshowEnqueuedMsg = stringResource(R.string.slideshow_enqueued)
+    val copyCopiedMsg = stringResource(R.string.copy_copied_snackbar)
+    val diagCopiedMsg = stringResource(R.string.snackbar_diagnostics_copied)
+    val diagExportedMsg = stringResource(R.string.snackbar_diagnostics_exported)
+    val diagExportFailedMsg = stringResource(R.string.snackbar_diagnostics_export_failed)
+    val fileMissingMsg = stringResource(R.string.snackbar_file_missing)
+    val legacyReparseMsg = stringResource(R.string.snackbar_legacy_reparse_required)
+    val clearedFailedPattern = stringResource(R.string.snackbar_cleared_failed, 0)
+    val deletedTasksPattern = stringResource(R.string.snackbar_deleted_tasks, 0)
+    val stagingClearedPattern = stringResource(R.string.snackbar_staging_cleared, "%s")
+    val histDeletedRecPattern = stringResource(R.string.snackbar_history_deleted_records, 0)
+    val histDeletedWithFilesPattern = stringResource(R.string.snackbar_history_deleted_with_files, 0, 1)
+    val histDeletedSharedPattern = stringResource(R.string.snackbar_history_deleted_shared_kept, 0, 1, 2)
+
+    val reparseAndSwitchToHome: (String) -> Unit = { url ->
+        currentTab = AppTab.HOME
+        viewModel.reparseFromUrl(url)
+    }
 
     LaunchedEffect(homeState.snackbarMessage) {
         val msg = homeState.snackbarMessage ?: return@LaunchedEffect
@@ -258,6 +379,32 @@ private fun YuaMainApp(
             msg == "audio_url_copied" -> audioUrlCopiedMsg
             msg == "photo_url_copied" -> photoUrlCopiedMsg
             msg == "direct_url_blocked" -> directUrlBlockedMsg
+            msg == "copy_copied" -> copyCopiedMsg
+            msg == "diagnostics_copied" -> diagCopiedMsg
+            msg == "diagnostics_exported" -> diagExportedMsg
+            msg == "diagnostics_export_failed" -> diagExportFailedMsg
+            msg == "file_missing" -> fileMissingMsg
+            msg == "legacy_reparse_required" -> legacyReparseMsg
+            msg.startsWith("cleared_failed:") -> clearedFailedPattern.replace("0", msg.removePrefix("cleared_failed:"))
+            msg.startsWith("deleted_tasks:") -> deletedTasksPattern.replace("0", msg.removePrefix("deleted_tasks:"))
+            msg.startsWith("staging_cleared:") -> {
+                val bytes = msg.removePrefix("staging_cleared:").toLongOrNull() ?: 0L
+                stagingClearedPattern.replace("%s", UiFormatters.formatFileSize(bytes, "0 B"))
+            }
+            msg.startsWith("history_deleted_records:") -> histDeletedRecPattern.replace("0", msg.removePrefix("history_deleted_records:"))
+            msg.startsWith("history_deleted_with_files:") -> {
+                val parts = msg.removePrefix("history_deleted_with_files:").split(":")
+                histDeletedWithFilesPattern
+                    .replace("0", parts.getOrNull(0) ?: "0")
+                    .replace("1", parts.getOrNull(1) ?: "0")
+            }
+            msg.startsWith("history_deleted_shared_kept:") -> {
+                val parts = msg.removePrefix("history_deleted_shared_kept:").split(":")
+                histDeletedSharedPattern
+                    .replace("0", parts.getOrNull(0) ?: "0")
+                    .replace("1", parts.getOrNull(1) ?: "0")
+                    .replace("2", parts.getOrNull(2) ?: "0")
+            }
             msg.startsWith("cover_saved:") -> coverSavedPattern.replace("%s", msg.removePrefix("cover_saved:"))
             msg.startsWith("cover_failed:") -> coverFailedPattern.replace("%s", msg.removePrefix("cover_failed:"))
             else -> msg
@@ -297,11 +444,12 @@ private fun YuaMainApp(
                     AppTab.entries.forEach { tab ->
                         NavigationBarItem(
                             selected = currentTab == tab,
-                            onClick = { currentTab = tab },
+                            onClick = {
+                                currentTab = tab
+                                if (tab == AppTab.SETTINGS) viewModel.refreshStagingCacheSize()
+                            },
                             label = { Text(stringResource(tab.labelRes)) },
-                            icon = {
-                                TabIconWithBadge(tab, activeDownloadCount)
-                            }
+                            icon = { TabIconWithBadge(tab, activeDownloadCount) }
                         )
                     }
                 }
@@ -318,7 +466,10 @@ private fun YuaMainApp(
                     AppTab.entries.forEach { tab ->
                         NavigationRailItem(
                             selected = currentTab == tab,
-                            onClick = { currentTab = tab },
+                            onClick = {
+                                currentTab = tab
+                                if (tab == AppTab.SETTINGS) viewModel.refreshStagingCacheSize()
+                            },
                             label = { Text(stringResource(tab.labelRes)) },
                             icon = { TabIconWithBadge(tab, activeDownloadCount) }
                         )
@@ -330,6 +481,7 @@ private fun YuaMainApp(
                     AppTab.HOME -> HomeScreen(
                         state = homeState,
                         selectionStrategy = settings.selectionStrategy,
+                        encoderCapabilities = encoderCapabilities,
                         isExpandedScreen = isExpanded || useNavRail,
                         onInputChange = viewModel::updateInputText,
                         onParseClick = viewModel::parseInput,
@@ -339,6 +491,7 @@ private fun YuaMainApp(
                         onDownloadItem = { item, fmt -> viewModel.downloadItem(item, fmt) },
                         onDownloadCover = viewModel::downloadCover,
                         onDirectUrlCopied = { safe, kind -> viewModel.showDirectUrlSnackbar(safe, kind) },
+                        onCopyFullCaption = { viewModel.showSnackbar("copy_copied") },
                         onDownloadAll = viewModel::downloadAllParsedItems,
                         onTogglePhotoSelect = viewModel::togglePhotoSelection,
                         onSelectAllPhotos = viewModel::selectAllPhotos,
@@ -358,24 +511,39 @@ private fun YuaMainApp(
                         tasks = downloadTasks,
                         onPause = viewModel::pauseDownload,
                         onResume = viewModel::resumeDownload,
-                        onRetry = viewModel::retryDownload,
+                        onRetry = { id -> viewModel.retryDownload(id, onNeedsReparse = reparseAndSwitchToHome) },
                         onCancel = viewModel::cancelDownload,
                         onCancelBatch = viewModel::cancelBatch,
                         onRetryFailedBatch = viewModel::retryFailedBatch,
-                        onClearFinished = viewModel::clearFinishedDownloads
+                        onClearFinished = viewModel::clearFinishedDownloads,
+                        onClearFailed = viewModel::clearFailedDownloads,
+                        onDeleteTasks = viewModel::deleteDownloadTasks,
+                        onOpenMedia = onOpenRawMedia,
+                        onShareMedia = onShareRawMedia,
+                        onOpenOriginalUrl = onOpenOriginalUrl,
+                        onReparseAndDownload = reparseAndSwitchToHome,
+                        onCopyTextFeedback = { viewModel.showSnackbar("copy_copied") },
+                        onCopyDiagnostics = onCopyDiagnostics,
+                        onExportDiagnostics = onExportDiagnostics
                     )
                     AppTab.HISTORY -> HistoryScreen(
                         query = historyQuery,
                         items = historyItems,
                         onQueryChange = viewModel::updateHistoryQuery,
-                        onPlay = onPlayVideo,
-                        onShare = onShareVideo,
-                        onDelete = viewModel::deleteHistory
+                        onPlay = onOpenHistoryMedia,
+                        onShare = onShareHistoryMedia,
+                        onOpenOriginalUrl = onOpenOriginalUrl,
+                        onReparseAndDownload = reparseAndSwitchToHome,
+                        onDeleteItems = viewModel::deleteHistoryItems,
+                        onCopyTextFeedback = { viewModel.showSnackbar("copy_copied") },
+                        onCopyDiagnostics = onCopyDiagnostics,
+                        onExportDiagnostics = onExportDiagnostics
                     )
                     AppTab.SETTINGS -> SettingsScreen(
                         settings = settings,
                         accountStatus = accountStatus,
                         updateState = updateState,
+                        stagingCacheBytes = stagingCacheBytes,
                         onSelectionStrategyChange = viewModel::setSelectionStrategy,
                         onQualityChange = viewModel::setQualityPreference,
                         onCodecChange = viewModel::setCodecPreference,
@@ -384,6 +552,7 @@ private fun YuaMainApp(
                         onFilenameTemplateChange = viewModel::setFilenameTemplate,
                         onConcurrentChange = viewModel::setMaxConcurrent,
                         onWifiOnlyChange = viewModel::setWifiOnly,
+                        onClearStagingCache = viewModel::clearStagingCache,
                         onSignInPlatform = onLaunchPlatformLogin,
                         onSignOutPlatform = viewModel::signOutPlatform,
                         onLanguageChange = onApplyLanguage,

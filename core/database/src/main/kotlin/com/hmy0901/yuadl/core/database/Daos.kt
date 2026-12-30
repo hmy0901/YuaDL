@@ -20,6 +20,15 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks WHERE taskId = :taskId LIMIT 1")
     suspend fun getById(taskId: String): DownloadTaskEntity?
 
+    @Query("SELECT * FROM download_tasks WHERE taskId IN (:taskIds)")
+    suspend fun getByIds(taskIds: List<String>): List<DownloadTaskEntity>
+
+    @Query("SELECT * FROM download_tasks WHERE status = 'FAILED'")
+    suspend fun getFailedTasks(): List<DownloadTaskEntity>
+
+    @Query("SELECT * FROM download_tasks")
+    suspend fun getAllSnapshot(): List<DownloadTaskEntity>
+
     @Query("SELECT * FROM download_tasks WHERE platform = :platform AND itemId = :itemId AND formatId = :formatId AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED') LIMIT 1")
     suspend fun findActiveDuplicate(platform: String, itemId: String, formatId: String): DownloadTaskEntity?
 
@@ -47,8 +56,30 @@ interface DownloadTaskDao {
         updatedAt: Long
     )
 
+    @Query("UPDATE download_tasks SET status = :status, errorMessage = :errorMessage, errorStage = :errorStage, diagnosticReport = :diagnosticReport, recoverableVideoTempPath = :recVideo, recoverableAudioTempPath = :recAudio, stagingDirPath = :stagingDirPath, updatedAtEpochMs = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateFailureWithDiagnostics(
+        taskId: String,
+        status: String,
+        errorMessage: String?,
+        errorStage: String?,
+        diagnosticReport: String?,
+        recVideo: String?,
+        recAudio: String?,
+        stagingDirPath: String?,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE download_tasks SET description = :description WHERE platform = :platform AND itemId = :itemId AND (description = '' OR description IS NULL)")
+    suspend fun backfillDescription(platform: String, itemId: String, description: String)
+
     @Query("DELETE FROM download_tasks WHERE taskId = :taskId")
     suspend fun deleteById(taskId: String)
+
+    @Query("DELETE FROM download_tasks WHERE taskId IN (:taskIds)")
+    suspend fun deleteByIds(taskIds: List<String>)
+
+    @Query("DELETE FROM download_tasks WHERE status = 'FAILED'")
+    suspend fun deleteFailed()
 
     @Query("DELETE FROM download_tasks WHERE status IN ('COMPLETED', 'CANCELLED')")
     suspend fun clearFinished()
@@ -59,7 +90,7 @@ interface HistoryDao {
     @Query("SELECT * FROM download_history ORDER BY completedAtEpochMs DESC")
     fun observeAll(): Flow<List<HistoryEntity>>
 
-    @Query("SELECT * FROM download_history WHERE title LIKE '%' || :query || '%' OR authorName LIKE '%' || :query || '%' OR sourceUrl LIKE '%' || :query || '%' ORDER BY completedAtEpochMs DESC")
+    @Query("SELECT * FROM download_history WHERE title LIKE '%' || :query || '%' OR description LIKE '%' || :query || '%' OR authorName LIKE '%' || :query || '%' OR sourceUrl LIKE '%' || :query || '%' ORDER BY completedAtEpochMs DESC")
     fun search(query: String): Flow<List<HistoryEntity>>
 
     @Query("SELECT * FROM download_history WHERE platform = :platform AND itemId = :itemId LIMIT 1")
@@ -71,11 +102,26 @@ interface HistoryDao {
     @Query("SELECT * FROM download_history WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): HistoryEntity?
 
+    @Query("SELECT * FROM download_history WHERE id IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<HistoryEntity>
+
+    @Query("SELECT COUNT(*) FROM download_history WHERE contentUri = :contentUri")
+    suspend fun countByContentUri(contentUri: String): Int
+
+    @Query("SELECT COUNT(*) FROM download_history WHERE filePath = :filePath")
+    suspend fun countByFilePath(filePath: String): Int
+
+    @Query("UPDATE download_history SET description = :description WHERE platform = :platform AND itemId = :itemId AND (description = '' OR description IS NULL)")
+    suspend fun backfillDescription(platform: String, itemId: String, description: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: HistoryEntity)
 
     @Query("DELETE FROM download_history WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM download_history WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
 
     @Query("DELETE FROM download_history")
     suspend fun clearAll()

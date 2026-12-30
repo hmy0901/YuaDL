@@ -1,7 +1,7 @@
-# YuaDL Quality Benchmark Report (`v0.1.0-beta.5`)
+# YuaDL Quality Benchmark Report (`v0.1.0-beta.6`)
 
 **Date**: 2026-12-31  
-**Version Tested**: `v0.1.0-beta.5` (`versionCode = 10005`, building on verified `v0.1.0-beta.2`–`beta.4` baselines)  
+**Version Tested**: `v0.1.0-beta.6` (`versionCode = 10006`, building on verified `v0.1.0-beta.2`–`beta.5` baselines)  
 **Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), YuaDL `MediaInspector` (`Mp4HeaderParser` & `ImageHeaderParser`)
 
 ---
@@ -90,7 +90,10 @@
 | **Photo #44** | `images[].url_list` (No WM) | `1598×1002` | `1598×1002` | JPEG | `290,012 B` | **Pass (0 err)** | `c5b88f7162de2a59` |
 | **Background Audio** | `video.play_addr.uri` (`audio/mp4`) | `57s` | `57.00s` · `44.1 kHz` · `2ch` · `128 kbps` | AAC (M4A) | `923,517 B` | **Pass (0 err)** | `8cec577b0c93351e` |
 
-- **Host-Side Slideshow Plan Verification (Host `FFmpeg` `libopenh264` + AAC copy — NOT on-device `MediaCodec`)**: Verified `SlideshowPlanCalculator` geometry (`1616×1080`, 15fps, zero-crop letterbox across mixed aspect ratios, 5 photos × 2.0s = `10.01s`, AAC stream-copy sync, `1,099,259 B`, 0 decode errors, SHA-256 `eaad919034ac9cf6`). On-device Android `MediaCodec` execution remains **Pending Real Device**.
+- **Beta.6 Full 58-Photo + 57.0s M4A Live Download & Host FFmpeg Verification (`7725127792552019593`)**:
+  - Downloaded and `FFprobe`-verified **all 58/58 photos** (`52` JPEG + `6` WebP via mirror failover, `26,295,776 B` / `25.08 MiB`, `28` distinct resolutions from `1598×1002` up to `3238×2160` & `3240×2160` on the first 5 `~q80` originals) + full `57.0s` M4A AAC audio (`923,517 B`, SHA-256 `8cec577b0c93351e`).
+  - Verified the full 58-photo `ORIGINAL_MAX` planner geometry (`median_ratio = 1.5745`, 16-aligned canvas **`3232×2048`**, zero cropping, no meaningless upscaling) via **Host FFmpeg (`libopenh264` SDR BT.709 30fps + lossless AAC stream-copy looped to `116.01s`)**: output `45,500,013 B` (`43.39 MiB`), `3232×2048`, `30/1 fps`, `bt709`, video `3,003 kbps`, audio `aac 44.1 kHz 2ch 128 kbps`, `116.007s` video & audio duration parity, **0 FFmpeg decode errors** (SHA-256 `2d17d41ebe315bc7`).
+  - **Honesty Disclaimer**: Host FFmpeg verification validates asset integrity, ordering, aspect-ratio letterboxing, and AAC loop timing ONLY — it **does NOT substitute** for real Android `MediaCodec` hardware encoding on Samsung Galaxy S25 Ultra / Tab S9, which remains **BLOCKED / Pending Real Device**.
 
 ### 5.2 Weibo Multi-Photo (`Ryk8t5vwg`) & Mixed Photo+Video (`RxVVSwSvG`) Verification
 - **Empirical Finding**: Weibo's JSON `"original"` field is capped at `/orj1080/` (`1080px`), `"mw2000"` at `2000px`, while **`"largest"` (`/large/`) serves the true full-resolution original upload** (even when its JSON width/height hint is capped at `2048px`) and preserves animated `.gif` verbatim (`RyiCHklim`).
@@ -107,6 +110,6 @@
 
 ## 6. Pending Benchmarks (Not Yet Verified)
 
-1. **On-Device Android `MediaCodec` Local Slideshow Synthesis**: Real hardware encoder verification on Galaxy S25 Ultra / Tab S9 is **Pending Real Device**.
+1. **On-Device Android `MediaCodec` + EGL Surface Local Slideshow Synthesis (`v0.1.0-beta.6` P0 Acceptance)**: Real hardware HEVC/H.264 encoder verification across all 58 photos on **Samsung Galaxy S25 Ultra / Galaxy Tab S9** is **BLOCKED / Pending Real Device** (host lacks ADB device and `/dev/kvm` user ACL for Android 15 emulator).
 2. **HiViTool Same-Video Comparison (`@en王翊恩` 845 MB `超高清HD.mp4`)**: Pending user-supplied share URL and HiViTool output file.
 3. **Authenticated Douyin & Weibo Account-Gated Streams**: Live testing with user-owned signed-in sessions is pending real-device acceptance.

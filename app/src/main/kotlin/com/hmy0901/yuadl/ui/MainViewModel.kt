@@ -30,7 +30,9 @@ import com.hmy0901.yuadl.core.selector.MediaFormatSelector
 import com.hmy0901.yuadl.core.updater.ReleaseUpdateInfo
 import com.hmy0901.yuadl.core.updater.UpdateCheckResult
 import com.hmy0901.yuadl.core.updater.UpdateDownloadResult
+import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
 import com.hmy0901.yuadl.service.EnqueueOutcome
+import com.hmy0901.yuadl.service.RetryOutcome
 import com.hmy0901.yuadl.settings.AppLanguage
 import com.hmy0901.yuadl.settings.AppSettings
 import com.hmy0901.yuadl.settings.ThemeMode
@@ -111,6 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty()) all
         else all.filter {
             it.title.contains(trimmed, ignoreCase = true) ||
+                it.description.contains(trimmed, ignoreCase = true) ||
                 it.authorName.contains(trimmed, ignoreCase = true) ||
                 it.sourceUrl.contains(trimmed, ignoreCase = true)
         }
@@ -125,8 +128,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
+    private val _encoderCapabilities = MutableStateFlow<DeviceEncoderCapabilities?>(null)
+    val encoderCapabilities: StateFlow<DeviceEncoderCapabilities?> = _encoderCapabilities.asStateFlow()
+
+    private val _stagingCacheBytes = MutableStateFlow(0L)
+    val stagingCacheBytes: StateFlow<Long> = _stagingCacheBytes.asStateFlow()
+
     init {
         refreshAccountStatus()
+        refreshStagingCacheSize()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { container.downloadOrchestrator.queryDeviceEncoderCapabilities() }
+                .onSuccess { _encoderCapabilities.value = it }
+        }
         viewModelScope.launch {
             val currentSettings = container.settingsRepository.settingsFlow.first()
             val now = System.currentTimeMillis()
@@ -150,6 +164,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consumeSnackbar() {
         _homeState.value = _homeState.value.copy(snackbarMessage = null)
+    }
+
+    fun showSnackbar(messageKey: String) {
+        _homeState.value = _homeState.value.copy(snackbarMessage = messageKey)
+    }
+
+    fun reparseFromUrl(url: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        _homeState.value = _homeState.value.copy(inputText = clean)
+        parseInput()
     }
 
     fun dismissDuplicatePrompt() {
@@ -328,6 +353,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ranked.firstOrNull()?.let { best ->
                                 selectedMap[itemKey(updatedItem)] = best.id
                             }
+                            if (item.description.isNotBlank()) {
+                                container.downloadOrchestrator.backfillCopyForParsedItem(
+                                    platform = item.platform.name,
+                                    itemId = item.id,
+                                    fullDescription = item.description
+                                )
+                            }
                         }
                     }
                     is ExtractionResult.Failure -> {
@@ -485,12 +517,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Download controls
     fun pauseDownload(taskId: String) = container.downloadOrchestrator.pauseTask(taskId)
     fun resumeDownload(taskId: String) = container.downloadOrchestrator.resumeTask(taskId)
-    fun retryDownload(taskId: String) = container.downloadOrchestrator.retryTask(taskId)
+    fun retryDownload(taskId: String, onNeedsReparse: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            when (val outcome = container.downloadOrchestrator.retryTaskSafely(taskId)) {
+                is RetryOutcome.RequiresReparse -> {
+                    _homeState.value = _homeState.value.copy(snackbarMessage = "legacy_reparse_required")
+                    onNeedsReparse?.invoke(outcome.url)
+                }
+                else -> Unit
+            }
+        }
+    }
     fun cancelDownload(taskId: String) = container.downloadOrchestrator.cancelTask(taskId)
     fun cancelBatch(batchId: String) = container.downloadOrchestrator.cancelBatch(batchId)
     fun retryFailedBatch(batchId: String) = container.downloadOrchestrator.retryFailedInBatch(batchId)
     fun clearFinishedDownloads() {
-        viewModelScope.launch { container.downloadOrchestrator.clearCompletedTasks() }
+        viewModelScope.launch {
+            container.downloadOrchestrator.clearCompletedTasks()
+            refreshStagingCacheSize()
+        }
+    }
+    fun clearFailedDownloads() {
+        viewModelScope.launch {
+            val count = container.downloadOrchestrator.clearFailedTasks()
+            refreshStagingCacheSize()
+            if (count > 0) {
+                _homeState.value = _homeState.value.copy(snackbarMessage = "cleared_failed:$count")
+            }
+        }
+    }
+    fun deleteDownloadTasks(taskIds: List<String>) {
+        if (taskIds.isEmpty()) return
+        viewModelScope.launch {
+            container.downloadOrchestrator.deleteTasks(taskIds)
+            refreshStagingCacheSize()
+            _homeState.value = _homeState.value.copy(snackbarMessage = "deleted_tasks:${taskIds.size}")
+        }
+    }
+
+    // Staging cache management (internal staging ONLY; never touches exported media!)
+    fun refreshStagingCacheSize() {
+        viewModelScope.launch {
+            _stagingCacheBytes.value = container.downloadOrchestrator.getStagingCacheSizeBytes()
+        }
+    }
+
+    fun clearStagingCache() {
+        viewModelScope.launch {
+            val freed = container.downloadOrchestrator.cleanupStagingCache()
+            _stagingCacheBytes.value = container.downloadOrchestrator.getStagingCacheSizeBytes()
+            _homeState.value = _homeState.value.copy(snackbarMessage = "staging_cleared:$freed")
+        }
+    }
+
+    fun checkMediaExists(contentUri: String?, filePath: String?, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val exists = container.downloadOrchestrator.existsExportedMedia(contentUri, filePath)
+            onResult(exists)
+        }
     }
 
     // History controls
@@ -499,7 +583,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteHistory(id: String, alsoDeleteFile: Boolean) {
-        viewModelScope.launch { container.downloadOrchestrator.deleteHistoryItem(id, alsoDeleteFile) }
+        deleteHistoryItems(listOf(id), alsoDeleteFile)
+    }
+
+    fun deleteHistoryItems(ids: List<String>, alsoDeleteFiles: Boolean) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val report = container.downloadOrchestrator.deleteHistoryItems(ids, alsoDeleteFiles)
+            val msg = when {
+                !alsoDeleteFiles -> "history_deleted_records:${report.deletedRecords}"
+                report.skippedSharedFiles > 0 -> "history_deleted_shared_kept:${report.deletedRecords}:${report.deletedFiles}:${report.skippedSharedFiles}"
+                else -> "history_deleted_with_files:${report.deletedRecords}:${report.deletedFiles}"
+            }
+            _homeState.value = _homeState.value.copy(snackbarMessage = msg)
+        }
     }
 
     // Settings controls

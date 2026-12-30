@@ -49,7 +49,18 @@ data class DownloadTaskEntity(
     val batchIndex: Int? = null,
     val batchTotal: Int? = null,
     val mimeType: String? = null,
-    val composerPayloadJson: String? = null
+    val composerPayloadJson: String? = null,
+    @ColumnInfo(defaultValue = "''") val description: String = "",
+    val errorStage: String? = null,
+    val diagnosticReport: String? = null,
+    val stagingDirPath: String? = null,
+    val verifiedWidth: Int? = null,
+    val verifiedHeight: Int? = null,
+    val verifiedFps: Double? = null,
+    val verifiedVideoCodec: String? = null,
+    val verifiedAudioCodec: String? = null,
+    val verifiedBitrateBps: Long? = null,
+    val fallbackNotice: String? = null
 )
 
 @Entity(
@@ -89,5 +100,7 @@ data class HistoryEntity(
     val completedAtEpochMs: Long,
     @ColumnInfo(defaultValue = "'VIDEO'") val mediaType: String = "VIDEO",
     val mimeType: String? = null,
-    @ColumnInfo(defaultValue = "0") val isLocallySynthesized: Boolean = false
+    @ColumnInfo(defaultValue = "0") val isLocallySynthesized: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val description: String = "",
+    val diagnosticReport: String? = null
 )

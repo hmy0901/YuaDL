@@ -306,7 +306,7 @@ class WeiboExtractor(
         val user = status["user"]?.asObjectOrNull()
         val authorName = user?.get("screen_name")?.asStringOrNull().orEmpty()
         val authorId = user?.get("idstr")?.asStringOrNull() ?: user?.get("id")?.asStringOrNull().orEmpty()
-        val textRaw = status["text_raw"]?.asStringOrNull()?.trim().orEmpty()
+        val textRaw = extractFullWeiboText(status, mblogId)
         val canonicalUrl = if (authorId.isNotBlank()) "$weiboBaseUrl/$authorId/$mblogId" else "$weiboBaseUrl/0/$statusId"
 
         val imageHeaders = mapOf(
@@ -475,7 +475,10 @@ class WeiboExtractor(
                 notices += mixedNotice
                 photoNotices += mixedNotice
             }
-            val effectiveText = effectiveStatus["text_raw"]?.asStringOrNull()?.trim().orEmpty().ifBlank { textRaw }
+            val effectiveText = extractFullWeiboText(
+                effectiveStatus,
+                effectiveStatus["mblogid"]?.asStringOrNull() ?: mblogId
+            ).ifBlank { textRaw }
             MediaItem(
                 id = if (videoItem != null) "${statusId}_photos" else statusId,
                 platform = Platform.WEIBO,
@@ -496,6 +499,33 @@ class WeiboExtractor(
         } else null
 
         return listOfNotNull(videoItem, photoItem)
+    }
+
+    /**
+     * Preserves 100% of original Weibo post copy (line breaks, Emoji, Hashtags, original script).
+     * Checks `longText.longTextContent` first; if `isLongText == true` and `text_raw` is truncated,
+     * queries `/ajax/statuses/longtext?id=...` safely without failing extraction if unavailable.
+     */
+    private suspend fun extractFullWeiboText(status: JsonObject, mblogId: String): String {
+        val raw = status["text_raw"]?.asStringOrNull()?.trim().orEmpty()
+        val embeddedLong = status["longText"]?.asObjectOrNull()
+            ?.get("longTextContent")?.asStringOrNull()?.trim().orEmpty()
+        if (embeddedLong.length > raw.length) return embeddedLong
+        val isLongText = status["isLongText"]?.asStringOrNull()?.equals("true", ignoreCase = true) == true
+        if (isLongText && mblogId.isNotBlank() && mblogId != "unknown" &&
+            (raw.endsWith("...") || raw.endsWith("…") || raw.contains("展开全文") || raw.contains("展開全文"))
+        ) {
+            val longResp = runCatching {
+                fetchWeiboJson(
+                    url = "$weiboBaseUrl/ajax/statuses/longtext?id=$mblogId",
+                    referer = "$weiboBaseUrl/"
+                )
+            }.getOrNull()
+            val fullLong = longResp?.get("data")?.asObjectOrNull()
+                ?.get("longTextContent")?.asStringOrNull()?.trim().orEmpty()
+            if (fullLong.length > raw.length) return fullLong
+        }
+        return raw
     }
 
     internal fun extractPhotosFromStatus(status: JsonObject, headers: Map<String, String>): List<PhotoAsset> {

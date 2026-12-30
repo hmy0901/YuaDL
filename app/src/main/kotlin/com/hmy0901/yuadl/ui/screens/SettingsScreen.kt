@@ -50,6 +50,7 @@ import com.hmy0901.yuadl.settings.StorageLocationMode
 import com.hmy0901.yuadl.settings.ThemeMode
 import com.hmy0901.yuadl.ui.AccountStatusState
 import com.hmy0901.yuadl.ui.UpdateUiState
+import com.hmy0901.yuadl.ui.components.UiFormatters
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -58,6 +59,7 @@ fun SettingsScreen(
     settings: AppSettings,
     accountStatus: AccountStatusState,
     updateState: UpdateUiState,
+    stagingCacheBytes: Long,
     onSelectionStrategyChange: (SelectionStrategy) -> Unit,
     onQualityChange: (QualityPreference) -> Unit,
     onCodecChange: (CodecPreference) -> Unit,
@@ -66,6 +68,7 @@ fun SettingsScreen(
     onFilenameTemplateChange: (String) -> Unit,
     onConcurrentChange: (Int) -> Unit,
     onWifiOnlyChange: (Boolean) -> Unit,
+    onClearStagingCache: () -> Unit,
     onSignInPlatform: (Platform) -> Unit,
     onSignOutPlatform: (Platform) -> Unit,
     onLanguageChange: (AppLanguage) -> Unit,
@@ -83,6 +86,7 @@ fun SettingsScreen(
     var showPatDialog by remember { mutableStateOf(false) }
     var patDraft by remember { mutableStateOf("") }
     var showAdvancedUpdates by remember { mutableStateOf(false) }
+    var showClearStagingDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -208,6 +212,22 @@ fun SettingsScreen(
                 ) {
                     Text(stringResource(R.string.settings_wifi_only), style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = settings.wifiOnlyDownloads, onCheckedChange = onWifiOnlyChange)
+                }
+                HorizontalDivider()
+                Text(stringResource(R.string.settings_staging_cache_title), style = MaterialTheme.typography.labelLarge)
+                Text(
+                    text = stringResource(
+                        R.string.settings_staging_cache_desc,
+                        UiFormatters.formatFileSize(stagingCacheBytes, "0 B")
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = { showClearStagingDialog = true },
+                    enabled = stagingCacheBytes > 0L
+                ) {
+                    Text(stringResource(R.string.action_clear_staging_cache))
                 }
             }
         }
@@ -371,6 +391,27 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    if (showClearStagingDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearStagingDialog = false },
+            title = { Text(stringResource(R.string.settings_staging_cache_title)) },
+            text = { Text(stringResource(R.string.settings_staging_clear_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onClearStagingCache()
+                    showClearStagingDialog = false
+                }) {
+                    Text(stringResource(R.string.action_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearStagingDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
     }
 
     if (showPatDialog) {

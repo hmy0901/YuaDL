@@ -84,6 +84,7 @@ import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.WatermarkStatus
+import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
 import com.hmy0901.yuadl.ui.HomeUiState
 import com.hmy0901.yuadl.ui.MainViewModel
 import com.hmy0901.yuadl.ui.components.UiFormatters
@@ -93,6 +94,7 @@ import com.hmy0901.yuadl.ui.components.UiFormatters
 fun HomeScreen(
     state: HomeUiState,
     selectionStrategy: SelectionStrategy,
+    encoderCapabilities: DeviceEncoderCapabilities?,
     isExpandedScreen: Boolean,
     onInputChange: (String) -> Unit,
     onParseClick: () -> Unit,
@@ -102,6 +104,7 @@ fun HomeScreen(
     onDownloadItem: (MediaItem, MediaFormat?) -> Unit,
     onDownloadCover: (MediaItem) -> Unit,
     onDirectUrlCopied: (Boolean, String) -> Unit,
+    onCopyFullCaption: () -> Unit,
     onDownloadAll: () -> Unit,
     onTogglePhotoSelect: (MediaItem, String) -> Unit,
     onSelectAllPhotos: (MediaItem) -> Unit,
@@ -189,7 +192,8 @@ fun HomeScreen(
                     onDownloadPhotos = onDownloadPhotos,
                     onDownloadAudio = onDownloadAudio,
                     onCopyAudioUrl = copyAudioUrlSafely,
-                    onOpenSlideshowComposer = { item, photos -> composerState = item to photos }
+                    onOpenSlideshowComposer = { item, photos -> composerState = item to photos },
+                    onCopyFullCaption = onCopyFullCaption
                 )
             }
         }
@@ -241,7 +245,8 @@ fun HomeScreen(
                             onCopyAudioUrl = copyAudioUrlSafely,
                             onOpenPlatformVideoPicker = { pickerItem = item },
                             onDownloadPlatformVideo = { onDownloadItem(item, selectedFmt) },
-                            onOpenSlideshowComposer = { photos -> composerState = item to photos }
+                            onOpenSlideshowComposer = { photos -> composerState = item to photos },
+                            onCopyFullCaption = onCopyFullCaption
                         )
                     } else {
                         MediaItemCard(
@@ -250,7 +255,8 @@ fun HomeScreen(
                             onChooseQuality = { pickerItem = item },
                             onDownloadBest = { onDownloadItem(item, selectedFmt) },
                             onDownloadCover = { onDownloadCover(item) },
-                            onCopyDirectUrl = { selectedFmt?.let(copyDirectUrlSafely) }
+                            onCopyDirectUrl = { selectedFmt?.let(copyDirectUrlSafely) },
+                            onCopyFullCaption = onCopyFullCaption
                         )
                     }
                 }
@@ -303,6 +309,7 @@ fun HomeScreen(
             SlideshowComposerSheetContent(
                 item = latestItem,
                 photos = compPhotos,
+                encoderCapabilities = encoderCapabilities,
                 onStartCompose = { opts ->
                     onComposeSlideshow(latestItem, compPhotos, latestItem.audioTrack, opts)
                     composerState = null
@@ -448,7 +455,8 @@ private fun ResultsPanel(
     onDownloadPhotos: (MediaItem, List<PhotoAsset>) -> Unit,
     onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
     onCopyAudioUrl: (AudioAsset) -> Unit,
-    onOpenSlideshowComposer: (MediaItem, List<PhotoAsset>) -> Unit
+    onOpenSlideshowComposer: (MediaItem, List<PhotoAsset>) -> Unit,
+    onCopyFullCaption: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -483,7 +491,8 @@ private fun ResultsPanel(
                         onCopyAudioUrl = onCopyAudioUrl,
                         onOpenPlatformVideoPicker = { onOpenPicker(item) },
                         onDownloadPlatformVideo = { onDownloadItem(item, selectedFmt) },
-                        onOpenSlideshowComposer = { photos -> onOpenSlideshowComposer(item, photos) }
+                        onOpenSlideshowComposer = { photos -> onOpenSlideshowComposer(item, photos) },
+                        onCopyFullCaption = onCopyFullCaption
                     )
                 } else {
                     MediaItemCard(
@@ -492,7 +501,8 @@ private fun ResultsPanel(
                         onChooseQuality = { onOpenPicker(item) },
                         onDownloadBest = { onDownloadItem(item, selectedFmt) },
                         onDownloadCover = { onDownloadCover(item) },
-                        onCopyDirectUrl = { selectedFmt?.let(onCopyDirectUrl) }
+                        onCopyDirectUrl = { selectedFmt?.let(onCopyDirectUrl) },
+                        onCopyFullCaption = onCopyFullCaption
                     )
                 }
             }
@@ -532,7 +542,8 @@ private fun MediaItemCard(
     onChooseQuality: () -> Unit,
     onDownloadBest: () -> Unit,
     onDownloadCover: () -> Unit,
-    onCopyDirectUrl: () -> Unit
+    onCopyDirectUrl: () -> Unit,
+    onCopyFullCaption: () -> Unit
 ) {
     val context = LocalContext.current
     val unknown = stringResource(R.string.meta_unknown)
@@ -612,6 +623,16 @@ private fun MediaItemCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+
+            // Full original post caption (expand/collapse + native partial SelectionContainer + Copy All)
+            val fullCopy = item.description.ifBlank { item.title }
+            if (fullCopy.isNotBlank()) {
+                ExpandableCopySection(
+                    copyText = fullCopy,
+                    initiallyExpanded = false,
+                    onCopied = onCopyFullCaption
+                )
             }
 
             if (selectedFormat != null) {

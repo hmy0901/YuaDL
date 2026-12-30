@@ -229,6 +229,23 @@ class StorageExporter(private val context: Context) {
         return candidate
     }
 
+    suspend fun existsExportedMedia(contentUri: String?, filePath: String?): Boolean = withContext(Dispatchers.IO) {
+        if (!contentUri.isNullOrBlank()) {
+            val uri = Uri.parse(contentUri)
+            val openOk = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (openOk) return@withContext true
+            val docExists = runCatching { DocumentFile.fromSingleUri(context, uri)?.exists() == true }.getOrDefault(false)
+            if (docExists) return@withContext true
+        }
+        if (!filePath.isNullOrBlank()) {
+            val f = File(filePath)
+            if (f.exists() && f.length() > 0L) return@withContext true
+        }
+        false
+    }
+
     suspend fun deleteExportedMedia(contentUri: String?, filePath: String?): Boolean = withContext(Dispatchers.IO) {
         if (!contentUri.isNullOrBlank()) {
             val uri = Uri.parse(contentUri)

@@ -88,7 +88,8 @@ sealed class ImageDownloadResult {
     data class Completed(
         val outputFile: File,
         val fileSizeBytes: Long,
-        val verifiedImage: ProbedImageMetadata
+        val verifiedImage: ProbedImageMetadata,
+        val usedUrl: String = ""
     ) : ImageDownloadResult()
 
     data class Paused(val tempFile: File, val downloadedBytes: Long, val totalBytes: Long?) : ImageDownloadResult()
@@ -310,7 +311,8 @@ class DownloadEngine(
                     ImageDownloadResult.Completed(
                         outputFile = destinationFile,
                         fileSizeBytes = destinationFile.length(),
-                        verifiedImage = verified.copy(fileSizeBytes = destinationFile.length())
+                        verifiedImage = verified.copy(fileSizeBytes = destinationFile.length()),
+                        usedUrl = streamResult.usedUrl
                     )
                 }
             }
@@ -499,7 +501,7 @@ class DownloadEngine(
     }
 
     private sealed class SingleStreamResult {
-        data class Success(val fileSizeBytes: Long) : SingleStreamResult()
+        data class Success(val fileSizeBytes: Long, val usedUrl: String = "") : SingleStreamResult()
         data class Paused(val downloadedBytes: Long, val totalBytes: Long?) : SingleStreamResult()
         data object Cancelled : SingleStreamResult()
         data class InsufficientStorage(val requiredBytes: Long, val availableBytes: Long) : SingleStreamResult()
@@ -696,7 +698,7 @@ class DownloadEngine(
                 }
 
                 onProgress(DownloadProgress(downloaded, totalBytes ?: downloaded, smoothedSpeed.toLong(), 0L))
-                SingleStreamResult.Success(downloaded)
+                SingleStreamResult.Success(downloaded, url)
             }
         } catch (e: IOException) {
             if (control.isCancelled) SingleStreamResult.Cancelled

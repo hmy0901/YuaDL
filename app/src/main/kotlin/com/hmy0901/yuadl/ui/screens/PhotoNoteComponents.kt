@@ -21,8 +21,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
@@ -43,12 +46,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,9 +82,15 @@ import com.hmy0901.yuadl.core.model.MediaItem
 import com.hmy0901.yuadl.core.model.MusicLengthPolicy
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
+import com.hmy0901.yuadl.core.model.SlideshowBitrateMode
+import com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
+import com.hmy0901.yuadl.core.model.SlideshowResolutionPreset
+import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
 import com.hmy0901.yuadl.core.model.ValueSource
+import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
 import com.hmy0901.yuadl.ui.components.UiFormatters
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -97,7 +108,8 @@ internal fun PhotoNoteCard(
     onCopyAudioUrl: (AudioAsset) -> Unit,
     onOpenPlatformVideoPicker: () -> Unit,
     onDownloadPlatformVideo: () -> Unit,
-    onOpenSlideshowComposer: (List<PhotoAsset>) -> Unit
+    onOpenSlideshowComposer: (List<PhotoAsset>) -> Unit,
+    onCopyFullCaption: () -> Unit
 ) {
     val context = LocalContext.current
     val unknown = stringResource(R.string.meta_unknown)
@@ -165,6 +177,16 @@ internal fun PhotoNoteCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            // Complete original copy (expandable, SelectionContainer partial select, one-tap Copy All)
+            val fullCopy = item.description.ifBlank { item.title }
+            if (fullCopy.isNotBlank()) {
+                ExpandableCopySection(
+                    copyText = fullCopy,
+                    initiallyExpanded = false,
+                    onCopied = onCopyFullCaption
+                )
+            }
 
             // Selection toolbar
             Row(
@@ -644,10 +666,20 @@ internal fun PhotoLightboxDialog(
 internal fun SlideshowComposerSheetContent(
     item: MediaItem,
     photos: List<PhotoAsset>,
+    encoderCapabilities: DeviceEncoderCapabilities?,
     onStartCompose: (SlideshowComposeOptions) -> Unit,
     onDismiss: () -> Unit
 ) {
     val unknown = stringResource(R.string.meta_unknown)
+    val hevcAvailable = encoderCapabilities?.supportsHevc ?: true
+    var resolutionPreset by remember { mutableStateOf(SlideshowResolutionPreset.ORIGINAL_MAX) }
+    var orientation by remember { mutableStateOf(SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) }
+    var videoCodec by remember(hevcAvailable) {
+        mutableStateOf(if (hevcAvailable) SlideshowVideoCodecPreference.HEVC else SlideshowVideoCodecPreference.H264)
+    }
+    var fps by remember { mutableIntStateOf(30) }
+    var bitrateMode by remember { mutableStateOf(SlideshowBitrateMode.AUTO_HIGH) }
+    var manualMbps by remember { mutableIntStateOf(24) }
     var secondsPerPhoto by remember { mutableDoubleStateOf(3.0) }
     val hasMusic = item.audioTrack != null
     var musicPolicy by remember(hasMusic) {
@@ -656,18 +688,43 @@ internal fun SlideshowComposerSheetContent(
         )
     }
 
-    val previewPlan = remember(photos, secondsPerPhoto, musicPolicy, item.audioTrack?.durationMs) {
+    val activeConstraint = remember(encoderCapabilities, videoCodec) {
+        encoderCapabilities?.pickFor(videoCodec)
+    }
+    val maxSliderMbps = remember(activeConstraint) {
+        val hwMax = ((activeConstraint?.maxBitrateBps ?: 100_000_000) / 1_000_000).coerceIn(10, 100)
+        hwMax
+    }
+
+    val currentOptions = remember(
+        resolutionPreset, orientation, videoCodec, fps, bitrateMode, manualMbps, secondsPerPhoto, musicPolicy
+    ) {
+        SlideshowComposeOptions(
+            secondsPerPhoto = secondsPerPhoto,
+            fps = fps,
+            musicPolicy = musicPolicy,
+            resolutionPreset = resolutionPreset,
+            canvasOrientation = orientation,
+            videoCodec = videoCodec,
+            bitrateMode = bitrateMode,
+            manualBitrateMbps = manualMbps.coerceIn(5, maxSliderMbps)
+        )
+    }
+
+    val previewPlan = remember(photos, currentOptions, item.audioTrack?.durationMs, activeConstraint) {
         val dims = photos.map { PhotoDimension(it.effectiveWidth ?: 1080, it.effectiveHeight ?: 1440) }
         SlideshowPlanCalculator.buildPlan(
             photoDimensions = dims,
-            options = SlideshowComposeOptions(secondsPerPhoto = secondsPerPhoto, musicPolicy = musicPolicy),
-            audioDurationMs = item.audioTrack?.durationMs
+            options = currentOptions,
+            audioDurationMs = item.audioTrack?.durationMs,
+            encoderConstraint = activeConstraint
         )
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -687,10 +744,17 @@ internal fun SlideshowComposerSheetContent(
                 verticalAlignment = Alignment.Top
             ) {
                 Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(
-                    text = stringResource(R.string.slideshow_disclaimer),
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = stringResource(R.string.slideshow_disclaimer),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = stringResource(R.string.slideshow_honest_note),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
         Text(
@@ -699,6 +763,101 @@ internal fun SlideshowComposerSheetContent(
             fontWeight = FontWeight.Medium
         )
 
+        // 1. Output Resolution Preset
+        Text(stringResource(R.string.slideshow_resolution_label), style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(
+                SlideshowResolutionPreset.ORIGINAL_MAX to stringResource(R.string.slideshow_res_original_max),
+                SlideshowResolutionPreset.UHD_4K to "4K",
+                SlideshowResolutionPreset.QHD_2K to "2K",
+                SlideshowResolutionPreset.FHD_1080P to "1080p",
+                SlideshowResolutionPreset.HD_720P to "720p"
+            ).forEach { (preset, label) ->
+                FilterChip(
+                    selected = resolutionPreset == preset,
+                    onClick = { resolutionPreset = preset },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        // 2. Canvas Aspect / Orientation
+        Text(stringResource(R.string.slideshow_orientation_label), style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(
+                SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS to stringResource(R.string.slideshow_orient_auto),
+                SlideshowCanvasOrientation.PORTRAIT_9_16 to "9:16",
+                SlideshowCanvasOrientation.PORTRAIT_3_4 to "3:4",
+                SlideshowCanvasOrientation.LANDSCAPE_16_9 to "16:9",
+                SlideshowCanvasOrientation.LANDSCAPE_3_2 to "3:2",
+                SlideshowCanvasOrientation.SQUARE_1_1 to "1:1"
+            ).forEach { (orient, label) ->
+                FilterChip(
+                    selected = orientation == orient,
+                    onClick = { orientation = orient },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        // 3. Video Codec (Hardware Capability Queried)
+        Text(stringResource(R.string.slideshow_codec_label), style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = videoCodec == SlideshowVideoCodecPreference.HEVC,
+                onClick = { if (hevcAvailable) videoCodec = SlideshowVideoCodecPreference.HEVC },
+                enabled = hevcAvailable,
+                label = { Text("HEVC (H.265)") }
+            )
+            FilterChip(
+                selected = videoCodec == SlideshowVideoCodecPreference.H264,
+                onClick = { videoCodec = SlideshowVideoCodecPreference.H264 },
+                label = { Text("H.264 (AVC)") }
+            )
+        }
+        if (!hevcAvailable) {
+            Text(
+                text = stringResource(R.string.slideshow_codec_hevc_unavailable),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
+
+        // 4. Frame Rate (FPS)
+        Text(stringResource(R.string.slideshow_fps_label), style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(24, 30, 60).forEach { f ->
+                FilterChip(
+                    selected = fps == f,
+                    onClick = { fps = f },
+                    label = { Text("$f FPS") }
+                )
+            }
+        }
+
+        // 5. Bitrate (Auto High vs Manual 5..100 Mbps clamped to hardware)
+        Text(stringResource(R.string.slideshow_bitrate_label), style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = bitrateMode == SlideshowBitrateMode.AUTO_HIGH,
+                onClick = { bitrateMode = SlideshowBitrateMode.AUTO_HIGH },
+                label = { Text(stringResource(R.string.slideshow_bitrate_auto)) }
+            )
+            FilterChip(
+                selected = bitrateMode == SlideshowBitrateMode.MANUAL,
+                onClick = { bitrateMode = SlideshowBitrateMode.MANUAL },
+                label = { Text(stringResource(R.string.slideshow_bitrate_manual, manualMbps.coerceIn(5, maxSliderMbps))) }
+            )
+        }
+        if (bitrateMode == SlideshowBitrateMode.MANUAL) {
+            Slider(
+                value = manualMbps.coerceIn(5, maxSliderMbps).toFloat(),
+                onValueChange = { manualMbps = it.roundToInt() },
+                valueRange = 5f..maxSliderMbps.toFloat()
+            )
+        }
+
+        // 6. Seconds per photo
         if (musicPolicy != MusicLengthPolicy.MATCH_MUSIC_DURATION) {
             Text(
                 text = stringResource(R.string.slideshow_duration_label),
@@ -716,6 +875,7 @@ internal fun SlideshowComposerSheetContent(
             }
         }
 
+        // 7. Music length policy
         if (hasMusic) {
             Text(
                 text = stringResource(R.string.slideshow_music_policy_label),
@@ -739,11 +899,77 @@ internal fun SlideshowComposerSheetContent(
             }
         }
 
-        Text(
-            text = "${stringResource(R.string.slideshow_estimated_duration, UiFormatters.formatDuration(previewPlan.totalDurationMs, unknown))} · ${previewPlan.canvasWidth}x${previewPlan.canvasHeight} H.264",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        // Live validated hardware preview summary
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val codecDisplay = if (previewPlan.videoCodec == SlideshowVideoCodecPreference.HEVC) "HEVC" else "H.264"
+                Text(
+                    text = stringResource(
+                        R.string.slideshow_preview_specs,
+                        previewPlan.canvasWidth,
+                        previewPlan.canvasHeight,
+                        codecDisplay,
+                        previewPlan.fps,
+                        UiFormatters.formatBitrate(previewPlan.videoBitrateBps.toLong(), unknown)
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = stringResource(
+                        R.string.slideshow_preview_encoder,
+                        activeConstraint?.codecName ?: codecDisplay,
+                        UiFormatters.formatFileSize(previewPlan.estimatedFileSizeBytes, unknown)
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = stringResource(
+                        R.string.slideshow_estimated_duration,
+                        UiFormatters.formatDuration(previewPlan.totalDurationMs, unknown)
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Explicit non-silent hardware adjustment warnings
+        if (previewPlan.adjustments.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(Icons.Default.Warning, null, Modifier.size(16.dp))
+                        Text(
+                            text = stringResource(R.string.slideshow_adjustment_prefix),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    previewPlan.adjustments.forEach { adj ->
+                        Text(
+                            text = "• ${adj.requested} → ${adj.actual} (${adj.code.name})",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        }
 
         Row(
             modifier = Modifier
@@ -758,14 +984,7 @@ internal fun SlideshowComposerSheetContent(
                 Text(stringResource(R.string.action_cancel))
             }
             Button(
-                onClick = {
-                    onStartCompose(
-                        SlideshowComposeOptions(
-                            secondsPerPhoto = secondsPerPhoto,
-                            musicPolicy = musicPolicy
-                        )
-                    )
-                },
+                onClick = { onStartCompose(currentOptions) },
                 modifier = Modifier.weight(1.4f)
             ) {
                 Icon(Icons.Default.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
