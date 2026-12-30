@@ -26,14 +26,10 @@ android {
         applicationId = "com.hmy0901.yuadl"
         minSdk = 31
         targetSdk = 36
-        versionCode = 10005
-        versionName = "0.1.0-beta.5"
+        versionCode = 10006
+        versionName = "0.1.0-beta.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
 
         buildConfigField("String", "GITHUB_OWNER", "\"hmy0901\"")
         buildConfigField("String", "GITHUB_REPO", "\"YuaDL\"")
@@ -61,6 +57,9 @@ android {
             isMinifyEnabled = false
         }
         release {
+            ndk {
+                abiFilters += listOf("arm64-v8a")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -139,4 +138,9 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation(libs.kotlinx.coroutines.test)
 }

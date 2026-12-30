@@ -3,7 +3,9 @@ package com.hmy0901.yuadl.service
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import androidx.core.content.ContextCompat
+import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.core.database.DownloadTaskDao
 import com.hmy0901.yuadl.core.database.DownloadTaskEntity
@@ -19,15 +21,18 @@ import com.hmy0901.yuadl.core.media.ImageHeaderParser
 import com.hmy0901.yuadl.core.media.MediaInspector
 import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.DeclaredMediaMetadata
+import com.hmy0901.yuadl.core.model.DiagnosticsSanitizer
 import com.hmy0901.yuadl.core.model.DownloadStatus
 import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.MusicLengthPolicy
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.StreamDeliveryType
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.media.AndroidSlideshowComposer
+import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
 import com.hmy0901.yuadl.media.SlideshowComposeResult
 import com.hmy0901.yuadl.media.StorageExporter
 import com.hmy0901.yuadl.settings.AppSettings
@@ -42,10 +47,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -62,6 +70,19 @@ data class BatchEnqueueOutcome(
     val skippedDuplicateCount: Int
 )
 
+sealed class RetryOutcome {
+    data object Restarted : RetryOutcome()
+    data class RequiresReparse(val url: String) : RetryOutcome()
+    data object NotFound : RetryOutcome()
+}
+
+data class HistoryDeleteReport(
+    val deletedRecords: Int,
+    val deletedFiles: Int,
+    val skippedSharedFiles: Int,
+    val failedFileDeletes: Int
+)
+
 data class ActiveTransferSummary(
     val activeCount: Int = 0,
     val queuedCount: Int = 0,
@@ -76,7 +97,10 @@ internal data class SlideshowPhotoSpec(
     val index: Int,
     val urls: List<String>,
     val headers: Map<String, String> = emptyMap(),
-    val ext: String = "jpg"
+    val ext: String = "jpg",
+    val isUnresizedOriginal: Boolean = false,
+    val declaredWidth: Int? = null,
+    val declaredHeight: Int? = null
 )
 
 @Serializable
@@ -86,6 +110,26 @@ internal data class SlideshowTaskPayload(
     val audioHeaders: Map<String, String> = emptyMap(),
     val audioExt: String = "m4a",
     val options: SlideshowComposeOptions = SlideshowComposeOptions()
+)
+
+@Serializable
+internal data class StagingAssetEntry(
+    val fileName: String,
+    val sourceUrl: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val width: Int? = null,
+    val height: Int? = null,
+    val usedFallbackUrl: Boolean = false
+)
+
+@Serializable
+internal data class SlideshowStagingManifest(
+    val taskId: String,
+    val optionsSignature: String,
+    val photos: Map<Int, StagingAssetEntry> = emptyMap(),
+    val audio: StagingAssetEntry? = null,
+    val updatedAtEpochMs: Long = 0L
 )
 
 class DownloadOrchestrator(
@@ -144,6 +188,18 @@ class DownloadOrchestrator(
         }
     }
 
+    fun queryDeviceEncoderCapabilities(): DeviceEncoderCapabilities =
+        slideshowComposer.queryDeviceCapabilities()
+
+    suspend fun existsExportedMedia(contentUri: String?, filePath: String?): Boolean =
+        storageExporter.existsExportedMedia(contentUri, filePath)
+
+    suspend fun backfillCopyForParsedItem(platform: String, itemId: String, fullDescription: String) {
+        if (fullDescription.isBlank()) return
+        historyDao.backfillDescription(platform, itemId, fullDescription)
+        taskDao.backfillDescription(platform, itemId, fullDescription)
+    }
+
     suspend fun enqueue(
         item: MediaItem,
         format: MediaFormat,
@@ -166,6 +222,7 @@ class DownloadOrchestrator(
         val fileName = FilenameFormatter.formatFilename(item, format, settings.filenameTemplate)
         val stagingFile = File(tempDir, "${taskId}_$fileName")
         val now = System.currentTimeMillis()
+        val fullCopy = item.description.ifBlank { item.title }
 
         val entity = DownloadTaskEntity(
             taskId = taskId,
@@ -199,7 +256,8 @@ class DownloadOrchestrator(
             createdAtEpochMs = now,
             updatedAtEpochMs = now,
             mediaType = MEDIA_TYPE_VIDEO,
-            mimeType = ImageHeaderParser.mimeForExtension(fileName.substringAfterLast('.', "mp4"))
+            mimeType = ImageHeaderParser.mimeForExtension(fileName.substringAfterLast('.', "mp4")),
+            description = fullCopy
         )
 
         taskDao.upsert(entity)
@@ -207,11 +265,6 @@ class DownloadOrchestrator(
         return EnqueueOutcome.Enqueued(taskId)
     }
 
-    /**
-     * Enqueues 1..N selected photos in original order.
-     * When multiple photos are selected, assigns a shared `batchId` so Downloads UI can display
-     * live batch progress, partial success summary, batch cancel, and one-tap failed-item retry.
-     */
     suspend fun enqueuePhotoBatch(
         item: MediaItem,
         photos: List<PhotoAsset>,
@@ -224,6 +277,7 @@ class DownloadOrchestrator(
         val useBatch = sortedPhotos.size > 1
         val batchId = if (useBatch) UUID.randomUUID().toString() else null
         val batchLabel = item.title.ifBlank { "${item.platform.name}_${item.id}" }
+        val fullCopy = item.description.ifBlank { item.title }
 
         var enqueued = 0
         var skipped = 0
@@ -290,7 +344,8 @@ class DownloadOrchestrator(
                 batchLabel = if (useBatch) batchLabel else null,
                 batchIndex = if (useBatch) batchPos + 1 else null,
                 batchTotal = if (useBatch) sortedPhotos.size else null,
-                mimeType = mime
+                mimeType = mime,
+                description = fullCopy
             )
             taskDao.upsert(entity)
             createdIds += taskId
@@ -324,6 +379,7 @@ class DownloadOrchestrator(
         val taskId = UUID.randomUUID().toString()
         val stagingFile = File(tempDir, "${taskId}_$fileName")
         val now = System.currentTimeMillis()
+        val fullCopy = item.description.ifBlank { item.title }
 
         val label = buildString {
             append(audio.audioCodec.displayName)
@@ -364,7 +420,8 @@ class DownloadOrchestrator(
             createdAtEpochMs = now,
             updatedAtEpochMs = now,
             mediaType = MEDIA_TYPE_AUDIO,
-            mimeType = mime
+            mimeType = mime,
+            description = fullCopy
         )
 
         taskDao.upsert(entity)
@@ -372,10 +429,6 @@ class DownloadOrchestrator(
         return EnqueueOutcome.Enqueued(taskId)
     }
 
-    /**
-     * Enqueues an EXPLICIT, optional local slideshow video synthesis job (MediaCodec + MediaMuxer).
-     * Clearly tagged as `MEDIA_TYPE_SYNTH_VIDEO` (`isLocallySynthesized = true`) — never disguised as an original stream.
-     */
     suspend fun enqueueLocalSlideshow(
         item: MediaItem,
         photos: List<PhotoAsset>,
@@ -386,7 +439,7 @@ class DownloadOrchestrator(
         val sortedPhotos = photos.sortedBy { it.index }
         require(sortedPhotos.isNotEmpty()) { "At least one photo is required" }
 
-        val formatKey = "synth_${sortedPhotos.size}p_${(options.secondsPerPhoto * 10).roundToInt()}_${options.musicPolicy.name}"
+        val formatKey = "synth_${sortedPhotos.size}p_${options.resolutionPreset.name}_${options.videoCodec.name}_${options.fps}fps_${(options.secondsPerPhoto * 10).roundToInt()}_${options.musicPolicy.name}"
         val activeDup = taskDao.findActiveDuplicate(item.platform.name, item.id, formatKey)
         if (activeDup != null) {
             return EnqueueOutcome.DuplicateInQueue(activeDup.taskId)
@@ -395,11 +448,20 @@ class DownloadOrchestrator(
         val photoSpecs = sortedPhotos.mapNotNull { photo ->
             val v = variantOverrides[photo.id] ?: photo.bestVariant ?: return@mapNotNull null
             val ext = ImageHeaderParser.extensionForFormat(v.format, v.mimeType, v.url)
+            // Build ordered URL list: selected best variant (primary + mirrors) first,
+            // followed by secondary variants ONLY as explicit fallback (tracked so UI warns if downgraded!)
+            val secondaryUrls = photo.variants
+                .filter { it.id != v.id }
+                .flatMap { listOf(it.url) + it.backupUrls }
+            val allUrls = (listOf(v.url) + v.backupUrls + secondaryUrls).distinct()
             SlideshowPhotoSpec(
                 index = photo.index,
-                urls = listOf(v.url) + v.backupUrls,
+                urls = allUrls,
                 headers = v.httpHeaders,
-                ext = ext
+                ext = ext,
+                isUnresizedOriginal = v.isUnresizedOriginal,
+                declaredWidth = v.width ?: photo.effectiveWidth,
+                declaredHeight = v.height ?: photo.effectiveHeight
             )
         }
         val audioUrls = if (audio != null) listOf(audio.url) + audio.backupUrls else emptyList()
@@ -416,8 +478,11 @@ class DownloadOrchestrator(
         val fileName = FilenameFormatter.formatSlideshowFilename(item, photoSpecs.size, estDurationSec)
         val taskId = UUID.randomUUID().toString()
         val stagingFile = File(tempDir, "${taskId}_$fileName")
+        val workDir = File(tempDir, "synth_$taskId")
         val now = System.currentTimeMillis()
-        val label = locStr(R.string.slideshow_task_label, photoSpecs.size)
+        val codecTag = options.videoCodec.name
+        val label = "${locStr(R.string.slideshow_task_label, photoSpecs.size)} · $codecTag · ${options.fps}fps"
+        val fullCopy = item.description.ifBlank { item.title }
 
         val entity = DownloadTaskEntity(
             taskId = taskId,
@@ -430,7 +495,7 @@ class DownloadOrchestrator(
             authorName = item.authorName,
             coverUrl = sortedPhotos.firstOrNull()?.previewUrl ?: item.coverUrl,
             formatLabel = label,
-            qualityTier = "MP4",
+            qualityTier = "${options.resolutionPreset.name} · $codecTag",
             videoUrl = photoSpecs.first().urls.first(),
             audioUrl = audio?.url,
             backupUrlsJson = "[]",
@@ -442,7 +507,7 @@ class DownloadOrchestrator(
             outputUriOrPath = null,
             status = DownloadStatus.QUEUED.name,
             downloadedBytes = 0L,
-            totalBytes = 100L, // Percentage scale (0..100) for compose progress
+            totalBytes = 100L,
             speedBytesPerSec = 0L,
             etaSeconds = null,
             errorMessage = null,
@@ -452,7 +517,9 @@ class DownloadOrchestrator(
             updatedAtEpochMs = now,
             mediaType = MEDIA_TYPE_SYNTH_VIDEO,
             mimeType = "video/mp4",
-            composerPayloadJson = json.encodeToString(payload)
+            composerPayloadJson = json.encodeToString(payload),
+            description = fullCopy,
+            stagingDirPath = workDir.absolutePath
         )
 
         taskDao.upsert(entity)
@@ -462,6 +529,7 @@ class DownloadOrchestrator(
 
     fun recoverInterruptedTasksOnStartup() {
         scope.launch {
+            runStartupStagingMaintenance()
             val recoverable = taskDao.getRecoverableTasks()
             for (task in recoverable) {
                 if (task.status == DownloadStatus.DOWNLOADING.name ||
@@ -482,6 +550,85 @@ class DownloadOrchestrator(
                 }
             }
         }
+    }
+
+    /**
+     * Startup TTL & capacity hygiene for internal `download_staging` ONLY.
+     * NEVER touches exported MediaStore/SAF media!
+     * - Removes orphaned `synth_*` dirs with no matching task or for COMPLETED/CANCELLED tasks
+     * - Evicts failed slideshow staging older than 7 days
+     * - Enforces 1.5 GB total cap across inactive staging dirs (oldest evicted first)
+     */
+    private suspend fun runStartupStagingMaintenance() {
+        runCatching {
+            val allTasks = taskDao.getAllSnapshot()
+            val taskById = allTasks.associateBy { it.taskId }
+            val now = System.currentTimeMillis()
+
+            val activeTaskIds = allTasks
+                .filter { it.status in ACTIVE_STATUS_NAMES }
+                .map { it.taskId }
+                .toSet()
+
+            val inactiveSynthDirs = mutableListOf<Pair<File, Long>>()
+
+            tempDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name.startsWith("synth_")) {
+                    val tid = child.name.removePrefix("synth_")
+                    val task = taskById[tid]
+                    when {
+                        task == null || task.status == DownloadStatus.COMPLETED.name || task.status == DownloadStatus.CANCELLED.name -> {
+                            child.deleteRecursively()
+                        }
+                        tid in activeTaskIds -> Unit // Keep active staging untouched
+                        (now - task.updatedAtEpochMs) > STAGING_TTL_MS -> {
+                            child.deleteRecursively()
+                        }
+                        else -> {
+                            inactiveSynthDirs += child to task.updatedAtEpochMs
+                        }
+                    }
+                }
+            }
+
+            // Enforce 1.5 GB capacity ceiling across inactive staging dirs (evict oldest first)
+            var totalBytes = inactiveSynthDirs.sumOf { directorySizeBytes(it.first) }
+            if (totalBytes > MAX_STAGING_CACHE_BYTES) {
+                for ((dir, _) in inactiveSynthDirs.sortedBy { it.second }) {
+                    if (totalBytes <= MAX_STAGING_CACHE_BYTES) break
+                    val sz = directorySizeBytes(dir)
+                    dir.deleteRecursively()
+                    totalBytes -= sz
+                }
+            }
+        }
+    }
+
+    suspend fun getStagingCacheSizeBytes(): Long = withContext(Dispatchers.IO) {
+        directorySizeBytes(tempDir)
+    }
+
+    /**
+     * Clears all internal staging caches EXCEPT active in-progress tasks.
+     * Guaranteed NEVER to touch exported MediaStore or SAF user media!
+     */
+    suspend fun cleanupStagingCache(): Long = withContext(Dispatchers.IO) {
+        val activeTaskIds = taskDao.getAllSnapshot()
+            .filter { it.status in ACTIVE_STATUS_NAMES }
+            .map { it.taskId }
+            .toSet()
+
+        var freed = 0L
+        tempDir.listFiles()?.forEach { child ->
+            val belongsToActive = activeTaskIds.any { id ->
+                child.name == "synth_$id" || child.name.startsWith("${id}_")
+            }
+            if (!belongsToActive) {
+                freed += directorySizeBytes(child)
+                child.deleteRecursively()
+            }
+        }
+        freed
     }
 
     fun startTask(taskId: String) {
@@ -537,41 +684,102 @@ class DownloadOrchestrator(
         }
     }
 
-    fun retryTask(taskId: String) = resumeTask(taskId)
+    /**
+     * Retries a failed/cancelled task safely.
+     * Detects legacy Beta.4 misclassified Douyin photo-note VIDEO records so they are NEVER
+     * retried as video (which would re-download audio as broken MP4); returns RequiresReparse instead.
+     */
+    suspend fun retryTaskSafely(taskId: String): RetryOutcome {
+        val existing = taskDao.getById(taskId) ?: return RetryOutcome.NotFound
+        if (isLegacyMisclassifiedPhotoNoteVideo(existing)) {
+            val msg = locStr(R.string.error_legacy_misclassified_photo_note)
+            val report = buildSimpleDiagnosticReport(existing, "LEGACY_MISCLASSIFIED_VIDEO", msg)
+            taskDao.updateFailureWithDiagnostics(
+                taskId = taskId,
+                status = DownloadStatus.FAILED.name,
+                errorMessage = msg,
+                errorStage = "LEGACY_MISCLASSIFIED_VIDEO",
+                diagnosticReport = report,
+                recVideo = null,
+                recAudio = null,
+                stagingDirPath = null,
+                updatedAt = System.currentTimeMillis()
+            )
+            return RetryOutcome.RequiresReparse(existing.sourceUrl.ifBlank { existing.canonicalUrl })
+        }
+        taskDao.updateStatusAndError(
+            taskId = taskId,
+            status = DownloadStatus.QUEUED.name,
+            errorMessage = null,
+            recVideo = existing.recoverableVideoTempPath,
+            recAudio = existing.recoverableAudioTempPath,
+            updatedAt = System.currentTimeMillis()
+        )
+        startTask(taskId)
+        return RetryOutcome.Restarted
+    }
+
+    fun retryTask(taskId: String) {
+        scope.launch { retryTaskSafely(taskId) }
+    }
 
     fun cancelTask(taskId: String) {
         activeHandles[taskId]?.cancel()
-        activeJobs[taskId]?.cancel()
+        val runningJob = activeJobs[taskId]
+        runningJob?.cancel()
         scope.launch {
+            runCatching { runningJob?.join() }
             val existing = taskDao.getById(taskId)
             if (existing != null) {
-                val staging = File(existing.tempFilePath)
-                File(tempDir, "${staging.name}.yuadl.part").delete()
-                staging.delete()
-                File(tempDir, "synth_${existing.taskId}").deleteRecursively()
-                existing.recoverableVideoTempPath?.let { File(it).delete() }
-                existing.recoverableAudioTempPath?.let { File(it).delete() }
-                taskDao.updateStatusAndError(
+                deleteInternalTempFilesForTask(existing)
+                taskDao.updateFailureWithDiagnostics(
                     taskId = taskId,
                     status = DownloadStatus.CANCELLED.name,
                     errorMessage = null,
+                    errorStage = null,
+                    diagnosticReport = existing.diagnosticReport,
                     recVideo = null,
                     recAudio = null,
+                    stagingDirPath = null,
                     updatedAt = System.currentTimeMillis()
                 )
             }
         }
     }
 
+    /**
+     * Atomically cancels any active tasks in `taskIds`, waits for coroutine release to avoid file races,
+     * cleans up all internal staging / `.part` / `synth_*` files (zero orphans), and deletes DB records.
+     * NEVER touches already-exported MediaStore/SAF files!
+     */
+    suspend fun deleteTasks(taskIds: List<String>) = withContext(Dispatchers.IO) {
+        if (taskIds.isEmpty()) return@withContext
+        val targets = taskDao.getByIds(taskIds)
+        for (id in taskIds) {
+            activeHandles[id]?.cancel()
+            val job = activeJobs[id]
+            job?.cancel()
+            runCatching { job?.join() }
+        }
+        for (task in targets) {
+            deleteInternalTempFilesForTask(task)
+        }
+        taskDao.deleteByIds(taskIds)
+    }
+
+    suspend fun clearFailedTasks(): Int = withContext(Dispatchers.IO) {
+        val failed = taskDao.getFailedTasks()
+        if (failed.isEmpty()) return@withContext 0
+        failed.forEach { deleteInternalTempFilesForTask(it) }
+        taskDao.deleteFailed()
+        failed.size
+    }
+
     fun cancelBatch(batchId: String) {
         scope.launch {
             val tasks = taskDao.getByBatchId(batchId)
-            tasks.filter {
-                it.status == DownloadStatus.QUEUED.name ||
-                    it.status == DownloadStatus.DOWNLOADING.name ||
-                    it.status == DownloadStatus.PAUSED.name ||
-                    it.status == DownloadStatus.VERIFYING.name
-            }.forEach { cancelTask(it.taskId) }
+            tasks.filter { it.status in ACTIVE_STATUS_NAMES }
+                .forEach { cancelTask(it.taskId) }
         }
     }
 
@@ -580,7 +788,7 @@ class DownloadOrchestrator(
             val tasks = taskDao.getByBatchId(batchId)
             tasks.filter {
                 it.status == DownloadStatus.FAILED.name || it.status == DownloadStatus.CANCELLED.name
-            }.forEach { retryTask(it.taskId) }
+            }.forEach { retryTaskSafely(it.taskId) }
         }
     }
 
@@ -588,6 +796,22 @@ class DownloadOrchestrator(
         val ids = activeHandles.keys.toList()
         ids.forEach { pauseTask(it) }
         DownloadRecoveryWorker.scheduleImmediate(context)
+    }
+
+    private fun deleteInternalTempFilesForTask(task: DownloadTaskEntity) {
+        val staging = File(task.tempFilePath)
+        File(tempDir, "${staging.name}.yuadl.part").delete()
+        staging.delete()
+        File(tempDir, "synth_${task.taskId}").deleteRecursively()
+        task.stagingDirPath?.takeIf { it.isNotBlank() }?.let { path ->
+            val f = File(path)
+            // Safety guard: only delete inside internal tempDir!
+            if (f.canonicalPath.startsWith(tempDir.canonicalPath)) {
+                f.deleteRecursively()
+            }
+        }
+        task.recoverableVideoTempPath?.let { File(it).delete() }
+        task.recoverableAudioTempPath?.let { File(it).delete() }
     }
 
     private fun locStr(resId: Int, vararg args: Any): String =
@@ -704,7 +928,8 @@ class DownloadOrchestrator(
                         completedAtEpochMs = now,
                         mediaType = MEDIA_TYPE_IMAGE,
                         mimeType = realMime,
-                        isLocallySynthesized = false
+                        isLocallySynthesized = false,
+                        description = task.description
                     )
                     historyDao.insert(history)
                     taskDao.upsert(
@@ -717,16 +942,23 @@ class DownloadOrchestrator(
                             outputUriOrPath = exported.contentUri ?: exported.filePath,
                             mimeType = realMime,
                             errorMessage = null,
+                            errorStage = null,
+                            verifiedWidth = imgMeta.width,
+                            verifiedHeight = imgMeta.height,
                             updatedAtEpochMs = now
                         )
                     )
                 } catch (e: Exception) {
-                    taskDao.updateStatusAndError(
+                    val msg = locStr(R.string.error_export_failed, e.message ?: "IO")
+                    taskDao.updateFailureWithDiagnostics(
                         taskId = task.taskId,
                         status = DownloadStatus.FAILED.name,
-                        errorMessage = locStr(R.string.error_export_failed, e.message ?: "IO"),
+                        errorMessage = msg,
+                        errorStage = "EXPORT",
+                        diagnosticReport = buildSimpleDiagnosticReport(task, "EXPORT", e.stackTraceToString()),
                         recVideo = result.outputFile.absolutePath,
                         recAudio = null,
+                        stagingDirPath = null,
                         updatedAt = now
                     )
                 }
@@ -740,15 +972,21 @@ class DownloadOrchestrator(
             is ImageDownloadResult.InsufficientStorage -> {
                 val needMb = result.requiredBytes / (1024 * 1024)
                 val availMb = result.availableBytes / (1024 * 1024)
-                taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.error_insufficient_storage, needMb, availMb), null, null, now)
+                val msg = locStr(R.string.error_insufficient_storage, needMb, availMb)
+                taskDao.updateFailureWithDiagnostics(
+                    task.taskId, DownloadStatus.FAILED.name, msg, "STORAGE_CHECK",
+                    buildSimpleDiagnosticReport(task, "STORAGE_CHECK", msg), null, null, null, now
+                )
             }
             is ImageDownloadResult.Failed -> {
-                val msg = if (result.reason.startsWith("Image integrity verification failed")) {
-                    locStr(R.string.error_image_integrity_failed)
-                } else {
-                    result.reason
-                }
-                taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, msg, result.recoverableTempFile?.absolutePath, null, now)
+                val isIntegrity = result.reason.startsWith("Image integrity verification failed")
+                val stage = if (isIntegrity) "VERIFY" else "DOWNLOAD"
+                val msg = if (isIntegrity) locStr(R.string.error_image_integrity_failed) else result.reason
+                taskDao.updateFailureWithDiagnostics(
+                    task.taskId, DownloadStatus.FAILED.name, msg, stage,
+                    buildSimpleDiagnosticReport(task, stage, result.reason),
+                    result.recoverableTempFile?.absolutePath, null, null, now
+                )
             }
         }
     }
@@ -824,7 +1062,8 @@ class DownloadOrchestrator(
                         completedAtEpochMs = now,
                         mediaType = MEDIA_TYPE_AUDIO,
                         mimeType = realMime,
-                        isLocallySynthesized = false
+                        isLocallySynthesized = false,
+                        description = task.description
                     )
                     historyDao.insert(history)
                     taskDao.upsert(
@@ -837,11 +1076,19 @@ class DownloadOrchestrator(
                             outputUriOrPath = exported.contentUri ?: exported.filePath,
                             mimeType = realMime,
                             errorMessage = null,
+                            errorStage = null,
+                            verifiedAudioCodec = meta.audioCodec.name,
+                            verifiedBitrateBps = meta.audioBitrateBps ?: meta.totalBitrateBps,
                             updatedAtEpochMs = now
                         )
                     )
                 } catch (e: Exception) {
-                    taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.error_export_failed, e.message ?: "IO"), result.outputFile.absolutePath, null, now)
+                    val msg = locStr(R.string.error_export_failed, e.message ?: "IO")
+                    taskDao.updateFailureWithDiagnostics(
+                        task.taskId, DownloadStatus.FAILED.name, msg, "EXPORT",
+                        buildSimpleDiagnosticReport(task, "EXPORT", e.stackTraceToString()),
+                        result.outputFile.absolutePath, null, null, now
+                    )
                 }
             }
             is DownloadResult.Paused -> taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, result.downloadedBytes, result.totalBytes, 0L, null, now)
@@ -849,16 +1096,41 @@ class DownloadOrchestrator(
             is DownloadResult.InsufficientStorage -> {
                 val needMb = result.requiredBytes / (1024 * 1024)
                 val availMb = result.availableBytes / (1024 * 1024)
-                taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.error_insufficient_storage, needMb, availMb), null, null, now)
+                val msg = locStr(R.string.error_insufficient_storage, needMb, availMb)
+                taskDao.updateFailureWithDiagnostics(
+                    task.taskId, DownloadStatus.FAILED.name, msg, "STORAGE_CHECK",
+                    buildSimpleDiagnosticReport(task, "STORAGE_CHECK", msg), null, null, null, now
+                )
             }
             is DownloadResult.Failed -> {
-                val msg = if (result.reason.startsWith("Media integrity verification failed")) locStr(R.string.error_integrity_failed) else result.reason
-                taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, msg, result.recoverableTempFile?.absolutePath, null, now)
+                val isIntegrity = result.reason.startsWith("Media integrity verification failed")
+                val stage = if (isIntegrity) "VERIFY" else "DOWNLOAD"
+                val msg = if (isIntegrity) locStr(R.string.error_integrity_failed) else result.reason
+                taskDao.updateFailureWithDiagnostics(
+                    task.taskId, DownloadStatus.FAILED.name, msg, stage,
+                    buildSimpleDiagnosticReport(task, stage, result.reason),
+                    result.recoverableTempFile?.absolutePath, null, null, now
+                )
             }
-            else -> taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.error_integrity_failed), null, null, now)
+            else -> {
+                val msg = locStr(R.string.error_integrity_failed)
+                taskDao.updateFailureWithDiagnostics(
+                    task.taskId, DownloadStatus.FAILED.name, msg, "VERIFY",
+                    buildSimpleDiagnosticReport(task, "VERIFY", msg), null, null, null, now
+                )
+            }
         }
     }
 
+    /**
+     * Local Slideshow synthesis with:
+     * - Persistent verified staging (`staging/synth_<taskId>/` + `manifest.json`) preserved across failures
+     *   so retry verifies SHA-256 + integrity and REUSES intact photos/audio without re-downloading 58 photos!
+     * - Dynamic MediaCodec HEVC/H.264 capability check before downloading
+     * - Stage-by-stage privacy-sanitized diagnostic report persisted to Room on both failure and success
+     * - Distinct phases: DOWNLOADING (0..35%) -> COMPOSING (35..92%) -> VERIFYING (93..99%) -> COMPLETED (100%)
+     * - Deletes staging ONLY on successful verified export or explicit cancel!
+     */
     private suspend fun executeSlideshowTask(
         task: DownloadTaskEntity,
         settings: AppSettings,
@@ -868,80 +1140,192 @@ class DownloadOrchestrator(
             runCatching { json.decodeFromString<SlideshowTaskPayload>(it) }.getOrNull()
         }
         if (payload == null || payload.photos.isEmpty()) {
-            taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.slideshow_error_invalid_payload), null, null, System.currentTimeMillis())
+            val msg = locStr(R.string.slideshow_error_invalid_payload)
+            taskDao.updateFailureWithDiagnostics(
+                task.taskId, DownloadStatus.FAILED.name, msg, "INIT",
+                buildSimpleDiagnosticReport(task, "INIT", msg), null, null, null, System.currentTimeMillis()
+            )
             return
         }
 
-        // Check device H.264 encoder availability BEFORE downloading anything
-        if (slideshowComposer.findCompatibleAvcEncoderName() == null) {
-            taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.slideshow_error_encoder_unsupported), null, null, System.currentTimeMillis())
+        // Pre-flight check: ensure device has at least one HEVC or H.264 hardware/software encoder
+        val deviceCaps = slideshowComposer.queryDeviceCapabilities()
+        if (!deviceCaps.supportsHevc && !deviceCaps.supportsAvc) {
+            val msg = locStr(R.string.slideshow_error_encoder_unsupported)
+            val detail = "Scanned encoders: ${deviceCaps.allScannedEncoders.joinToString(" | ").ifBlank { "NONE" }}"
+            taskDao.updateFailureWithDiagnostics(
+                task.taskId, DownloadStatus.FAILED.name, msg, "CAPABILITY_QUERY",
+                buildSimpleDiagnosticReport(task, "CAPABILITY_QUERY", detail), null, null, null, System.currentTimeMillis()
+            )
             return
         }
 
         val workDir = File(tempDir, "synth_${task.taskId}").apply { mkdirs() }
+        val manifestFile = File(workDir, "manifest.json")
+        val optionsSig = "${payload.options.resolutionPreset}_${payload.options.canvasOrientation}_${payload.options.videoCodec}_${payload.options.fps}_${payload.options.bitrateMode}_${payload.options.manualBitrateMbps}"
+        var manifest = loadStagingManifest(manifestFile)
+            ?.takeIf { it.taskId == task.taskId }
+            ?: SlideshowStagingManifest(taskId = task.taskId, optionsSignature = optionsSig)
+        val photoEntries = manifest.photos.toMutableMap()
+        var audioEntry = manifest.audio
+
         val stagingOut = File(task.tempFilePath)
+        var preserveStagingOnExit = true
+        var reusedPhotoCount = 0
+        var fallbackCount = 0
+
         try {
-            // Phase 1 (0..40%): Download source photos + optional audio into temp workDir
+            // Phase 1 (0..35%): Download OR reuse verified staging photos & optional audio
+            taskDao.updateProgress(task.taskId, DownloadStatus.DOWNLOADING.name, 0L, 100L, 0L, null, System.currentTimeMillis())
             val downloadedPhotos = mutableListOf<File>()
-            val totalAssets = payload.photos.size + if (payload.audioUrls.isNotEmpty()) 1 else 0
+            val totalAssets = payload.photos.size + if (payload.audioUrls.isNotEmpty() && payload.options.musicPolicy != MusicLengthPolicy.NO_AUDIO) 1 else 0
 
             for ((idx, spec) in payload.photos.withIndex()) {
                 if (handle.isCancelled) {
+                    preserveStagingOnExit = false
                     taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, System.currentTimeMillis())
                     return
                 }
-                val photoFile = File(workDir, "p_${idx.toString().padStart(4, '0')}.${spec.ext}")
-                val res = downloadEngine.downloadImageAsset(
-                    urls = spec.urls,
-                    headers = spec.headers,
-                    destinationFile = photoFile,
-                    tempDir = workDir,
-                    control = handle,
-                    verifyIntegrity = true
-                )
-                when (res) {
-                    is ImageDownloadResult.Completed -> downloadedPhotos += res.outputFile
-                    is ImageDownloadResult.Cancelled -> {
-                        taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, System.currentTimeMillis())
-                        return
-                    }
-                    is ImageDownloadResult.Paused -> {
-                        taskDao.updateStatusAndError(task.taskId, DownloadStatus.PAUSED.name, null, null, null, System.currentTimeMillis())
-                        return
-                    }
-                    is ImageDownloadResult.InsufficientStorage -> {
-                        val needMb = res.requiredBytes / (1024 * 1024)
-                        val availMb = res.availableBytes / (1024 * 1024)
-                        taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.error_insufficient_storage, needMb, availMb), null, null, System.currentTimeMillis())
-                        return
-                    }
-                    is ImageDownloadResult.Failed -> {
-                        taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.slideshow_error_fetch_photo, idx + 1, res.reason), null, null, System.currentTimeMillis())
-                        return
+
+                // Try reusing verified cached photo from prior attempt
+                val cachedEntry = photoEntries[idx]
+                val cachedFile = cachedEntry?.let { File(workDir, it.fileName) }
+                val canReuse = cachedEntry != null &&
+                    cachedFile != null &&
+                    cachedEntry.sourceUrl in spec.urls &&
+                    cachedFile.exists() &&
+                    cachedFile.length() == cachedEntry.sizeBytes &&
+                    sha256Hex(cachedFile) == cachedEntry.sha256 &&
+                    ImageHeaderParser.parseImageFile(cachedFile).isIntegrityValid
+
+                if (canReuse) {
+                    downloadedPhotos += cachedFile!!
+                    reusedPhotoCount++
+                    if (cachedEntry!!.usedFallbackUrl) fallbackCount++
+                } else {
+                    val photoFile = File(workDir, "p_${idx.toString().padStart(4, '0')}.${spec.ext}")
+                    val res = downloadEngine.downloadImageAsset(
+                        urls = spec.urls,
+                        headers = spec.headers,
+                        destinationFile = photoFile,
+                        tempDir = workDir,
+                        control = handle,
+                        verifyIntegrity = true
+                    )
+                    when (res) {
+                        is ImageDownloadResult.Completed -> {
+                            downloadedPhotos += res.outputFile
+                            val sha = sha256Hex(res.outputFile)
+                            val usedFallback = spec.isUnresizedOriginal && res.usedUrl != spec.urls.firstOrNull() &&
+                                (res.verifiedImage.width != null && spec.declaredWidth != null && res.verifiedImage.width!! < spec.declaredWidth)
+                            if (usedFallback) fallbackCount++
+                            photoEntries[idx] = StagingAssetEntry(
+                                fileName = res.outputFile.name,
+                                sourceUrl = res.usedUrl,
+                                sizeBytes = res.fileSizeBytes,
+                                sha256 = sha,
+                                width = res.verifiedImage.width,
+                                height = res.verifiedImage.height,
+                                usedFallbackUrl = usedFallback
+                            )
+                            manifest = manifest.copy(
+                                optionsSignature = optionsSig,
+                                photos = photoEntries.toMap(),
+                                audio = audioEntry,
+                                updatedAtEpochMs = System.currentTimeMillis()
+                            )
+                            saveStagingManifest(manifestFile, manifest)
+                        }
+                        is ImageDownloadResult.Cancelled -> {
+                            preserveStagingOnExit = false
+                            taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, System.currentTimeMillis())
+                            return
+                        }
+                        is ImageDownloadResult.Paused -> {
+                            taskDao.updateStatusAndError(task.taskId, DownloadStatus.PAUSED.name, null, null, null, System.currentTimeMillis())
+                            return
+                        }
+                        is ImageDownloadResult.InsufficientStorage -> {
+                            val needMb = res.requiredBytes / (1024 * 1024)
+                            val availMb = res.availableBytes / (1024 * 1024)
+                            val msg = locStr(R.string.error_insufficient_storage, needMb, availMb)
+                            taskDao.updateFailureWithDiagnostics(
+                                task.taskId, DownloadStatus.FAILED.name, msg, "STORAGE_CHECK",
+                                buildSimpleDiagnosticReport(task, "STORAGE_CHECK", "$msg (photo ${idx + 1}/${payload.photos.size}, reused=$reusedPhotoCount)"),
+                                null, null, workDir.absolutePath, System.currentTimeMillis()
+                            )
+                            return
+                        }
+                        is ImageDownloadResult.Failed -> {
+                            val msg = locStr(R.string.slideshow_error_fetch_photo, idx + 1, res.reason)
+                            taskDao.updateFailureWithDiagnostics(
+                                task.taskId, DownloadStatus.FAILED.name, msg, "ASSET_DOWNLOAD",
+                                buildSimpleDiagnosticReport(task, "ASSET_DOWNLOAD", "photoIndex=${idx + 1}/${payload.photos.size}, reused=$reusedPhotoCount, reason=${res.reason}"),
+                                null, null, workDir.absolutePath, System.currentTimeMillis()
+                            )
+                            return
+                        }
                     }
                 }
-                val dlPct = (((idx + 1).toDouble() / totalAssets) * 40.0).roundToInt().toLong()
+                val dlPct = (((idx + 1).toDouble() / totalAssets) * 35.0).roundToInt().toLong().coerceIn(0L, 35L)
                 taskDao.updateProgress(task.taskId, DownloadStatus.DOWNLOADING.name, dlPct, 100L, 0L, null, System.currentTimeMillis())
             }
 
             var audioFile: File? = null
-            if (payload.audioUrls.isNotEmpty() && payload.options.musicPolicy != com.hmy0901.yuadl.core.model.MusicLengthPolicy.NO_AUDIO) {
-                val destAudio = File(workDir, "bgm.${payload.audioExt}")
-                val aRes = downloadEngine.downloadAudioAsset(
-                    urls = payload.audioUrls,
-                    headers = payload.audioHeaders,
-                    destinationFile = destAudio,
-                    tempDir = workDir,
-                    control = handle,
-                    verifyIntegrity = true
-                )
-                if (aRes is DownloadResult.Completed) {
-                    audioFile = aRes.outputFile
+            var audioFallbackNote: String? = null
+            if (payload.audioUrls.isNotEmpty() && payload.options.musicPolicy != MusicLengthPolicy.NO_AUDIO) {
+                val cachedAudioFile = audioEntry?.let { File(workDir, it.fileName) }
+                val canReuseAudio = audioEntry != null &&
+                    cachedAudioFile != null &&
+                    audioEntry!!.sourceUrl in payload.audioUrls &&
+                    cachedAudioFile.exists() &&
+                    cachedAudioFile.length() == audioEntry!!.sizeBytes &&
+                    sha256Hex(cachedAudioFile) == audioEntry!!.sha256
+
+                if (canReuseAudio) {
+                    audioFile = cachedAudioFile
+                } else {
+                    val destAudio = File(workDir, "bgm.${payload.audioExt}")
+                    val aRes = downloadEngine.downloadAudioAsset(
+                        urls = payload.audioUrls,
+                        headers = payload.audioHeaders,
+                        destinationFile = destAudio,
+                        tempDir = workDir,
+                        control = handle,
+                        verifyIntegrity = true
+                    )
+                    when (aRes) {
+                        is DownloadResult.Completed -> {
+                            audioFile = aRes.outputFile
+                            audioEntry = StagingAssetEntry(
+                                fileName = aRes.outputFile.name,
+                                sourceUrl = payload.audioUrls.first(),
+                                sizeBytes = aRes.fileSizeBytes,
+                                sha256 = sha256Hex(aRes.outputFile)
+                            )
+                            manifest = manifest.copy(
+                                optionsSignature = optionsSig,
+                                photos = photoEntries.toMap(),
+                                audio = audioEntry,
+                                updatedAtEpochMs = System.currentTimeMillis()
+                            )
+                            saveStagingManifest(manifestFile, manifest)
+                        }
+                        is DownloadResult.Cancelled -> {
+                            preserveStagingOnExit = false
+                            taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, System.currentTimeMillis())
+                            return
+                        }
+                        else -> {
+                            audioFallbackNote = locStr(R.string.slideshow_notice_audio_unavailable)
+                        }
+                    }
                 }
+                taskDao.updateProgress(task.taskId, DownloadStatus.DOWNLOADING.name, 35L, 100L, 0L, null, System.currentTimeMillis())
             }
 
-            // Phase 2 (40..95%): Native MediaCodec + MediaMuxer slideshow encoding
-            taskDao.updateProgress(task.taskId, DownloadStatus.COMPOSING.name, 40L, 100L, 0L, null, System.currentTimeMillis())
+            // Phase 2 (35..92%): Native MediaCodec + Surface + MediaMuxer slideshow encoding
+            taskDao.updateProgress(task.taskId, DownloadStatus.COMPOSING.name, 35L, 100L, 0L, null, System.currentTimeMillis())
             val composeResult = slideshowComposer.compose(
                 photoFiles = downloadedPhotos,
                 audioFile = audioFile,
@@ -949,7 +1333,7 @@ class DownloadOrchestrator(
                 options = payload.options,
                 control = handle,
                 onProgress = { pct ->
-                    val scaled = (40 + (pct * 0.55)).roundToInt().toLong().coerceIn(40L, 95L)
+                    val scaled = (35 + (pct * 0.57)).roundToInt().toLong().coerceIn(35L, 92L)
                     scope.launch {
                         taskDao.updateProgress(task.taskId, DownloadStatus.COMPOSING.name, scaled, 100L, 0L, null, System.currentTimeMillis())
                     }
@@ -959,24 +1343,65 @@ class DownloadOrchestrator(
             val now = System.currentTimeMillis()
             when (composeResult) {
                 is SlideshowComposeResult.Cancelled -> {
+                    preserveStagingOnExit = false
                     taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, now)
                 }
                 is SlideshowComposeResult.EncoderUnsupported -> {
-                    taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.slideshow_error_encoder_unsupported), null, null, now)
+                    val msg = locStr(R.string.slideshow_error_encoder_unsupported)
+                    taskDao.updateFailureWithDiagnostics(
+                        task.taskId, DownloadStatus.FAILED.name, msg, composeResult.stage,
+                        composeResult.diagnosticReport, null, null, workDir.absolutePath, now
+                    )
                 }
                 is SlideshowComposeResult.Failed -> {
-                    taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.slideshow_error_failed, composeResult.reason), null, null, now)
+                    val msg = locStr(R.string.slideshow_error_failed, composeResult.reason)
+                    val fullDiag = buildString {
+                        appendLine(composeResult.diagnosticReport)
+                        appendLine("stagingReusedPhotos=$reusedPhotoCount/${payload.photos.size}")
+                        appendLine("stagingPreserved=true")
+                    }
+                    taskDao.updateFailureWithDiagnostics(
+                        task.taskId, DownloadStatus.FAILED.name, msg, composeResult.stage,
+                        DiagnosticsSanitizer.sanitize(fullDiag), null, null, workDir.absolutePath, now
+                    )
                 }
                 is SlideshowComposeResult.Success -> {
-                    taskDao.updateProgress(task.taskId, DownloadStatus.VERIFYING.name, 96L, 100L, 0L, null, now)
+                    // Phase 3 (93..99%): Strict post-encode container & track integrity verification
+                    taskDao.updateProgress(task.taskId, DownloadStatus.VERIFYING.name, 95L, 100L, 0L, null, now)
                     val verified = mediaInspector.inspectLocalFile(composeResult.outputFile)
                     if (!verified.isIntegrityValid) {
-                        taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.error_integrity_failed), composeResult.outputFile.absolutePath, null, System.currentTimeMillis())
+                        val msg = locStr(R.string.error_integrity_failed)
+                        val diag = buildString {
+                            appendLine(composeResult.diagnosticReport)
+                            appendLine("verifyFailed=isIntegrityValid=false, verified=$verified")
+                        }
+                        taskDao.updateFailureWithDiagnostics(
+                            task.taskId, DownloadStatus.FAILED.name, msg, "VERIFY",
+                            DiagnosticsSanitizer.sanitize(diag), composeResult.outputFile.absolutePath,
+                            null, workDir.absolutePath, System.currentTimeMillis()
+                        )
                         return
                     }
+
+                    // Export verified MP4 to MediaStore/SAF
                     val exported = storageExporter.exportVideo(composeResult.outputFile, task.targetFileName, settings)
                     val finalSize = composeResult.outputFile.length()
                     composeResult.outputFile.delete()
+                    preserveStagingOnExit = false // Success! Safe to clean staging directory
+
+                    val notes = buildList {
+                        if (fallbackCount > 0) add(locStr(R.string.slideshow_notice_photo_fallback, fallbackCount))
+                        if (composeResult.audioTranscoded) add(locStr(R.string.slideshow_notice_audio_transcoded))
+                        audioFallbackNote?.let { add(it) }
+                    }.joinToString(" · ").takeIf { it.isNotBlank() }
+
+                    val successDiag = DiagnosticsSanitizer.sanitize(
+                        buildString {
+                            appendLine(composeResult.diagnosticReport)
+                            appendLine("stagingReusedPhotos=$reusedPhotoCount/${payload.photos.size}")
+                            appendLine("verifiedOutput=${verified.width}x${verified.height} fps=${verified.fps} v=${verified.videoCodec} a=${verified.audioCodec} br=${verified.totalBitrateBps} size=$finalSize")
+                        }
+                    )
 
                     val history = HistoryEntity(
                         id = task.taskId,
@@ -1008,7 +1433,9 @@ class DownloadOrchestrator(
                         completedAtEpochMs = System.currentTimeMillis(),
                         mediaType = MEDIA_TYPE_SYNTH_VIDEO,
                         mimeType = "video/mp4",
-                        isLocallySynthesized = true
+                        isLocallySynthesized = true,
+                        description = task.description,
+                        diagnosticReport = successDiag
                     )
                     historyDao.insert(history)
                     taskDao.upsert(
@@ -1020,15 +1447,32 @@ class DownloadOrchestrator(
                             etaSeconds = 0L,
                             outputUriOrPath = exported.contentUri ?: exported.filePath,
                             errorMessage = null,
+                            errorStage = null,
+                            diagnosticReport = successDiag,
+                            stagingDirPath = null,
+                            verifiedWidth = verified.width ?: composeResult.plan.canvasWidth,
+                            verifiedHeight = verified.height ?: composeResult.plan.canvasHeight,
+                            verifiedFps = verified.fps ?: composeResult.plan.fps.toDouble(),
+                            verifiedVideoCodec = verified.videoCodec.name,
+                            verifiedAudioCodec = verified.audioCodec.name,
+                            verifiedBitrateBps = verified.videoBitrateBps ?: verified.totalBitrateBps,
+                            fallbackNotice = notes,
                             updatedAtEpochMs = System.currentTimeMillis()
                         )
                     )
                 }
             }
         } catch (e: Exception) {
-            taskDao.updateStatusAndError(task.taskId, DownloadStatus.FAILED.name, locStr(R.string.slideshow_error_failed, e.message ?: "IO"), null, null, System.currentTimeMillis())
+            val msg = locStr(R.string.slideshow_error_failed, "${e::class.simpleName}: ${e.message ?: "IO"}")
+            taskDao.updateFailureWithDiagnostics(
+                task.taskId, DownloadStatus.FAILED.name, msg, "UNEXPECTED",
+                buildSimpleDiagnosticReport(task, "UNEXPECTED", e.stackTraceToString()),
+                null, null, workDir.absolutePath, System.currentTimeMillis()
+            )
         } finally {
-            workDir.deleteRecursively()
+            if (!preserveStagingOnExit) {
+                workDir.deleteRecursively()
+            }
         }
     }
 
@@ -1038,6 +1482,23 @@ class DownloadOrchestrator(
         handle: DownloadControlHandle
     ) {
         val taskId = task.taskId
+        // Guard against legacy Beta.4 misclassified photo-note video records!
+        if (isLegacyMisclassifiedPhotoNoteVideo(task)) {
+            val msg = locStr(R.string.error_legacy_misclassified_photo_note)
+            taskDao.updateFailureWithDiagnostics(
+                taskId = taskId,
+                status = DownloadStatus.FAILED.name,
+                errorMessage = msg,
+                errorStage = "LEGACY_MISCLASSIFIED_VIDEO",
+                diagnosticReport = buildSimpleDiagnosticReport(task, "LEGACY_MISCLASSIFIED_VIDEO", msg),
+                recVideo = null,
+                recAudio = null,
+                stagingDirPath = null,
+                updatedAt = System.currentTimeMillis()
+            )
+            return
+        }
+
         val backupUrls = runCatching { json.decodeFromString<List<String>>(task.backupUrlsJson) }.getOrDefault(emptyList())
         val headers = runCatching { json.decodeFromString<Map<String, String>>(task.headersJson) }.getOrDefault(emptyMap())
         val requestedResMatch = RESOLUTION_REGEX.find(task.formatLabel)
@@ -1133,7 +1594,8 @@ class DownloadOrchestrator(
                         completedAtEpochMs = now,
                         mediaType = MEDIA_TYPE_VIDEO,
                         mimeType = ImageHeaderParser.mimeForExtension(exported.finalFileName.substringAfterLast('.', "mp4")),
-                        isLocallySynthesized = false
+                        isLocallySynthesized = false,
+                        description = task.description
                     )
                     historyDao.insert(history)
                     taskDao.upsert(
@@ -1145,31 +1607,42 @@ class DownloadOrchestrator(
                             etaSeconds = 0L,
                             outputUriOrPath = exported.contentUri ?: exported.filePath,
                             errorMessage = null,
+                            errorStage = null,
+                            verifiedWidth = meta.width,
+                            verifiedHeight = meta.height,
+                            verifiedFps = meta.fps,
+                            verifiedVideoCodec = meta.videoCodec.name,
+                            verifiedAudioCodec = meta.audioCodec.name,
+                            verifiedBitrateBps = meta.videoBitrateBps ?: meta.totalBitrateBps,
                             updatedAtEpochMs = now
                         )
                     )
                 } catch (e: Exception) {
-                    taskDao.updateStatusAndError(
+                    val msg = locStr(R.string.error_export_failed, e.message ?: "IO")
+                    taskDao.updateFailureWithDiagnostics(
                         taskId = taskId,
                         status = DownloadStatus.FAILED.name,
-                        errorMessage = locStr(R.string.error_export_failed, e.message ?: "IO"),
+                        errorMessage = msg,
+                        errorStage = "EXPORT",
+                        diagnosticReport = buildSimpleDiagnosticReport(task, "EXPORT", e.stackTraceToString()),
                         recVideo = result.outputFile.absolutePath,
                         recAudio = null,
+                        stagingDirPath = null,
                         updatedAt = now
                     )
                 }
             }
             is DownloadResult.QualityMismatchDetected -> {
-                taskDao.updateStatusAndError(
+                val msg = locStr(R.string.error_quality_mismatch, result.expectedResolution, result.actualResolution)
+                taskDao.updateFailureWithDiagnostics(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = locStr(
-                        R.string.error_quality_mismatch,
-                        result.expectedResolution,
-                        result.actualResolution
-                    ),
+                    errorMessage = msg,
+                    errorStage = "QUALITY_VERIFY",
+                    diagnosticReport = buildSimpleDiagnosticReport(task, "QUALITY_VERIFY", msg),
                     recVideo = result.outputFile.absolutePath,
                     recAudio = null,
+                    stagingDirPath = null,
                     updatedAt = now
                 )
             }
@@ -1190,37 +1663,46 @@ class DownloadOrchestrator(
             is DownloadResult.InsufficientStorage -> {
                 val needMb = result.requiredBytes / (1024 * 1024)
                 val availMb = result.availableBytes / (1024 * 1024)
-                taskDao.updateStatusAndError(
+                val msg = locStr(R.string.error_insufficient_storage, needMb, availMb)
+                taskDao.updateFailureWithDiagnostics(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = locStr(R.string.error_insufficient_storage, needMb, availMb),
+                    errorMessage = msg,
+                    errorStage = "STORAGE_CHECK",
+                    diagnosticReport = buildSimpleDiagnosticReport(task, "STORAGE_CHECK", msg),
                     recVideo = null,
                     recAudio = null,
+                    stagingDirPath = null,
                     updatedAt = now
                 )
             }
             is DownloadResult.MuxFailedRecoverable -> {
-                taskDao.updateStatusAndError(
+                val msg = locStr(R.string.error_mux_failed, result.reason)
+                taskDao.updateFailureWithDiagnostics(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
-                    errorMessage = locStr(R.string.error_mux_failed, result.reason),
+                    errorMessage = msg,
+                    errorStage = "MUX",
+                    diagnosticReport = buildSimpleDiagnosticReport(task, "MUX", result.reason),
                     recVideo = result.videoTempFile.absolutePath,
                     recAudio = result.audioTempFile.absolutePath,
+                    stagingDirPath = null,
                     updatedAt = now
                 )
             }
             is DownloadResult.Failed -> {
-                val localizedReason = if (result.reason.startsWith("Media integrity verification failed")) {
-                    locStr(R.string.error_integrity_failed)
-                } else {
-                    result.reason
-                }
-                taskDao.updateStatusAndError(
+                val isIntegrity = result.reason.startsWith("Media integrity verification failed")
+                val stage = if (isIntegrity) "VERIFY" else "DOWNLOAD"
+                val localizedReason = if (isIntegrity) locStr(R.string.error_integrity_failed) else result.reason
+                taskDao.updateFailureWithDiagnostics(
                     taskId = taskId,
                     status = DownloadStatus.FAILED.name,
                     errorMessage = localizedReason,
+                    errorStage = stage,
+                    diagnosticReport = buildSimpleDiagnosticReport(task, stage, result.reason),
                     recVideo = result.recoverableTempFile?.absolutePath,
                     recAudio = null,
+                    stagingDirPath = null,
                     updatedAt = now
                 )
             }
@@ -1235,16 +1717,105 @@ class DownloadOrchestrator(
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    suspend fun deleteHistoryItem(historyId: String, alsoDeleteFile: Boolean) {
-        val item = historyDao.getById(historyId) ?: return
-        if (alsoDeleteFile) {
-            storageExporter.deleteExportedMedia(item.contentUri, item.filePath)
+    /**
+     * Safely deletes 1..N history records.
+     * - Default (`alsoDeleteFiles = false`) deletes ONLY DB records.
+     * - When `alsoDeleteFiles = true`, checks whether ANY remaining history record shares the same
+     *   `contentUri` or `filePath` so shared media files are NEVER accidentally deleted.
+     */
+    suspend fun deleteHistoryItems(ids: List<String>, alsoDeleteFiles: Boolean): HistoryDeleteReport = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext HistoryDeleteReport(0, 0, 0, 0)
+        val entities = historyDao.getByIds(ids)
+        if (entities.isEmpty()) return@withContext HistoryDeleteReport(0, 0, 0, 0)
+
+        var deletedFiles = 0
+        var skippedShared = 0
+        var failedFiles = 0
+
+        if (alsoDeleteFiles) {
+            val idsToDeleteByUri = entities.mapNotNull { it.contentUri }.groupingBy { it }.eachCount()
+            val idsToDeleteByPath = entities.mapNotNull { it.filePath }.groupingBy { it }.eachCount()
+            val processedTargets = hashSetOf<String>()
+
+            for (entity in entities) {
+                val targetKey = entity.contentUri ?: entity.filePath ?: continue
+                if (!processedTargets.add(targetKey)) continue
+
+                val externalUriRefs = entity.contentUri?.let { uri ->
+                    (historyDao.countByContentUri(uri) - (idsToDeleteByUri[uri] ?: 0)).coerceAtLeast(0)
+                } ?: 0
+                val externalPathRefs = entity.filePath?.let { path ->
+                    (historyDao.countByFilePath(path) - (idsToDeleteByPath[path] ?: 0)).coerceAtLeast(0)
+                } ?: 0
+
+                if (externalUriRefs > 0 || externalPathRefs > 0) {
+                    skippedShared++
+                } else {
+                    val ok = storageExporter.deleteExportedMedia(entity.contentUri, entity.filePath)
+                    if (ok) deletedFiles++ else failedFiles++
+                }
+            }
         }
-        historyDao.deleteById(historyId)
+
+        historyDao.deleteByIds(ids)
+        HistoryDeleteReport(
+            deletedRecords = entities.size,
+            deletedFiles = deletedFiles,
+            skippedSharedFiles = skippedShared,
+            failedFileDeletes = failedFiles
+        )
     }
+
+    suspend fun deleteHistoryItem(historyId: String, alsoDeleteFile: Boolean): HistoryDeleteReport =
+        deleteHistoryItems(listOf(historyId), alsoDeleteFile)
 
     suspend fun clearCompletedTasks() {
         taskDao.clearFinished()
+    }
+
+    private fun loadStagingManifest(file: File): SlideshowStagingManifest? {
+        if (!file.exists()) return null
+        return runCatching { json.decodeFromString<SlideshowStagingManifest>(file.readText()) }.getOrNull()
+    }
+
+    private fun saveStagingManifest(file: File, manifest: SlideshowStagingManifest) {
+        runCatching { file.writeText(json.encodeToString(manifest)) }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun directorySizeBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        return file.listFiles()?.sumOf { directorySizeBytes(it) } ?: 0L
+    }
+
+    private fun buildSimpleDiagnosticReport(task: DownloadTaskEntity, stage: String, rawDetail: String): String {
+        val raw = buildString {
+            appendLine("=== YuaDL Task Diagnostic Report (Sanitized) ===")
+            appendLine("appVersion=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("device=${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
+            appendLine("platform=${task.platform}")
+            appendLine("itemId=${task.itemId}")
+            appendLine("mediaType=${task.mediaType}")
+            appendLine("deliveryType=${task.deliveryType}")
+            appendLine("formatLabel=${task.formatLabel}")
+            appendLine("canonicalUrl=${task.canonicalUrl}")
+            appendLine("stage=$stage")
+            appendLine("detail=$rawDetail")
+        }
+        return DiagnosticsSanitizer.sanitize(raw)
     }
 
     companion object {
@@ -1252,6 +1823,41 @@ class DownloadOrchestrator(
         const val MEDIA_TYPE_IMAGE = "IMAGE"
         const val MEDIA_TYPE_AUDIO = "AUDIO"
         const val MEDIA_TYPE_SYNTH_VIDEO = "SYNTH_VIDEO"
+
+        private val ACTIVE_STATUS_NAMES = setOf(
+            DownloadStatus.QUEUED.name,
+            DownloadStatus.DOWNLOADING.name,
+            DownloadStatus.PAUSED.name,
+            DownloadStatus.MUXING.name,
+            DownloadStatus.COMPOSING.name,
+            DownloadStatus.VERIFYING.name
+        )
+
+        private const val STAGING_TTL_MS = 7L * 24L * 60L * 60L * 1000L // 7 days
+        private const val MAX_STAGING_CACHE_BYTES = 1536L * 1024L * 1024L // 1.5 GB
         private val RESOLUTION_REGEX = Regex("""(\d{3,4})x(\d{3,4})""")
+
+        /**
+         * Identifies legacy Beta.4 failed Douyin VIDEO records that mistakenly pointed to a photo-note
+         * audio URL (e.g. `tos-cn-ve-2774` / `/playwm/?video_id=http...` / `/note/`).
+         * Prevents blind retry from downloading audio as a corrupt MP4!
+         */
+        fun isLegacyMisclassifiedPhotoNoteVideo(task: DownloadTaskEntity): Boolean {
+            if (task.mediaType != MEDIA_TYPE_VIDEO) return false
+            if (task.deliveryType == StreamDeliveryType.LOCAL_SLIDESHOW_SYNTH.name) return false
+            if (!task.platform.equals("DOUYIN", ignoreCase = true)) return false
+            val urlLower = task.videoUrl.lowercase()
+            if (urlLower.contains("tos-cn-ve-2774")) return true
+            if (urlLower.contains("video_id=http")) return true
+            if (task.canonicalUrl.contains("/note/", ignoreCase = true)) return true
+            if (task.qualityTier.equals("Unknown", ignoreCase = true) &&
+                (task.errorMessage?.contains("integrity", ignoreCase = true) == true ||
+                    task.errorMessage?.contains("完整性", ignoreCase = true) == true ||
+                    task.errorMessage?.contains("容器", ignoreCase = true) == true)
+            ) {
+                return true
+            }
+            return false
+        }
     }
 }

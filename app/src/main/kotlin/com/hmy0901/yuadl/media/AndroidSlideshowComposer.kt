@@ -15,56 +15,196 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
+import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.core.downloader.DownloadControlHandle
+import com.hmy0901.yuadl.core.media.EncoderConstraint
 import com.hmy0901.yuadl.core.media.PhotoDimension
 import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.core.media.SlideshowPlanCalculator
+import com.hmy0901.yuadl.core.model.DiagnosticsSanitizer
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
+import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToLong
+
+data class DeviceEncoderCapabilities(
+    val hevcBest: EncoderConstraint?,
+    val avcBest: EncoderConstraint?,
+    val allScannedEncoders: List<String> = emptyList()
+) {
+    val supportsHevc: Boolean get() = hevcBest != null
+    val supportsAvc: Boolean get() = avcBest != null
+
+    fun pickFor(pref: SlideshowVideoCodecPreference): EncoderConstraint? = when (pref) {
+        SlideshowVideoCodecPreference.HEVC -> hevcBest ?: avcBest
+        SlideshowVideoCodecPreference.H264 -> avcBest ?: hevcBest
+    }
+}
 
 sealed class SlideshowComposeResult {
     data class Success(
         val outputFile: File,
         val plan: SlideshowPlan,
-        val audioIncluded: Boolean
+        val audioIncluded: Boolean,
+        val audioTranscoded: Boolean,
+        val encoderName: String,
+        val usedSurfacePath: Boolean,
+        val diagnosticReport: String
     ) : SlideshowComposeResult()
 
     data object Cancelled : SlideshowComposeResult()
-    data class EncoderUnsupported(val reason: String) : SlideshowComposeResult()
-    data class Failed(val reason: String, val cause: Throwable? = null) : SlideshowComposeResult()
+
+    data class EncoderUnsupported(
+        val reason: String,
+        val stage: String,
+        val diagnosticReport: String
+    ) : SlideshowComposeResult()
+
+    data class Failed(
+        val reason: String,
+        val stage: String,
+        val diagnosticReport: String,
+        val cause: Throwable? = null
+    ) : SlideshowComposeResult()
 }
 
 /**
  * Lightweight native Android slideshow composer built exclusively on Android framework
- * MediaCodec + MediaMuxer + MediaExtractor + BitmapFactory (zero FFmpeg APK bloat).
+ * MediaCodec + EGL14/GLES2 Surface + MediaMuxer + MediaExtractor + BitmapFactory (zero FFmpeg APK bloat).
  *
- * Key properties:
- * - Explicitly local re-encoded H.264/AAC MP4 (NOT a platform original stream)
- * - Preserves photo aspect ratio via letterbox/pillarbox (never crops original photos)
- * - Handles EXIF orientation and power-of-2 BitmapFactory downsampling to prevent OOM
- * - Uses MediaCodec.getInputImage() with COLOR_FormatYUV420Flexible for universal vendor stride support
- * - Losslessly copies AAC audio when source is M4A/AAC, or transcodes MP3/other audio via MediaCodec
+ * Key beta.6 upgrades:
+ * - Queries real MediaCodecInfo.VideoCapabilities (HEVC & H.264, skips `.secure` encoders)
+ * - Primary path uses COLOR_FormatSurface + EGL14/GLES2 + EGLExt.eglPresentationTimeANDROID
+ *   to eliminate vendor YUV420 NV12/UBWC stride bugs and accelerate 4K/2K encoding
+ * - Single-pass muxing (Video + lossless AAC copy or MediaCodec AAC transcode) with dynamic buffer sizing
+ * - Enforces strictly monotonic PTS, KEY_MAX_B_FRAMES=0, explicit SDR BT.709 tags, and sanitized Muxer flags
+ * - Captures privacy-sanitized stage-by-stage diagnostic reports without requiring Root/ADB
  */
 class AndroidSlideshowComposer {
 
-    fun findCompatibleAvcEncoderName(): String? {
+    fun queryDeviceCapabilities(): DeviceEncoderCapabilities {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        val hevcCandidates = mutableListOf<EncoderConstraint>()
+        val avcCandidates = mutableListOf<EncoderConstraint>()
+        val summaryLines = mutableListOf<String>()
+
         for (info in list.codecInfos) {
             if (!info.isEncoder) continue
-            if (info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) continue
-            val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
-            if (caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)) {
-                return info.name
+            val nameLower = info.name.lowercase()
+            // Never pick secure/DRM encoders for local file export
+            if (nameLower.contains(".secure") || nameLower.contains("drm")) continue
+
+            for (type in info.supportedTypes) {
+                val isHevc = type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+                val isAvc = type.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+                if (!isHevc && !isAvc) continue
+
+                val caps = runCatching { info.getCapabilitiesForType(type) }.getOrNull() ?: continue
+                val vc = caps.videoCapabilities ?: continue
+                val supportsSurface = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                val supportsYuv = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                if (!supportsSurface && !supportsYuv) continue
+
+                val constraint = EncoderConstraint(
+                    codecName = info.name,
+                    mimeType = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC,
+                    isHardwareAccelerated = info.isHardwareAccelerated && !info.isSoftwareOnly,
+                    supportsSurfaceInput = supportsSurface,
+                    supportsYuv420Flexible = supportsYuv,
+                    minWidth = vc.supportedWidths.lower,
+                    maxWidth = vc.supportedWidths.upper,
+                    minHeight = vc.supportedHeights.lower,
+                    maxHeight = vc.supportedHeights.upper,
+                    widthAlignment = vc.widthAlignment.coerceAtLeast(2),
+                    heightAlignment = vc.heightAlignment.coerceAtLeast(2),
+                    minBitrateBps = vc.bitrateRange.lower,
+                    maxBitrateBps = vc.bitrateRange.upper,
+                    maxSupportedFps = vc.supportedFrameRates.upper.toDouble()
+                )
+                summaryLines += "${info.name} [$type] hw=${constraint.isHardwareAccelerated} surface=$supportsSurface yuv=$supportsYuv " +
+                    "w=${constraint.minWidth}..${constraint.maxWidth} h=${constraint.minHeight}..${constraint.maxHeight} " +
+                    "align=${constraint.widthAlignment}x${constraint.heightAlignment} br=${constraint.minBitrateBps}..${constraint.maxBitrateBps}"
+
+                if (isHevc) hevcCandidates += constraint else avcCandidates += constraint
             }
         }
-        return null
+
+        val comparator = compareByDescending<EncoderConstraint> { it.isHardwareAccelerated }
+            .thenByDescending { it.supportsSurfaceInput }
+            .thenByDescending { it.maxWidth.toLong() * it.maxHeight.toLong() }
+            .thenByDescending { it.maxBitrateBps }
+
+        return DeviceEncoderCapabilities(
+            hevcBest = hevcCandidates.sortedWith(comparator).firstOrNull(),
+            avcBest = avcCandidates.sortedWith(comparator).firstOrNull(),
+            allScannedEncoders = summaryLines
+        )
+    }
+
+    fun findCompatibleEncoder(
+        pref: SlideshowVideoCodecPreference,
+        width: Int,
+        height: Int,
+        fps: Int
+    ): EncoderConstraint? {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        val desiredMime = if (pref == SlideshowVideoCodecPreference.HEVC) {
+            MediaFormat.MIMETYPE_VIDEO_HEVC
+        } else {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+
+        fun scanForMime(targetMime: String): EncoderConstraint? {
+            val matches = mutableListOf<EncoderConstraint>()
+            for (info in list.codecInfos) {
+                if (!info.isEncoder) continue
+                val nameLower = info.name.lowercase()
+                if (nameLower.contains(".secure") || nameLower.contains("drm")) continue
+                if (info.supportedTypes.none { it.equals(targetMime, ignoreCase = true) }) continue
+                val caps = runCatching { info.getCapabilitiesForType(targetMime) }.getOrNull() ?: continue
+                val vc = caps.videoCapabilities ?: continue
+                val supportsSurface = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                val supportsYuv = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                if (!supportsSurface && !supportsYuv) continue
+                val sizeRateOk = runCatching { vc.areSizeAndRateSupported(width, height, fps.toDouble()) }.getOrDefault(false) ||
+                    runCatching { vc.isSizeSupported(width, height) }.getOrDefault(false)
+                if (!sizeRateOk) continue
+
+                val maxFpsAtSize = runCatching { vc.getSupportedFrameRatesFor(width, height).upper }.getOrDefault(vc.supportedFrameRates.upper.toDouble())
+                matches += EncoderConstraint(
+                    codecName = info.name,
+                    mimeType = targetMime,
+                    isHardwareAccelerated = info.isHardwareAccelerated && !info.isSoftwareOnly,
+                    supportsSurfaceInput = supportsSurface,
+                    supportsYuv420Flexible = supportsYuv,
+                    minWidth = vc.supportedWidths.lower,
+                    maxWidth = vc.supportedWidths.upper,
+                    minHeight = vc.supportedHeights.lower,
+                    maxHeight = vc.supportedHeights.upper,
+                    widthAlignment = vc.widthAlignment.coerceAtLeast(2),
+                    heightAlignment = vc.heightAlignment.coerceAtLeast(2),
+                    minBitrateBps = vc.bitrateRange.lower,
+                    maxBitrateBps = vc.bitrateRange.upper,
+                    maxSupportedFps = maxFpsAtSize
+                )
+            }
+            return matches.sortedWith(
+                compareByDescending<EncoderConstraint> { it.isHardwareAccelerated }
+                    .thenByDescending { it.supportsSurfaceInput }
+                    .thenByDescending { it.maxBitrateBps }
+            ).firstOrNull()
+        }
+
+        return scanForMime(desiredMime)
     }
 
     suspend fun compose(
@@ -75,151 +215,291 @@ class AndroidSlideshowComposer {
         control: DownloadControlHandle = DownloadControlHandle(),
         onProgress: (Int) -> Unit = {}
     ): SlideshowComposeResult = withContext(Dispatchers.IO) {
-        if (photoFiles.isEmpty()) {
-            return@withContext SlideshowComposeResult.Failed("No photos provided for slideshow synthesis")
-        }
-        val encoderName = findCompatibleAvcEncoderName()
-            ?: return@withContext SlideshowComposeResult.EncoderUnsupported(
-                "Device does not expose an H.264 MediaCodec encoder supporting COLOR_FormatYUV420Flexible"
-            )
+        val diag = DiagnosticRecorder()
+        var currentStage = "INIT"
+        val aacTempFile = File(outputFile.parentFile, "${outputFile.name}.aac.tmp")
 
-        // Step 1: Read photo dimensions (bounds only — zero pixel memory!) + EXIF orientation
-        val photoDims = photoFiles.map { file ->
-            readDisplayDimensions(file)
-        }
-        val audioDurationMs = audioFile?.takeIf { it.exists() && it.length() > 64L }?.let { probeAudioDurationMs(it) }
-        val plan = SlideshowPlanCalculator.buildPlan(photoDims, options, audioDurationMs)
-
-        val videoOnlyFile = File(outputFile.parentFile, "${outputFile.name}.vidonly.tmp")
-        val aacAudioFile = File(outputFile.parentFile, "${outputFile.name}.audio.tmp")
         try {
-            if (videoOnlyFile.exists()) videoOnlyFile.delete()
+            diag.kv("appVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            diag.kv("device", "${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, ABI=${Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"})")
+            diag.kv("photoCount", photoFiles.size.toString())
+            diag.kv("options", options.toString())
+
+            if (photoFiles.isEmpty()) {
+                return@withContext SlideshowComposeResult.Failed(
+                    reason = "No photos provided for slideshow synthesis",
+                    stage = currentStage,
+                    diagnosticReport = diag.build("EMPTY_INPUT", null)
+                )
+            }
+
+            // Stage 1: Inspect input photos (bounds + EXIF, zero pixel memory)
+            currentStage = "ASSET_INSPECT"
+            val exifRotatedCount = intArrayOf(0)
+            val photoDims = photoFiles.mapIndexed { idx, file ->
+                if (!file.exists() || file.length() < 12L) {
+                    throw IllegalStateException("Photo #${idx + 1} missing or empty (${file.name})")
+                }
+                val (dim, orient) = readDisplayDimensionsWithExif(file)
+                if (orient != ExifInterface.ORIENTATION_NORMAL && orient != ExifInterface.ORIENTATION_UNDEFINED) {
+                    exifRotatedCount[0]++
+                }
+                dim
+            }
+            val minW = photoDims.minOf { it.width }
+            val maxW = photoDims.maxOf { it.width }
+            val minH = photoDims.minOf { it.height }
+            val maxH = photoDims.maxOf { it.height }
+            diag.kv("inputPhotoDims", "w=$minW..$maxW, h=$minH..$maxH, exifOriented=${exifRotatedCount[0]}")
+
+            // Stage 2: Query real MediaCodec capabilities
+            currentStage = "CAPABILITY_QUERY"
+            val deviceCaps = queryDeviceCapabilities()
+            diag.kv("availableEncoders", deviceCaps.allScannedEncoders.joinToString(" | ").ifBlank { "NONE" })
+
+            val initialConstraint = deviceCaps.pickFor(options.videoCodec)
+            if (initialConstraint == null) {
+                return@withContext SlideshowComposeResult.EncoderUnsupported(
+                    reason = "No compatible HEVC or H.264 MediaCodec encoder found on device",
+                    stage = currentStage,
+                    diagnosticReport = diag.build("ENCODER_UNSUPPORTED", null)
+                )
+            }
+
+            // Stage 3: Build plan validated against encoder constraints
+            currentStage = "PLAN_BUILD"
+            val audioDurationMs = audioFile?.takeIf { it.exists() && it.length() > 64L }?.let { probeAudioDurationMs(it) }
+            diag.kv("audioFile", if (audioFile != null && audioFile.exists()) "present size=${audioFile.length()} durMs=$audioDurationMs" else "none")
+
+            val initialPlan = SlideshowPlanCalculator.buildPlan(photoDims, options, audioDurationMs, initialConstraint)
+            // Re-verify exact (width, height, fps) support with VideoCapabilities.areSizeAndRateSupported
+            val exactEncoder = findCompatibleEncoder(initialPlan.videoCodec, initialPlan.canvasWidth, initialPlan.canvasHeight, initialPlan.fps)
+                ?: findCompatibleEncoder(SlideshowVideoCodecPreference.H264, initialPlan.canvasWidth, initialPlan.canvasHeight, initialPlan.fps)
+                ?: initialConstraint
+            val plan = SlideshowPlanCalculator.buildPlan(photoDims, options, audioDurationMs, exactEncoder)
+
+            diag.kv("selectedEncoder", "${exactEncoder.codecName} (mime=${exactEncoder.mimeType}, hw=${exactEncoder.isHardwareAccelerated}, surface=${exactEncoder.supportsSurfaceInput}, yuv=${exactEncoder.supportsYuv420Flexible})")
+            diag.kv("plan", "canvas=${plan.canvasWidth}x${plan.canvasHeight} fps=${plan.fps} videoBitrate=${plan.videoBitrateBps} totalMs=${plan.totalDurationMs} estBytes=${plan.estimatedFileSizeBytes} includeAudio=${plan.includeAudio} loops=${plan.audioLoopCount}")
+            if (plan.adjustments.isNotEmpty()) {
+                diag.kv("planAdjustments", plan.adjustments.joinToString("; ") { "${it.code}:${it.requested}->${it.actual}" })
+            }
+
+            // Stage 4: Check disk space (estimated output + 64 MB safety buffer)
+            currentStage = "STORAGE_CHECK"
+            val usableBytes = (outputFile.parentFile ?: outputFile).usableSpace
+            val neededBytes = plan.estimatedFileSizeBytes + 64L * 1024L * 1024L
+            diag.kv("storage", "usableBytes=$usableBytes estimatedNeededBytes=$neededBytes")
+            if (usableBytes in 1 until neededBytes) {
+                throw IllegalStateException("Insufficient storage: need ~${neededBytes / (1024 * 1024)} MB, available ${usableBytes / (1024 * 1024)} MB")
+            }
+
+            // Stage 5: Prepare audio BEFORE starting muxer (enables single-pass MP4 muxing!)
+            currentStage = "AUDIO_PREPARE"
+            var preparedAudio: PreparedAudio? = null
+            if (plan.includeAudio && audioFile != null && audioFile.exists()) {
+                preparedAudio = prepareAacAudio(audioFile, aacTempFile, plan.totalDurationMs, control, diag)
+                if (control.isCancelled) return@withContext SlideshowComposeResult.Cancelled
+                diag.kv("preparedAudio", preparedAudio?.let { "ok transcoded=${it.transcoded} format=${it.format}" } ?: "unavailable (falling back to silent)")
+            }
+
             if (outputFile.exists()) outputFile.delete()
 
-            // Step 2: Encode photo sequence to H.264 elementary MP4 via MediaCodec + MediaMuxer
-            encodePhotosToMp4(
-                encoderName = encoderName,
+            // Stage 6: Single-pass Video Encode + Interleaved/Sequential Mux (Surface primary, ByteBuffer fallback)
+            val useSurface = exactEncoder.supportsSurfaceInput
+            diag.kv("encodeInputPath", if (useSurface) "EGL_SURFACE (COLOR_FormatSurface)" else "BYTE_BUFFER (COLOR_FormatYUV420Flexible)")
+
+            val encodeStats = encodeAndMuxSinglePass(
+                encoder = exactEncoder,
                 photoFiles = photoFiles,
                 plan = plan,
-                outputMp4 = videoOnlyFile,
+                preparedAudio = preparedAudio,
+                outputMp4 = outputFile,
+                useSurfaceInput = useSurface,
                 control = control,
-                onProgress = { videoPct ->
-                    onProgress((videoPct * if (plan.includeAudio) 0.85 else 0.98).toInt().coerceIn(0, 99))
-                }
+                diag = diag,
+                onStage = { currentStage = it },
+                onProgress = onProgress
             )
+
             if (control.isCancelled) {
-                videoOnlyFile.delete()
+                outputFile.delete()
                 return@withContext SlideshowComposeResult.Cancelled
             }
 
-            // Step 3: Mux audio (direct AAC copy if M4A/AAC, or MediaCodec decode->AAC encode if MP3)
-            var audioIncluded = false
-            if (plan.includeAudio && audioFile != null && audioFile.exists()) {
-                val preparedAudio = prepareAacAudioSource(audioFile, aacAudioFile, plan.totalDurationMs, control)
-                if (control.isCancelled) {
-                    videoOnlyFile.delete()
-                    aacAudioFile.delete()
-                    return@withContext SlideshowComposeResult.Cancelled
-                }
-                if (preparedAudio != null) {
-                    muxVideoAndLoopedAudio(
-                        videoMp4 = videoOnlyFile,
-                        audioFile = preparedAudio,
-                        outputMp4 = outputFile,
-                        targetDurationUs = plan.totalDurationMs * 1000L
-                    )
-                    audioIncluded = true
-                } else {
-                    // Graceful fallback: deliver silent video rather than failing completely if audio codec unsupported
-                    videoOnlyFile.copyTo(outputFile, overwrite = true)
-                }
-            } else {
-                if (!videoOnlyFile.renameTo(outputFile)) {
-                    videoOnlyFile.copyTo(outputFile, overwrite = true)
-                    videoOnlyFile.delete()
-                }
-            }
-
+            diag.kv("encodeStats", encodeStats)
             onProgress(100)
             SlideshowComposeResult.Success(
                 outputFile = outputFile,
                 plan = plan,
-                audioIncluded = audioIncluded
+                audioIncluded = preparedAudio != null,
+                audioTranscoded = preparedAudio?.transcoded == true,
+                encoderName = exactEncoder.codecName,
+                usedSurfacePath = useSurface,
+                diagnosticReport = diag.build("SUCCESS", null)
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             outputFile.delete()
             SlideshowComposeResult.Cancelled
         } catch (e: Exception) {
             outputFile.delete()
-            SlideshowComposeResult.Failed("Local slideshow encoding failed: ${e.message ?: e::class.simpleName}", e)
+            val detail = "${e::class.simpleName}: ${e.message ?: "no message"}"
+            SlideshowComposeResult.Failed(
+                reason = "[$currentStage] $detail",
+                stage = currentStage,
+                diagnosticReport = diag.build(currentStage, e),
+                cause = e
+            )
         } finally {
-            videoOnlyFile.delete()
-            aacAudioFile.delete()
+            aacTempFile.delete()
         }
     }
 
-    private suspend fun encodePhotosToMp4(
-        encoderName: String,
+    private data class PreparedAudio(
+        val file: File,
+        val trackIndex: Int,
+        val format: MediaFormat,
+        val transcoded: Boolean
+    )
+
+    private suspend fun encodeAndMuxSinglePass(
+        encoder: EncoderConstraint,
         photoFiles: List<File>,
         plan: SlideshowPlan,
+        preparedAudio: PreparedAudio?,
         outputMp4: File,
+        useSurfaceInput: Boolean,
         control: DownloadControlHandle,
+        diag: DiagnosticRecorder,
+        onStage: (String) -> Unit,
         onProgress: (Int) -> Unit
-    ) {
+    ): String {
         val width = plan.canvasWidth
         val height = plan.canvasHeight
         val fps = plan.fps
-        val bitrate = max(3_000_000, ((width.toLong() * height.toLong() * 3L)).toInt().coerceAtMost(8_000_000))
-
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        val colorFormat = if (useSurfaceInput) {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        } else {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
         }
 
-        val codec = MediaCodec.createByCodecName(encoderName)
+        val format = MediaFormat.createVideoFormat(encoder.mimeType, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
+            setInteger(MediaFormat.KEY_BIT_RATE, plan.videoBitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // Honest SDR BT.709 signaling (never fake HDR or 10-bit)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            // Disable B-frames so presentation timestamps stay strictly monotonic in MediaMuxer
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        }
+        diag.kv("configuredVideoFormat", format.toString())
+
+        onStage("ENCODER_CREATE")
+        val codec = MediaCodec.createByCodecName(encoder.codecName)
+        var inputSurface: android.view.Surface? = null
+        var eglRenderer: EglSurfaceRenderer? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var videoTrackIndex = -1
+        var audioTrackIndex = -1
+        var lastVideoPtsUs = -1L
+        var videoSamplesWritten = 0L
+        var audioSamplesWritten = 0L
+        var lastAudioPtsUs = -1L
+        var activePhotoIdx = -1
 
         val canvasBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(canvasBitmap)
         val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val argbPixels = IntArray(width * height)
+        val argbPixels = if (!useSurfaceInput) IntArray(width * height) else null
 
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            onStage("ENCODER_CONFIGURE")
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (cfgErr: Exception) {
+                // Retry once without optional keys (some vendor codecs reject KEY_MAX_B_FRAMES or color keys)
+                diag.kv("configureRetryNote", "Initial configure failed (${cfgErr::class.simpleName}: ${cfgErr.message}); retrying minimal SDR MediaFormat")
+                val minimalFormat = MediaFormat.createVideoFormat(encoder.mimeType, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
+                    setInteger(MediaFormat.KEY_BIT_RATE, plan.videoBitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+                diag.kv("configuredVideoFormatMinimal", minimalFormat.toString())
+                codec.configure(minimalFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+
+            if (useSurfaceInput) {
+                onStage("EGL_SURFACE_INIT")
+                inputSurface = codec.createInputSurface()
+                eglRenderer = EglSurfaceRenderer(inputSurface, width, height).apply { init() }
+            }
+
+            onStage("ENCODER_START")
             codec.start()
+
+            onStage("MUXER_CREATE")
             muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
             val bufferInfo = MediaCodec.BufferInfo()
+            val writeInfo = MediaCodec.BufferInfo()
             val frameDurationUs = 1_000_000L / fps
             val totalFrames = max(1L, ((plan.totalDurationMs * fps) / 1000.0).roundToLong())
             var emittedFrames = 0L
 
             fun drainEncoder(endOfStream: Boolean) {
+                val timeoutUs = if (endOfStream) 10_000L else 0L
+                var emptyEosPolls = 0
                 while (true) {
-                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) return
+                            emptyEosPolls++
+                            if (emptyEosPolls > 500) return // 5s safety cap against stalled encoder EOS
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
-                                videoTrackIndex = muxer!!.addTrack(codec.outputFormat)
+                                onStage("MUXER_ADD_TRACK")
+                                val outFmt = codec.outputFormat
+                                diag.kv("encoderOutputFormat", outFmt.toString())
+                                videoTrackIndex = muxer!!.addTrack(outFmt)
+                                if (preparedAudio != null) {
+                                    audioTrackIndex = muxer!!.addTrack(preparedAudio.format)
+                                }
+                                diag.kv("muxerTracks", "video=$videoTrackIndex audio=$audioTrackIndex")
+                                onStage("MUXER_START")
                                 muxer!!.start()
                                 muxerStarted = true
                             }
                         }
                         outIdx >= 0 -> {
+                            emptyEosPolls = 0
                             val outBuf = codec.getOutputBuffer(outIdx)
-                            if (outBuf != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
+                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            if (outBuf != null && !isConfig && bufferInfo.size > 0 && muxerStarted) {
+                                onStage("MUXER_WRITE_VIDEO")
+                                val safePts = if (bufferInfo.presentationTimeUs <= lastVideoPtsUs) {
+                                    lastVideoPtsUs + frameDurationUs
+                                } else {
+                                    bufferInfo.presentationTimeUs
+                                }
+                                val safeFlags = if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else {
+                                    0
+                                }
                                 outBuf.position(bufferInfo.offset)
                                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                muxer!!.writeSampleData(videoTrackIndex, outBuf, bufferInfo)
+                                writeInfo.set(bufferInfo.offset, bufferInfo.size, safePts, safeFlags)
+                                muxer!!.writeSampleData(videoTrackIndex, outBuf, writeInfo)
+                                lastVideoPtsUs = safePts
+                                videoSamplesWritten++
                             }
-                            val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                             codec.releaseOutputBuffer(outIdx, false)
                             if (isEos) return
                         }
@@ -227,62 +507,106 @@ class AndroidSlideshowComposer {
                 }
             }
 
+            // Encode every photo in exact original order
+            onStage("FRAME_RENDER_ENCODE")
             for (segment in plan.segments) {
                 currentCoroutineContext().ensureActive()
-                if (control.isCancelled) return
+                if (control.isCancelled) return "cancelled"
 
+                activePhotoIdx = segment.photoIndex
                 val photoFile = photoFiles[segment.photoIndex]
-                val decoded = decodeOrientedBitmapSampled(photoFile, width, height)
+                val decoded = decodeOrientedBitmapSampled(
+                    file = photoFile,
+                    reqW = segment.destRect.width,
+                    reqH = segment.destRect.height
+                )
                 canvas.drawColor(Color.BLACK)
                 if (decoded != null) {
                     val dst = Rect(segment.destRect.left, segment.destRect.top, segment.destRect.right, segment.destRect.bottom)
                     canvas.drawBitmap(decoded, null, dst, drawPaint)
                     decoded.recycle()
                 }
-                canvasBitmap.getPixels(argbPixels, 0, width, 0, 0, width, height)
-                val (yPlane, uPlane, vPlane) = SlideshowPlanCalculator.argbToI420(argbPixels, width, height)
 
                 val segmentFrames = max(1, ((segment.durationMs * fps) / 1000.0).roundToLong().toInt())
-                for (f in 0 until segmentFrames) {
-                    currentCoroutineContext().ensureActive()
-                    if (control.isCancelled) return
 
-                    var inputIdx = -1
-                    while (inputIdx < 0) {
+                if (useSurfaceInput) {
+                    eglRenderer!!.uploadBitmapTexture(canvasBitmap)
+                    for (f in 0 until segmentFrames) {
+                        currentCoroutineContext().ensureActive()
+                        if (control.isCancelled) return "cancelled"
+
                         drainEncoder(false)
-                        inputIdx = codec.dequeueInputBuffer(10_000L)
+                        val ptsUs = emittedFrames * frameDurationUs
+                        eglRenderer.renderFrame(ptsUs)
+                        emittedFrames++
+                        drainEncoder(false)
+                        onProgress(((emittedFrames * 88L) / totalFrames).toInt().coerceIn(1, 88))
                     }
-                    val inputImage = codec.getInputImage(inputIdx)
-                    if (inputImage != null) {
-                        writeI420ToMediaImage(inputImage, yPlane, uPlane, vPlane, width, height)
-                    } else {
-                        val buf = codec.getInputBuffer(inputIdx)
-                        if (buf != null) {
-                            buf.clear()
-                            buf.put(yPlane)
-                            buf.put(uPlane)
-                            buf.put(vPlane)
+                } else {
+                    canvasBitmap.getPixels(argbPixels!!, 0, width, 0, 0, width, height)
+                    val (yPlane, uPlane, vPlane) = SlideshowPlanCalculator.argbToI420(argbPixels, width, height)
+                    for (f in 0 until segmentFrames) {
+                        currentCoroutineContext().ensureActive()
+                        if (control.isCancelled) return "cancelled"
+
+                        var inputIdx = -1
+                        while (inputIdx < 0) {
+                            drainEncoder(false)
+                            inputIdx = codec.dequeueInputBuffer(10_000L)
                         }
+                        val ptsUs = emittedFrames * frameDurationUs
+                        val queuedSize = fillYuvInputBufferSafe(codec, inputIdx, yPlane, uPlane, vPlane, width, height)
+                        codec.queueInputBuffer(inputIdx, 0, queuedSize, ptsUs, 0)
+                        emittedFrames++
+                        drainEncoder(false)
+                        onProgress(((emittedFrames * 88L) / totalFrames).toInt().coerceIn(1, 88))
                     }
-                    val ptsUs = emittedFrames * frameDurationUs
-                    val yuvSize = (width * height * 3) / 2
-                    codec.queueInputBuffer(inputIdx, 0, yuvSize, ptsUs, 0)
-                    emittedFrames++
-                    drainEncoder(false)
-                    onProgress(((emittedFrames * 100L) / totalFrames).toInt().coerceIn(0, 99))
                 }
             }
 
             // Signal End-Of-Stream
-            var eosIdx = -1
-            while (eosIdx < 0) {
-                drainEncoder(false)
-                eosIdx = codec.dequeueInputBuffer(10_000L)
+            onStage("ENCODER_EOS")
+            if (useSurfaceInput) {
+                codec.signalEndOfInputStream()
+            } else {
+                var eosIdx = -1
+                while (eosIdx < 0) {
+                    drainEncoder(false)
+                    eosIdx = codec.dequeueInputBuffer(10_000L)
+                }
+                codec.queueInputBuffer(eosIdx, 0, 0, emittedFrames * frameDurationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
-            codec.queueInputBuffer(eosIdx, 0, 0, emittedFrames * frameDurationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             drainEncoder(true)
+
+            // Write audio samples directly into the SAME muxer before stopping (no duplicate video pass!)
+            if (preparedAudio != null && muxerStarted && audioTrackIndex >= 0) {
+                onStage("AUDIO_MUX")
+                val (aCount, aLastPts) = writeLoopedAudioTrack(
+                    preparedAudio = preparedAudio,
+                    muxer = muxer!!,
+                    audioTrackDst = audioTrackIndex,
+                    targetDurationUs = plan.totalDurationMs * 1000L,
+                    control = control
+                )
+                audioSamplesWritten = aCount
+                lastAudioPtsUs = aLastPts
+                onProgress(96)
+            }
+
+            onStage("MUXER_STOP")
+            if (muxerStarted) {
+                muxer!!.stop()
+                muxerStarted = false
+            }
+
+            return "videoSamples=$videoSamplesWritten lastVideoPtsUs=$lastVideoPtsUs audioSamples=$audioSamplesWritten lastAudioPtsUs=$lastAudioPtsUs"
+        } catch (e: Exception) {
+            diag.kv("failureContext", "activePhotoIndex=$activePhotoIdx videoSamples=$videoSamplesWritten lastVideoPtsUs=$lastVideoPtsUs audioSamples=$audioSamplesWritten lastAudioPtsUs=$lastAudioPtsUs muxerStarted=$muxerStarted videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex")
+            throw e
         } finally {
             canvasBitmap.recycle()
+            runCatching { eglRenderer?.release() }
+            runCatching { inputSurface?.release() }
             runCatching { codec.stop() }
             runCatching { codec.release() }
             if (muxerStarted) runCatching { muxer?.stop() }
@@ -290,7 +614,46 @@ class AndroidSlideshowComposer {
         }
     }
 
-    private fun writeI420ToMediaImage(
+    /**
+     * Safe ByteBuffer fallback when COLOR_FormatSurface is unavailable:
+     * reads inputBuffer capacity safely, writes via MediaImage honoring hardware strides,
+     * closes Image cleanly, and queues exact valid size (never exceeding buffer capacity).
+     */
+    private fun fillYuvInputBufferSafe(
+        codec: MediaCodec,
+        inputIdx: Int,
+        yPlane: ByteArray,
+        uPlane: ByteArray,
+        vPlane: ByteArray,
+        width: Int,
+        height: Int
+    ): Int {
+        val rawSize = (width * height * 3) / 2
+        val inputImage = runCatching { codec.getInputImage(inputIdx) }.getOrNull()
+        if (inputImage != null) {
+            try {
+                writeI420ToMediaImageBounded(inputImage, yPlane, uPlane, vPlane, width, height)
+                val yStride = inputImage.planes[0].rowStride
+                // Use exact plane capacity/limit from Y+UV planes safely
+                val yBytes = inputImage.planes[0].buffer.capacity()
+                val uvBytes = inputImage.planes[1].buffer.capacity()
+                return max(rawSize, minOf(yBytes + uvBytes, yStride * height * 3 / 2))
+            } finally {
+                runCatching { inputImage.close() }
+            }
+        }
+        val buf = codec.getInputBuffer(inputIdx) ?: return rawSize
+        buf.clear()
+        val toWrite = minOf(buf.capacity(), rawSize)
+        if (toWrite >= rawSize) {
+            buf.put(yPlane)
+            buf.put(uPlane)
+            buf.put(vPlane)
+        }
+        return toWrite
+    }
+
+    private fun writeI420ToMediaImageBounded(
         image: Image,
         yPlane: ByteArray,
         uPlane: ByteArray,
@@ -299,71 +662,141 @@ class AndroidSlideshowComposer {
         height: Int
     ) {
         val planes = image.planes
-        writePlane(planes[0], yPlane, width, height)
-        writePlane(planes[1], uPlane, width / 2, height / 2)
-        writePlane(planes[2], vPlane, width / 2, height / 2)
+        writePlaneBounded(planes[0], yPlane, width, height)
+        writePlaneBounded(planes[1], uPlane, width / 2, height / 2)
+        writePlaneBounded(planes[2], vPlane, width / 2, height / 2)
     }
 
-    private fun writePlane(plane: Image.Plane, src: ByteArray, planeWidth: Int, planeHeight: Int) {
+    private fun writePlaneBounded(plane: Image.Plane, src: ByteArray, planeWidth: Int, planeHeight: Int) {
         val buf = plane.buffer
+        val limit = buf.capacity()
         val rowStride = plane.rowStride
         val pixelStride = plane.pixelStride
-        if (pixelStride == 1 && rowStride == planeWidth) {
-            buf.position(0)
+        if (pixelStride == 1 && rowStride == planeWidth && planeWidth * planeHeight <= limit) {
+            buf.clear()
             buf.put(src, 0, planeWidth * planeHeight)
             return
         }
-        val rowBuf = ByteArray(planeWidth)
         for (row in 0 until planeHeight) {
             val srcOff = row * planeWidth
             val dstRowOff = row * rowStride
             if (pixelStride == 1) {
+                val safeLen = minOf(planeWidth, (limit - dstRowOff).coerceAtLeast(0))
+                if (safeLen <= 0) break
                 buf.position(dstRowOff)
-                System.arraycopy(src, srcOff, rowBuf, 0, planeWidth)
-                buf.put(rowBuf)
+                buf.put(src, srcOff, safeLen)
             } else {
                 for (col in 0 until planeWidth) {
-                    buf.put(dstRowOff + col * pixelStride, src[srcOff + col])
+                    val idx = dstRowOff + col * pixelStride
+                    if (idx >= limit) break
+                    buf.put(idx, src[srcOff + col])
                 }
             }
         }
     }
 
-    /**
-     * Returns [audioFile] directly if it is already MP4-muxable AAC (`audio/mp4a-latm`),
-     * or transcodes MP3/other decodable audio into an AAC M4A temp file via native MediaCodec.
-     */
-    private suspend fun prepareAacAudioSource(
+    private suspend fun prepareAacAudio(
         audioFile: File,
         tempAacOut: File,
         maxDurationMs: Long,
-        control: DownloadControlHandle
-    ): File? {
+        control: DownloadControlHandle,
+        diag: DiagnosticRecorder
+    ): PreparedAudio? {
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(audioFile.absolutePath)
-            var audioTrackIdx = -1
-            var audioFmt: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("audio/")) {
-                    audioTrackIdx = i
-                    audioFmt = fmt
-                    break
-                }
-            }
-            if (audioTrackIdx < 0 || audioFmt == null) return null
+            val audioTrackIdx = findTrackByPrefix(extractor, "audio/")
+            if (audioTrackIdx < 0) return null
+            val audioFmt = extractor.getTrackFormat(audioTrackIdx)
             val mime = audioFmt.getString(MediaFormat.KEY_MIME).orEmpty()
-            if (mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) {
-                return audioFile
+            diag.kv("sourceAudioFormat", audioFmt.toString())
+
+            if (mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true) && audioFmt.containsKey("csd-0")) {
+                return PreparedAudio(file = audioFile, trackIndex = audioTrackIdx, format = audioFmt, transcoded = false)
             }
-            // Transcode MP3/OGG/etc. to AAC M4A using native MediaCodec
-            return transcodeAudioToAacM4a(audioFile, audioTrackIdx, audioFmt, tempAacOut, maxDurationMs, control)
-        } catch (_: Exception) {
+
+            // Transcode MP3/OGG/AAC-without-csd0 into clean AAC LC M4A
+            val transcoded = transcodeAudioToAacM4a(audioFile, audioTrackIdx, audioFmt, tempAacOut, maxDurationMs, control)
+                ?: return null
+            val outExt = MediaExtractor()
+            try {
+                outExt.setDataSource(transcoded.absolutePath)
+                val outIdx = findTrackByPrefix(outExt, "audio/")
+                if (outIdx < 0) return null
+                return PreparedAudio(file = transcoded, trackIndex = outIdx, format = outExt.getTrackFormat(outIdx), transcoded = true)
+            } finally {
+                runCatching { outExt.release() }
+            }
+        } catch (e: Exception) {
+            diag.kv("audioPrepareError", "${e::class.simpleName}: ${e.message}")
             return null
         } finally {
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun writeLoopedAudioTrack(
+        preparedAudio: PreparedAudio,
+        muxer: MediaMuxer,
+        audioTrackDst: Int,
+        targetDurationUs: Long,
+        control: DownloadControlHandle
+    ): Pair<Long, Long> {
+        val audioExt = MediaExtractor()
+        try {
+            audioExt.setDataSource(preparedAudio.file.absolutePath)
+            audioExt.selectTrack(preparedAudio.trackIndex)
+
+            val maxInput = runCatching { preparedAudio.format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) }.getOrDefault(256 * 1024)
+            var buffer = ByteBuffer.allocateDirect(max(256 * 1024, maxInput))
+            val info = MediaCodec.BufferInfo()
+            val sampleRate = runCatching { preparedAudio.format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44100).coerceAtLeast(8000)
+            val aacFrameDurUs = (1024L * 1_000_000L) / sampleRate
+
+            var loopOffsetUs = 0L
+            var lastAudioPtsUs = -1L
+            var writtenCount = 0L
+            var loops = 0
+
+            while (loopOffsetUs < targetDurationUs && loops < 100 && !control.isCancelled) {
+                audioExt.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                var passMaxPts = 0L
+                var wroteAny = false
+                while (!control.isCancelled) {
+                    val sampleSize = audioExt.sampleSize
+                    if (sampleSize > buffer.capacity()) {
+                        buffer = ByteBuffer.allocateDirect(minOf(sampleSize.toInt() + 65536, 4 * 1024 * 1024))
+                    }
+                    buffer.clear()
+                    val n = audioExt.readSampleData(buffer, 0)
+                    if (n < 0) break
+                    val rawPts = audioExt.sampleTime.coerceAtLeast(0L)
+                    val outPts = loopOffsetUs + rawPts
+                    if (outPts >= targetDurationUs) {
+                        loopOffsetUs = targetDurationUs
+                        break
+                    }
+                    if (outPts <= lastAudioPtsUs) {
+                        audioExt.advance()
+                        continue
+                    }
+                    info.set(0, n, outPts, 0)
+                    buffer.position(0)
+                    buffer.limit(n)
+                    muxer.writeSampleData(audioTrackDst, buffer, info)
+                    lastAudioPtsUs = outPts
+                    passMaxPts = max(passMaxPts, rawPts)
+                    writtenCount++
+                    wroteAny = true
+                    audioExt.advance()
+                }
+                if (!wroteAny) break
+                loopOffsetUs += passMaxPts + aacFrameDurUs
+                loops++
+            }
+            return writtenCount to lastAudioPtsUs
+        } finally {
+            runCatching { audioExt.release() }
         }
     }
 
@@ -405,9 +838,11 @@ class AndroidSlideshowComposer {
             if (outputM4a.exists()) outputM4a.delete()
             muxer = MediaMuxer(outputM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             var outAudioTrack = -1
+            var lastEncPts = -1L
 
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
+            val safeInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var decoderDone = false
             var encoderDone = false
@@ -478,12 +913,16 @@ class AndroidSlideshowComposer {
                     }
                     encOutIdx >= 0 -> {
                         val outBuf = encoder.getOutputBuffer(encOutIdx)
-                        if (outBuf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0 && muxerStarted) {
+                        val isCfg = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        if (outBuf != null && !isCfg && encInfo.size > 0 && muxerStarted) {
+                            val pts = if (encInfo.presentationTimeUs <= lastEncPts) lastEncPts + 1L else encInfo.presentationTimeUs
                             outBuf.position(encInfo.offset)
                             outBuf.limit(encInfo.offset + encInfo.size)
-                            muxer.writeSampleData(outAudioTrack, outBuf, encInfo)
+                            safeInfo.set(encInfo.offset, encInfo.size, pts, 0)
+                            muxer.writeSampleData(outAudioTrack, outBuf, safeInfo)
+                            lastEncPts = pts
                         }
-                        val isEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         encoder.releaseOutputBuffer(encOutIdx, false)
                         if (isEos) encoderDone = true
                     }
@@ -502,95 +941,7 @@ class AndroidSlideshowComposer {
         }
     }
 
-    private fun muxVideoAndLoopedAudio(
-        videoMp4: File,
-        audioFile: File,
-        outputMp4: File,
-        targetDurationUs: Long
-    ) {
-        val videoExt = MediaExtractor()
-        val audioExt = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        var started = false
-        try {
-            videoExt.setDataSource(videoMp4.absolutePath)
-            audioExt.setDataSource(audioFile.absolutePath)
-
-            val vTrackSrc = findTrackByPrefix(videoExt, "video/")
-            val aTrackSrc = findTrackByPrefix(audioExt, "audio/")
-            require(vTrackSrc >= 0) { "Encoded slideshow video track missing" }
-            require(aTrackSrc >= 0) { "Prepared AAC audio track missing" }
-
-            videoExt.selectTrack(vTrackSrc)
-            audioExt.selectTrack(aTrackSrc)
-
-            muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val vTrackDst = muxer.addTrack(videoExt.getTrackFormat(vTrackSrc))
-            val aTrackDst = muxer.addTrack(audioExt.getTrackFormat(aTrackSrc))
-            muxer.start()
-            started = true
-
-            val buffer = ByteBuffer.allocateDirect(512 * 1024)
-            val info = MediaCodec.BufferInfo()
-
-            // Copy all encoded video samples verbatim
-            while (true) {
-                buffer.clear()
-                val n = videoExt.readSampleData(buffer, 0)
-                if (n < 0) break
-                info.offset = 0
-                info.size = n
-                info.presentationTimeUs = videoExt.sampleTime.coerceAtLeast(0L)
-                info.flags = mapExtractorFlags(videoExt.sampleFlags)
-                muxer.writeSampleData(vTrackDst, buffer, info)
-                videoExt.advance()
-            }
-
-            // Copy AAC audio samples, looping cleanly if shorter than targetDurationUs and trimming at targetDurationUs
-            var loopOffsetUs = 0L
-            var lastAudioPtsUs = -1L
-            var loops = 0
-            while (loopOffsetUs < targetDurationUs && loops < 100) {
-                audioExt.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                var passMaxPts = 0L
-                var wroteAny = false
-                while (true) {
-                    buffer.clear()
-                    val n = audioExt.readSampleData(buffer, 0)
-                    if (n < 0) break
-                    val rawPts = audioExt.sampleTime.coerceAtLeast(0L)
-                    val outPts = loopOffsetUs + rawPts
-                    if (outPts >= targetDurationUs) {
-                        loopOffsetUs = targetDurationUs
-                        break
-                    }
-                    if (outPts <= lastAudioPtsUs) {
-                        audioExt.advance()
-                        continue
-                    }
-                    info.offset = 0
-                    info.size = n
-                    info.presentationTimeUs = outPts
-                    info.flags = mapExtractorFlags(audioExt.sampleFlags)
-                    muxer.writeSampleData(aTrackDst, buffer, info)
-                    lastAudioPtsUs = outPts
-                    passMaxPts = max(passMaxPts, rawPts)
-                    wroteAny = true
-                    audioExt.advance()
-                }
-                if (!wroteAny) break
-                loopOffsetUs += passMaxPts + 23_220L // ~1 AAC frame (1024 samples @ 44.1kHz)
-                loops++
-            }
-        } finally {
-            if (started) runCatching { muxer?.stop() }
-            runCatching { muxer?.release() }
-            runCatching { videoExt.release() }
-            runCatching { audioExt.release() }
-        }
-    }
-
-    private fun readDisplayDimensions(file: File): PhotoDimension {
+    private fun readDisplayDimensionsWithExif(file: File): Pair<PhotoDimension, Int> {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, opts)
         val rawW = opts.outWidth.coerceAtLeast(1)
@@ -601,7 +952,7 @@ class AndroidSlideshowComposer {
                 ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        return if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+        val dim = if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
             orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
             orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
             orientation == ExifInterface.ORIENTATION_TRANSVERSE
@@ -610,6 +961,7 @@ class AndroidSlideshowComposer {
         } else {
             PhotoDimension(rawW, rawH)
         }
+        return dim to orientation
     }
 
     private fun decodeOrientedBitmapSampled(file: File, reqW: Int, reqH: Int): Bitmap? {
@@ -617,17 +969,25 @@ class AndroidSlideshowComposer {
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = SlideshowPlanCalculator.computeInSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val raw = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
         val orientation = runCatching {
             ExifInterface(file.absolutePath).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val rotated90 = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+        val effectiveReqW = if (rotated90) reqH else reqW
+        val effectiveReqH = if (rotated90) reqW else reqH
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = SlideshowPlanCalculator.computeInSampleSize(bounds.outWidth, bounds.outHeight, effectiveReqW, effectiveReqH)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
 
         val matrix = Matrix()
         when (orientation) {
@@ -670,14 +1030,37 @@ class AndroidSlideshowComposer {
         return -1
     }
 
-    private fun mapExtractorFlags(sampleFlags: Int): Int {
-        var flags = 0
-        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-            flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+    private class DiagnosticRecorder {
+        private val entries = mutableListOf<Pair<String, String>>()
+
+        fun kv(key: String, value: String) {
+            entries += key to value
         }
-        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
-            flags = flags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+
+        fun build(finalStage: String, error: Throwable?): String {
+            val sb = StringBuilder()
+            sb.appendLine("=== YuaDL Local Slideshow Diagnostic Report ===")
+            sb.appendLine("finalStage: $finalStage")
+            for ((k, v) in entries) {
+                sb.appendLine("$k: $v")
+            }
+            if (error != null) {
+                sb.appendLine("--- Exception ---")
+                sb.appendLine("class: ${error::class.java.name}")
+                sb.appendLine("message: ${error.message}")
+                var cause = error.cause
+                var depth = 0
+                while (cause != null && depth < 5) {
+                    sb.appendLine("cause[$depth]: ${cause::class.java.name}: ${cause.message}")
+                    cause = cause.cause
+                    depth++
+                }
+                val sw = StringWriter()
+                error.printStackTrace(PrintWriter(sw))
+                sb.appendLine("--- StackTrace ---")
+                sb.appendLine(sw.toString().lineSequence().take(40).joinToString("\n"))
+            }
+            return DiagnosticsSanitizer.sanitize(sb.toString())
         }
-        return flags
     }
 }

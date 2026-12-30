@@ -26,11 +26,47 @@ enum class MusicLengthPolicy {
 }
 
 @Serializable
+enum class SlideshowResolutionPreset {
+    ORIGINAL_MAX,
+    UHD_4K,
+    QHD_2K,
+    FHD_1080P,
+    HD_720P
+}
+
+@Serializable
+enum class SlideshowCanvasOrientation {
+    AUTO_MATCH_PHOTOS,
+    PORTRAIT_9_16,
+    PORTRAIT_3_4,
+    LANDSCAPE_16_9,
+    LANDSCAPE_3_2,
+    SQUARE_1_1
+}
+
+@Serializable
+enum class SlideshowVideoCodecPreference {
+    HEVC,
+    H264
+}
+
+@Serializable
+enum class SlideshowBitrateMode {
+    AUTO_HIGH,
+    MANUAL
+}
+
+@Serializable
 data class SlideshowComposeOptions(
     val secondsPerPhoto: Double = 3.0,
     val musicPolicy: MusicLengthPolicy = MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP,
-    val fps: Int = 15,
-    val maxShortEdge: Int = 1080
+    val fps: Int = 30,
+    val resolutionPreset: SlideshowResolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+    val canvasOrientation: SlideshowCanvasOrientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
+    val videoCodec: SlideshowVideoCodecPreference = SlideshowVideoCodecPreference.HEVC,
+    val bitrateMode: SlideshowBitrateMode = SlideshowBitrateMode.AUTO_HIGH,
+    val manualBitrateMbps: Int? = null,
+    val maxShortEdge: Int = 2160
 )
 
 @Serializable
