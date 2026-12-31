@@ -73,11 +73,15 @@ private sealed class DownloadListRow(val key: String) {
 
 private val ACTIVE_STATUSES = setOf(
     DownloadStatus.QUEUED.name,
+    DownloadStatus.RESOLVING.name,
+    DownloadStatus.PROBING.name,
     DownloadStatus.DOWNLOADING.name,
     DownloadStatus.PAUSED.name,
     DownloadStatus.MUXING.name,
+    DownloadStatus.PACKAGING.name,
     DownloadStatus.COMPOSING.name,
-    DownloadStatus.VERIFYING.name
+    DownloadStatus.VERIFYING.name,
+    DownloadStatus.SAVING.name
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -647,13 +651,14 @@ private fun DownloadTaskCard(
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             // CRITICAL FIX (Beta.6): ONLY display "已編碼" AFTER completion & verification!
                             val typeLabel = when {
+                                task.mediaType == DownloadOrchestrator.MEDIA_TYPE_MOTION_PHOTO -> stringResource(R.string.media_type_motion_photo)
                                 task.mediaType == DownloadOrchestrator.MEDIA_TYPE_IMAGE -> stringResource(R.string.media_type_image)
                                 task.mediaType == DownloadOrchestrator.MEDIA_TYPE_AUDIO -> stringResource(R.string.media_type_audio)
                                 isSlideshowSynth && status == DownloadStatus.COMPLETED -> stringResource(R.string.media_type_synth_video)
                                 isSlideshowSynth -> stringResource(R.string.media_type_synth_video_pending)
                                 else -> stringResource(R.string.media_type_video)
                             }
-                            TaskTypePill(typeLabel, primary = isSlideshowSynth && status == DownloadStatus.COMPLETED)
+                            TaskTypePill(typeLabel, primary = (isSlideshowSynth && status == DownloadStatus.COMPLETED) || task.mediaType == DownloadOrchestrator.MEDIA_TYPE_MOTION_PHOTO)
                         }
                         Text(
                             text = task.title,
@@ -686,28 +691,39 @@ private fun DownloadTaskCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                if (status == DownloadStatus.DOWNLOADING ||
+                if (status == DownloadStatus.RESOLVING ||
+                    status == DownloadStatus.PROBING ||
+                    status == DownloadStatus.DOWNLOADING ||
                     status == DownloadStatus.MUXING ||
+                    status == DownloadStatus.PACKAGING ||
                     status == DownloadStatus.COMPOSING ||
                     status == DownloadStatus.VERIFYING ||
+                    status == DownloadStatus.SAVING ||
                     status == DownloadStatus.PAUSED
                 ) {
-                    if (progress != null) {
+                    val indeterminate = progress == null ||
+                        status == DownloadStatus.RESOLVING ||
+                        status == DownloadStatus.PROBING ||
+                        status == DownloadStatus.PACKAGING ||
+                        status == DownloadStatus.SAVING
+                    if (!indeterminate) {
                         LinearProgressIndicator(
-                            progress = { progress },
+                            progress = { progress ?: 0f },
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
+                    val stageTag = task.progressStage?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                     val progressLine = if (isSlideshowSynth) {
-                        "${task.downloadedBytes.coerceIn(0L, 100L)}%"
+                        val sp = if (task.speedBytesPerSec > 0L) " · ${UiFormatters.formatSpeed(task.speedBytesPerSec)}" else ""
+                        "${task.downloadedBytes.coerceIn(0L, 100L)}%$stageTag$sp"
                     } else {
                         val dlStr = UiFormatters.formatFileSize(task.downloadedBytes, "0 B")
                         val totStr = UiFormatters.formatFileSize(task.totalBytes, unknown)
                         val speedStr = UiFormatters.formatSpeed(task.speedBytesPerSec)
-                        val etaStr = UiFormatters.formatEta(task.etaSeconds)
-                        "$dlStr / $totStr · $speedStr · ${stringResource(R.string.meta_eta, etaStr)}"
+                        val etaPart = task.etaSeconds?.takeIf { it > 0L }?.let { " · ${stringResource(R.string.meta_eta, UiFormatters.formatEta(it))}" }.orEmpty()
+                        "$dlStr / $totStr$stageTag · $speedStr$etaPart"
                     }
                     Text(
                         text = progressLine,
@@ -751,7 +767,7 @@ private fun DownloadTaskCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     when (status) {
-                        DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.COMPOSING, DownloadStatus.MUXING, DownloadStatus.VERIFYING -> {
+                        DownloadStatus.RESOLVING, DownloadStatus.PROBING, DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.COMPOSING, DownloadStatus.MUXING, DownloadStatus.PACKAGING, DownloadStatus.VERIFYING, DownloadStatus.SAVING -> {
                             if (!isSlideshowSynth && (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.QUEUED)) {
                                 OutlinedButton(onClick = onPause) {
                                     Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))

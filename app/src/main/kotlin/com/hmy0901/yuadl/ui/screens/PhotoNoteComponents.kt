@@ -1,6 +1,10 @@
 package com.hmy0901.yuadl.ui.screens
 
+import android.graphics.Bitmap
+import android.net.Uri
+import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,7 +37,9 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
@@ -51,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -62,18 +69,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.hmy0901.yuadl.R
+import com.hmy0901.yuadl.core.media.DecodedGifSequence
 import com.hmy0901.yuadl.core.media.EncoderConstraint
+import com.hmy0901.yuadl.core.media.GifFrameDecoder
 import com.hmy0901.yuadl.core.media.PhotoDimension
 import com.hmy0901.yuadl.core.media.SizeUnsupportedReason
 import com.hmy0901.yuadl.core.media.SlideshowPlan
@@ -82,6 +93,11 @@ import com.hmy0901.yuadl.core.model.AuthContext
 import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.MotionAssetType
+import com.hmy0901.yuadl.core.model.MotionAudioPolicy
+import com.hmy0901.yuadl.core.model.MotionDownloadMode
+import com.hmy0901.yuadl.core.model.MotionPhotoOutputMode
+import com.hmy0901.yuadl.core.model.MotionSlideshowPolicy
 import com.hmy0901.yuadl.core.model.MusicLengthPolicy
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
@@ -92,9 +108,14 @@ import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.SlideshowResolutionPreset
 import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
 import com.hmy0901.yuadl.core.model.ValueSource
+import com.hmy0901.yuadl.core.network.YuaHttpClientFactory
 import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
 import com.hmy0901.yuadl.media.RealEncoderProbeResult
 import com.hmy0901.yuadl.ui.components.UiFormatters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -105,11 +126,13 @@ internal fun PhotoNoteCard(
     selectedPhotoIds: Set<String>,
     selectedPhotoVariantIds: Map<String, String>,
     selectedPlatformVideoFormat: MediaFormat?,
+    defaultMotionDownloadMode: MotionDownloadMode,
+    defaultMotionOutputMode: MotionPhotoOutputMode,
     onTogglePhotoSelect: (String) -> Unit,
     onSelectAllPhotos: () -> Unit,
     onClearPhotoSelection: () -> Unit,
     onOpenPhotoPreview: (Int) -> Unit,
-    onDownloadPhotos: (List<PhotoAsset>) -> Unit,
+    onDownloadPhotos: (List<PhotoAsset>, MotionDownloadMode?) -> Unit,
     onDownloadAudio: (AudioAsset) -> Unit,
     onCopyAudioUrl: (AudioAsset) -> Unit,
     onOpenPlatformVideoPicker: () -> Unit,
@@ -120,6 +143,10 @@ internal fun PhotoNoteCard(
     val context = LocalContext.current
     val unknown = stringResource(R.string.meta_unknown)
     val photos = item.photos
+    val motionCount = item.motionPhotoCount
+    var selectedMotionMode by remember(item.id, defaultMotionDownloadMode) {
+        mutableStateOf(defaultMotionDownloadMode)
+    }
     val selectedPhotos = remember(photos, selectedPhotoIds) {
         if (selectedPhotoIds.isEmpty()) emptyList() else photos.filter { it.id in selectedPhotoIds }
     }
@@ -151,6 +178,12 @@ internal fun PhotoNoteCard(
                     text = stringResource(R.string.media_type_photo_note, photos.size),
                     primary = true
                 )
+                if (motionCount > 0) {
+                    NotePill(
+                        text = stringResource(R.string.motion_count_pill, motionCount),
+                        primary = true
+                    )
+                }
                 NotePill(
                     text = when (item.authContext) {
                         AuthContext.ANONYMOUS -> stringResource(R.string.auth_anonymous)
@@ -304,18 +337,29 @@ internal fun PhotoNoteCard(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                // Original / GIF badge bottom-start
-                                if (activeVariant?.isUnresizedOriginal == true || photo.isAnimatedGif) {
+                                // Motion / GIF / Original badge bottom-start
+                                val bottomBadge = when {
+                                    photo.motionType == MotionAssetType.LIVE_PHOTO_PAIR -> stringResource(R.string.motion_photo_badge)
+                                    photo.isSingleAnimatedImage -> if (photo.isAnimatedGif) "GIF" else stringResource(R.string.motion_animated_badge)
+                                    photo.isMotionUnavailable -> stringResource(R.string.motion_unavailable_badge)
+                                    activeVariant?.isUnresizedOriginal == true -> stringResource(R.string.media_badge_original_photo)
+                                    else -> null
+                                }
+                                if (bottomBadge != null) {
                                     Surface(
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                        color = when {
+                                            photo.isMotionUnavailable -> MaterialTheme.colorScheme.error.copy(alpha = 0.85f)
+                                            photo.isMotionAsset -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.9f)
+                                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                        },
                                         shape = RoundedCornerShape(4.dp),
                                         modifier = Modifier
                                             .align(Alignment.BottomStart)
                                             .padding(4.dp)
                                     ) {
                                         Text(
-                                            text = if (photo.isAnimatedGif) "GIF" else stringResource(R.string.media_badge_original_photo),
-                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            text = bottomBadge,
+                                            color = Color.White,
                                             style = MaterialTheme.typography.labelSmall,
                                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                         )
@@ -336,10 +380,47 @@ internal fun PhotoNoteCard(
                 }
             }
 
+            // Motion download mode picker when post contains motion / live photos
+            if (motionCount > 0) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = stringResource(R.string.motion_download_mode_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            MotionDownloadMode.COMPLETE_MOTION_PHOTO to R.string.motion_mode_complete,
+                            MotionDownloadMode.STATIC_IMAGE_ONLY to R.string.motion_mode_static_only,
+                            MotionDownloadMode.MOTION_VIDEO_ONLY to R.string.motion_mode_video_only,
+                            MotionDownloadMode.ORIGINAL_ANIMATED_FILE to R.string.motion_mode_original_animated
+                        ).forEach { (mode, resId) ->
+                            FilterChip(
+                                selected = selectedMotionMode == mode,
+                                onClick = { selectedMotionMode = mode },
+                                label = { Text(stringResource(resId)) }
+                            )
+                        }
+                    }
+                    if (selectedMotionMode == MotionDownloadMode.COMPLETE_MOTION_PHOTO &&
+                        defaultMotionOutputMode == MotionPhotoOutputMode.EXPERIMENTAL_SINGLE_FILE_MOTION_PHOTO
+                    ) {
+                        Text(
+                            text = stringResource(R.string.motion_output_experimental_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            }
+
             // Primary photo download button (Download Selected or Download All)
             val targets = if (selectedPhotos.isNotEmpty()) selectedPhotos else photos
             Button(
-                onClick = { onDownloadPhotos(targets) },
+                onClick = { onDownloadPhotos(targets, if (motionCount > 0) selectedMotionMode else null) },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -500,9 +581,10 @@ internal fun PhotoLightboxDialog(
     initialIndex: Int,
     selectedPhotoIds: Set<String>,
     selectedPhotoVariantIds: Map<String, String>,
+    defaultMotionDownloadMode: MotionDownloadMode,
     onToggleSelect: (String) -> Unit,
     onSelectVariant: (photoId: String, variantId: String) -> Unit,
-    onDownloadSingle: (PhotoAsset) -> Unit,
+    onDownloadSingle: (PhotoAsset, MotionDownloadMode?) -> Unit,
     onCopyPhotoUrl: (ImageVariant) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -523,6 +605,7 @@ internal fun PhotoLightboxDialog(
         Platform.DOUYIN -> "https://www.douyin.com/"
         Platform.UNKNOWN -> ""
     }
+    var playLiveMotion by remember(pagerState.currentPage) { mutableStateOf(currentPhoto.hasMotionVideo) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -559,7 +642,7 @@ internal fun PhotoLightboxDialog(
                     }
                 }
 
-                // Swipeable HorizontalPager
+                // Swipeable HorizontalPager (with real Live Photo MP4 & Animated GIF playback!)
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier
@@ -571,8 +654,30 @@ internal fun PhotoLightboxDialog(
                         p.variants.firstOrNull { it.id == vid }
                     } ?: p.bestVariant
                     val displayUrl = pv?.url ?: p.previewUrl
+                    val isCurrentPage = page == pagerState.currentPage
+                    val motionUrl = p.effectiveMotionVideoUrl
+                    val motionHeaders = p.bestMotionVariant?.httpHeaders?.takeIf { it.isNotEmpty() }
+                        ?: p.livePhotoHeaders.ifEmpty {
+                            buildMap {
+                                put("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
+                                if (referer.isNotBlank()) put("Referer", referer)
+                            }
+                        }
+
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        if (!displayUrl.isNullOrBlank()) {
+                        if (isCurrentPage && playLiveMotion && !motionUrl.isNullOrBlank()) {
+                            LivePhotoVideoPreviewPlayer(
+                                videoUrl = motionUrl,
+                                headers = motionHeaders,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (isCurrentPage && p.isAnimatedGif && !displayUrl.isNullOrBlank()) {
+                            AnimatedGifPreviewPlayer(
+                                gifUrl = displayUrl,
+                                referer = referer,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (!displayUrl.isNullOrBlank()) {
                             val req = remember(displayUrl, referer) {
                                 ImageRequest.Builder(context)
                                     .data(displayUrl)
@@ -599,6 +704,52 @@ internal fun PhotoLightboxDialog(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        if (currentPhoto.hasMotionVideo || currentPhoto.isSingleAnimatedImage || currentPhoto.isMotionUnavailable) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val motionSummary = when {
+                                    currentPhoto.isMotionUnavailable -> currentPhoto.motionUnavailableReason ?: stringResource(R.string.motion_unavailable_badge)
+                                    currentPhoto.hasMotionVideo -> {
+                                        val bm = currentPhoto.bestMotionVariant
+                                        buildList {
+                                            add(stringResource(R.string.motion_photo_badge))
+                                            bm?.resolutionText?.let { add(it) }
+                                            bm?.fps?.let { add("${it.roundToInt()}fps") }
+                                            bm?.videoCodec?.takeIf { it.name != "UNKNOWN" }?.let { add(it.displayName) }
+                                            bm?.durationMs?.takeIf { it > 0 }?.let { add(UiFormatters.formatDurationPrecise(it, "")) }
+                                        }.joinToString(" · ")
+                                    }
+                                    else -> buildList {
+                                        add(stringResource(R.string.motion_animated_badge))
+                                        currentPhoto.animationFrameCount?.let { add("${it}f") }
+                                        currentPhoto.animationDurationMs?.takeIf { it > 0 }?.let { add(UiFormatters.formatDurationPrecise(it, "")) }
+                                    }.joinToString(" · ")
+                                }
+                                Text(
+                                    text = motionSummary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (currentPhoto.isMotionUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (currentPhoto.hasMotionVideo) {
+                                    FilledTonalButton(onClick = { playLiveMotion = !playLiveMotion }) {
+                                        Icon(
+                                            if (playLiveMotion) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            if (playLiveMotion) stringResource(R.string.motion_lightbox_pause_live)
+                                            else stringResource(R.string.motion_lightbox_play_live)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         val srcLabel = when (activeVariant?.resolutionSource) {
                             ValueSource.PROBED -> stringResource(R.string.meta_probed)
                             ValueSource.DECLARED -> stringResource(R.string.meta_declared)
@@ -652,7 +803,12 @@ internal fun PhotoLightboxDialog(
                                 }
                             }
                             Button(
-                                onClick = { onDownloadSingle(currentPhoto) },
+                                onClick = {
+                                    onDownloadSingle(
+                                        currentPhoto,
+                                        if (currentPhoto.isMotionAsset) defaultMotionDownloadMode else null
+                                    )
+                                },
                                 modifier = Modifier.weight(1.2f)
                             ) {
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -664,6 +820,110 @@ internal fun PhotoLightboxDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LivePhotoVideoPreviewPlayer(
+    videoUrl: String,
+    headers: Map<String, String>,
+    modifier: Modifier = Modifier
+) {
+    var activeView by remember { mutableStateOf<VideoView?>(null) }
+    DisposableEffect(videoUrl) {
+        onDispose {
+            runCatching { activeView?.stopPlayback() }
+            activeView = null
+        }
+    }
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                VideoView(ctx).apply {
+                    activeView = this
+                    setOnPreparedListener { mp ->
+                        mp.isLooping = true
+                        start()
+                    }
+                    setOnErrorListener { _, _, _ -> true }
+                    setVideoURI(Uri.parse(videoUrl), headers)
+                }
+            },
+            update = { view ->
+                activeView = view
+            }
+        )
+    }
+}
+
+@Composable
+private fun AnimatedGifPreviewPlayer(
+    gifUrl: String,
+    referer: String,
+    modifier: Modifier = Modifier
+) {
+    var sequence by remember(gifUrl) { mutableStateOf<DecodedGifSequence?>(null) }
+    var frameIndex by remember(gifUrl) { mutableIntStateOf(0) }
+
+    LaunchedEffect(gifUrl) {
+        sequence = withContext(Dispatchers.IO) {
+            runCatching {
+                val client = YuaHttpClientFactory.createDefaultClient()
+                val req = Request.Builder()
+                    .url(gifUrl)
+                    .header("User-Agent", YuaHttpClientFactory.DESKTOP_CHROME_UA)
+                    .apply { if (referer.isNotBlank()) header("Referer", referer) }
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val bytes = resp.body?.bytes() ?: return@use null
+                    GifFrameDecoder.decodeBytes(bytes)
+                }
+            }.getOrNull()
+        }
+    }
+
+    LaunchedEffect(sequence) {
+        val seq = sequence ?: return@LaunchedEffect
+        if (seq.frames.size <= 1) return@LaunchedEffect
+        var idx = 0
+        while (true) {
+            frameIndex = idx
+            val delayMs = seq.frames[idx].delayMs.coerceIn(30, 2000).toLong()
+            delay(delayMs)
+            idx = (idx + 1) % seq.frames.size
+        }
+    }
+
+    val seq = sequence
+    if (seq != null && seq.frames.isNotEmpty()) {
+        val frame = seq.frames[frameIndex.coerceIn(0, seq.frames.lastIndex)]
+        val imageBmp = remember(frame) {
+            Bitmap.createBitmap(frame.argbPixels, frame.width, frame.height, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }
+        Image(
+            bitmap = imageBmp,
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = ContentScale.Fit
+        )
+    } else {
+        val context = LocalContext.current
+        val req = remember(gifUrl, referer) {
+            ImageRequest.Builder(context)
+                .data(gifUrl)
+                .apply { if (referer.isNotBlank()) addHeader("Referer", referer) }
+                .crossfade(true)
+                .build()
+        }
+        AsyncImage(
+            model = req,
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = ContentScale.Fit
+        )
     }
 }
 
@@ -680,7 +940,9 @@ internal fun SlideshowComposerSheetContent(
     item: MediaItem,
     photos: List<PhotoAsset>,
     selectedPhotoVariantIds: Map<String, String>,
+    initialFitMode: SlideshowCanvasFitMode,
     encoderCapabilities: DeviceEncoderCapabilities?,
+    onFitModeSelected: (SlideshowCanvasFitMode) -> Unit,
     onBuildPreviewPlan: (List<PhotoDimension>, SlideshowComposeOptions, Long?, Triple<Int, Int, String>?) -> SlideshowPlan,
     onProbeRealEncoder: suspend (EncoderConstraint, Int, Int, Int, Int) -> RealEncoderProbeResult,
     onStartCompose: (SlideshowComposeOptions) -> Unit,
@@ -688,8 +950,9 @@ internal fun SlideshowComposerSheetContent(
 ) {
     val unknown = stringResource(R.string.meta_unknown)
     val hevcAvailable = encoderCapabilities?.supportsHevc ?: true
+    val hasMotionAssets = remember(photos) { photos.any { it.isMotionAsset } }
     var resolutionPreset by remember { mutableStateOf(SlideshowResolutionPreset.ORIGINAL_MAX) }
-    var canvasFitMode by remember { mutableStateOf(SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) }
+    var canvasFitMode by remember(initialFitMode) { mutableStateOf(initialFitMode) }
     var orientation by remember { mutableStateOf(SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) }
     var videoCodec by remember(hevcAvailable) {
         mutableStateOf(if (hevcAvailable) SlideshowVideoCodecPreference.HEVC else SlideshowVideoCodecPreference.H264)
@@ -704,6 +967,8 @@ internal fun SlideshowComposerSheetContent(
             if (hasMusic) MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP else MusicLengthPolicy.NO_AUDIO
         )
     }
+    var motionPolicy by remember { mutableStateOf(MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION) }
+    var motionAudioPolicy by remember { mutableStateOf(MotionAudioPolicy.MUTE_MOTION_KEEP_BGM) }
     var allowDownscaleFallback by remember { mutableStateOf(false) }
     var approvedFallbackSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var rejectedRealProbeSize by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
@@ -733,7 +998,8 @@ internal fun SlideshowComposerSheetContent(
 
     val currentOptions = remember(
         resolutionPreset, canvasFitMode, orientation, videoCodec, fps, bitrateMode, manualMbps,
-        secondsPerPhoto, musicPolicy, allowDownscaleFallback, approvedFallbackSize, maxSliderMbps
+        secondsPerPhoto, musicPolicy, motionPolicy, motionAudioPolicy,
+        allowDownscaleFallback, approvedFallbackSize, maxSliderMbps
     ) {
         SlideshowComposeOptions(
             secondsPerPhoto = secondsPerPhoto,
@@ -747,7 +1013,9 @@ internal fun SlideshowComposerSheetContent(
             manualBitrateMbps = manualMbps.coerceIn(5, maxSliderMbps),
             allowDownscaleFallback = allowDownscaleFallback,
             approvedFallbackCanvasWidth = approvedFallbackSize?.first,
-            approvedFallbackCanvasHeight = approvedFallbackSize?.second
+            approvedFallbackCanvasHeight = approvedFallbackSize?.second,
+            motionPolicy = motionPolicy,
+            motionAudioPolicy = motionAudioPolicy
         )
     }
 
@@ -847,8 +1115,13 @@ internal fun SlideshowComposerSheetContent(
                     onClick = {
                         resolutionPreset = preset
                         canvasFitMode = if (preset == SlideshowResolutionPreset.ORIGINAL_MAX) {
-                            SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
-                        } else if (canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) {
+                            initialFitMode.takeIf {
+                                it == SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY ||
+                                    it == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+                            } ?: SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY
+                        } else if (canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS ||
+                            canvasFitMode == SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY
+                        ) {
                             SlideshowCanvasFitMode.FIT_CANVAS
                         } else {
                             canvasFitMode
@@ -867,14 +1140,25 @@ internal fun SlideshowComposerSheetContent(
             )
         }
 
-        // 2. Canvas Fit Mode (1:1 Original Pixel Preservation vs Fit vs Explicit Fill-Crop)
+        // 2. Canvas Fit Mode (Unified Display Default vs Strict 1:1 vs Fit vs Explicit Fill-Crop)
         Text(stringResource(R.string.slideshow_fit_mode_label), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterChip(
+                selected = canvasFitMode == SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY,
+                onClick = {
+                    resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY
+                    onFitModeSelected(SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY)
+                    resetApprovalAndProbe()
+                },
+                label = { Text(stringResource(R.string.slideshow_fit_unified_display)) }
+            )
             FilterChip(
                 selected = canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
                 onClick = {
                     resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX
                     canvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+                    onFitModeSelected(SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS)
                     resetApprovalAndProbe()
                 },
                 label = { Text(stringResource(R.string.slideshow_fit_preserve_original)) }
@@ -883,6 +1167,7 @@ internal fun SlideshowComposerSheetContent(
                 selected = canvasFitMode == SlideshowCanvasFitMode.FIT_CANVAS,
                 onClick = {
                     canvasFitMode = SlideshowCanvasFitMode.FIT_CANVAS
+                    onFitModeSelected(SlideshowCanvasFitMode.FIT_CANVAS)
                     resetApprovalAndProbe()
                 },
                 label = { Text(stringResource(R.string.slideshow_fit_canvas)) }
@@ -891,6 +1176,7 @@ internal fun SlideshowComposerSheetContent(
                 selected = canvasFitMode == SlideshowCanvasFitMode.FILL_CANVAS_CROP,
                 onClick = {
                     canvasFitMode = SlideshowCanvasFitMode.FILL_CANVAS_CROP
+                    onFitModeSelected(SlideshowCanvasFitMode.FILL_CANVAS_CROP)
                     resetApprovalAndProbe()
                 },
                 label = { Text(stringResource(R.string.slideshow_fit_fill_crop)) }
@@ -898,6 +1184,7 @@ internal fun SlideshowComposerSheetContent(
         }
         Text(
             text = when (canvasFitMode) {
+                SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY -> stringResource(R.string.slideshow_fit_unified_desc)
                 SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS -> stringResource(R.string.slideshow_fit_preserve_desc)
                 SlideshowCanvasFitMode.FIT_CANVAS -> stringResource(R.string.slideshow_fit_canvas_desc)
                 SlideshowCanvasFitMode.FILL_CANVAS_CROP -> stringResource(R.string.slideshow_fit_fill_crop_desc)
@@ -1047,6 +1334,50 @@ internal fun SlideshowComposerSheetContent(
             }
         }
 
+        // 8b. Motion photos policy (when album contains live/animated photos)
+        if (hasMotionAssets) {
+            Text(
+                text = stringResource(R.string.slideshow_motion_policy_label),
+                style = MaterialTheme.typography.labelLarge
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = motionPolicy == MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION,
+                    onClick = { motionPolicy = MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION },
+                    label = { Text(stringResource(R.string.slideshow_motion_policy_play)) }
+                )
+                FilterChip(
+                    selected = motionPolicy == MotionSlideshowPolicy.USE_STILL_FRAME_ONLY,
+                    onClick = { motionPolicy = MotionSlideshowPolicy.USE_STILL_FRAME_ONLY },
+                    label = { Text(stringResource(R.string.slideshow_motion_policy_static)) }
+                )
+            }
+            if (motionPolicy == MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION) {
+                Text(
+                    text = stringResource(R.string.slideshow_motion_audio_label),
+                    style = MaterialTheme.typography.labelLarge
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = motionAudioPolicy == MotionAudioPolicy.MUTE_MOTION_KEEP_BGM,
+                        onClick = { motionAudioPolicy = MotionAudioPolicy.MUTE_MOTION_KEEP_BGM },
+                        label = { Text(stringResource(R.string.slideshow_motion_audio_mute)) }
+                    )
+                    FilterChip(
+                        selected = motionAudioPolicy == MotionAudioPolicy.KEEP_MOTION_AUDIO_WHEN_NO_BGM,
+                        onClick = { motionAudioPolicy = MotionAudioPolicy.KEEP_MOTION_AUDIO_WHEN_NO_BGM },
+                        label = { Text(stringResource(R.string.slideshow_motion_audio_keep_no_bgm)) }
+                    )
+                }
+            }
+        }
+
         // Live validated hardware preview summary (planned canvas, max source, rendered range, scale/crop, encoder, duration, bitrate & size)
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
@@ -1103,6 +1434,11 @@ internal fun SlideshowComposerSheetContent(
                 )
                 val scaleText = when {
                     previewPlan.allExact1To1 -> stringResource(R.string.slideshow_preview_scale_1to1)
+                    previewPlan.allOriginalResolutionPreserved && previewPlan.anyScaledUp -> stringResource(
+                        R.string.slideshow_preview_scale_unified_upscaled,
+                        String.format(Locale.US, "%.2fx", previewPlan.minEffectiveScale),
+                        String.format(Locale.US, "%.2fx", previewPlan.maxEffectiveScale)
+                    )
                     previewPlan.anyCropped -> stringResource(
                         R.string.slideshow_preview_scale_cropped,
                         fmtPercent(previewPlan.minEffectiveScale),
@@ -1118,8 +1454,8 @@ internal fun SlideshowComposerSheetContent(
                 Text(
                     text = scaleText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (previewPlan.allExact1To1) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (previewPlan.allExact1To1) FontWeight.Medium else FontWeight.Normal
+                    color = if (previewPlan.allOriginalResolutionPreserved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (previewPlan.allOriginalResolutionPreserved) FontWeight.Medium else FontWeight.Normal
                 )
                 val hwTag = when {
                     activeConstraint == null -> ""

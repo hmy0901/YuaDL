@@ -3,7 +3,9 @@ package com.hmy0901.yuadl
 import android.app.Application
 import com.hmy0901.yuadl.core.database.YuaDatabase
 import com.hmy0901.yuadl.core.downloader.DownloadEngine
+import com.hmy0901.yuadl.core.downloader.VerifiedAssetCache
 import com.hmy0901.yuadl.core.network.YuaHttpClientFactory
+import java.io.File
 import com.hmy0901.yuadl.core.security.AndroidKeystoreVault
 import com.hmy0901.yuadl.core.selector.MediaFormatSelector
 import com.hmy0901.yuadl.core.updater.UpdateManager
@@ -57,6 +59,7 @@ class AppContainer(application: Application) {
 
     val storageExporter = StorageExporter(application)
     val slideshowComposer = AndroidSlideshowComposer()
+    val verifiedAssetCache = VerifiedAssetCache(File(application.filesDir, "verified_asset_cache"))
 
     val downloadOrchestrator = DownloadOrchestrator(
         context = application,
@@ -66,7 +69,8 @@ class AppContainer(application: Application) {
         downloadEngine = downloadEngine,
         storageExporter = storageExporter,
         mediaInspector = mediaInspector,
-        slideshowComposer = slideshowComposer
+        slideshowComposer = slideshowComposer,
+        verifiedAssetCache = verifiedAssetCache
     )
 
     val updateManager = UpdateManager(

@@ -414,11 +414,15 @@ private fun YuaMainApp(
     }
 
     val activeDownloadCount = downloadTasks.count {
-        it.status == DownloadStatus.DOWNLOADING.name ||
+        it.status == DownloadStatus.RESOLVING.name ||
+            it.status == DownloadStatus.PROBING.name ||
+            it.status == DownloadStatus.DOWNLOADING.name ||
             it.status == DownloadStatus.QUEUED.name ||
             it.status == DownloadStatus.MUXING.name ||
+            it.status == DownloadStatus.PACKAGING.name ||
             it.status == DownloadStatus.COMPOSING.name ||
-            it.status == DownloadStatus.VERIFYING.name
+            it.status == DownloadStatus.VERIFYING.name ||
+            it.status == DownloadStatus.SAVING.name
     }
 
     Scaffold(
@@ -481,6 +485,9 @@ private fun YuaMainApp(
                     AppTab.HOME -> HomeScreen(
                         state = homeState,
                         selectionStrategy = settings.selectionStrategy,
+                        defaultMotionDownloadMode = settings.motionDownloadMode,
+                        defaultMotionOutputMode = settings.motionPhotoOutputMode,
+                        defaultSlideshowFitMode = settings.effectiveSlideshowFitMode,
                         encoderCapabilities = encoderCapabilities,
                         isExpandedScreen = isExpanded || useNavRail,
                         onInputChange = viewModel::updateInputText,
@@ -497,9 +504,12 @@ private fun YuaMainApp(
                         onSelectAllPhotos = viewModel::selectAllPhotos,
                         onClearPhotoSelection = viewModel::clearPhotoSelection,
                         onSelectPhotoVariant = viewModel::selectPhotoVariant,
-                        onDownloadPhotos = viewModel::downloadPhotos,
+                        onDownloadPhotos = { item, photos, motionMode ->
+                            viewModel.downloadPhotos(item, photos, motionMode, settings.motionPhotoOutputMode)
+                        },
                         onDownloadAudio = viewModel::downloadAudio,
                         onComposeSlideshow = viewModel::composeLocalSlideshow,
+                        onSlideshowFitModeSelected = viewModel::setPreferredSlideshowFitMode,
                         onBuildSlideshowPreviewPlan = viewModel::buildSlideshowPreviewPlan,
                         onProbeSlideshowEncoder = viewModel::probeSlideshowEncoderConfigureStart,
                         onConfirmDuplicateDownload = {
@@ -533,6 +543,7 @@ private fun YuaMainApp(
                         items = historyItems,
                         onQueryChange = viewModel::updateHistoryQuery,
                         onPlay = onOpenHistoryMedia,
+                        onOpenCompanionVideo = { uri -> onOpenRawMedia(uri, "video/mp4", DownloadOrchestrator.MEDIA_TYPE_VIDEO) },
                         onShare = onShareHistoryMedia,
                         onOpenOriginalUrl = onOpenOriginalUrl,
                         onReparseAndDownload = reparseAndSwitchToHome,
@@ -553,6 +564,9 @@ private fun YuaMainApp(
                         onPickSafDirectory = onPickSafDirectory,
                         onFilenameTemplateChange = viewModel::setFilenameTemplate,
                         onConcurrentChange = viewModel::setMaxConcurrent,
+                        onSegmentedDownloadChange = viewModel::setEnableSegmentedDownload,
+                        onMotionDownloadModeChange = viewModel::setMotionDownloadMode,
+                        onMotionOutputModeChange = viewModel::setMotionPhotoOutputMode,
                         onWifiOnlyChange = viewModel::setWifiOnly,
                         onClearStagingCache = viewModel::clearStagingCache,
                         onSignInPlatform = onLaunchPlatformLogin,

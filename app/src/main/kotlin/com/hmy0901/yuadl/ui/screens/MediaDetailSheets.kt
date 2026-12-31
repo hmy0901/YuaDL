@@ -192,15 +192,19 @@ internal fun DownloadDetailSheetContent(
     val status = runCatching { DownloadStatus.valueOf(task.status) }.getOrDefault(DownloadStatus.FAILED)
     val isSlideshowSynth = task.deliveryType == StreamDeliveryType.LOCAL_SLIDESHOW_SYNTH.name ||
         task.mediaType == DownloadOrchestrator.MEDIA_TYPE_SYNTH_VIDEO
+    val isMotionPhoto = task.mediaType == DownloadOrchestrator.MEDIA_TYPE_MOTION_PHOTO
     val isImage = task.mediaType == DownloadOrchestrator.MEDIA_TYPE_IMAGE
     val isAudio = task.mediaType == DownloadOrchestrator.MEDIA_TYPE_AUDIO
     val isLegacyMisclassified = DownloadOrchestrator.isLegacyMisclassifiedPhotoNoteVideo(task)
     val isActive = status in setOf(
-        DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING, DownloadStatus.PAUSED,
-        DownloadStatus.MUXING, DownloadStatus.COMPOSING, DownloadStatus.VERIFYING
+        DownloadStatus.QUEUED, DownloadStatus.RESOLVING, DownloadStatus.PROBING,
+        DownloadStatus.DOWNLOADING, DownloadStatus.PAUSED,
+        DownloadStatus.MUXING, DownloadStatus.PACKAGING, DownloadStatus.COMPOSING,
+        DownloadStatus.VERIFYING, DownloadStatus.SAVING
     )
 
     val mediaTypeLabel = when {
+        isMotionPhoto -> stringResource(R.string.media_type_motion_photo)
         isImage -> stringResource(R.string.media_type_image)
         isAudio -> stringResource(R.string.media_type_audio)
         isSlideshowSynth && status == DownloadStatus.COMPLETED -> stringResource(R.string.media_type_synth_video)
@@ -457,6 +461,7 @@ internal fun DownloadDetailSheetContent(
 internal fun HistoryDetailSheetContent(
     entity: HistoryEntity,
     onOpenMedia: (HistoryEntity) -> Unit,
+    onOpenCompanionVideo: (String) -> Unit = {},
     onShareMedia: (HistoryEntity) -> Unit,
     onOpenOriginalUrl: (String) -> Unit,
     onReparseAndDownload: (String) -> Unit,
@@ -468,11 +473,13 @@ internal fun HistoryDetailSheetContent(
     val unknown = stringResource(R.string.meta_unknown)
     val notApplicable = stringResource(R.string.meta_not_applicable)
     val mediaType = entity.mediaType.uppercase()
+    val isMotionPhoto = mediaType == DownloadOrchestrator.MEDIA_TYPE_MOTION_PHOTO
     val isImage = mediaType == DownloadOrchestrator.MEDIA_TYPE_IMAGE
     val isAudio = mediaType == DownloadOrchestrator.MEDIA_TYPE_AUDIO
     val isSynth = entity.isLocallySynthesized || mediaType == DownloadOrchestrator.MEDIA_TYPE_SYNTH_VIDEO
 
     val mediaTypeLabel = when {
+        isMotionPhoto -> stringResource(R.string.media_type_motion_photo)
         isImage -> stringResource(R.string.media_type_image)
         isAudio -> stringResource(R.string.media_type_audio)
         isSynth -> stringResource(R.string.media_type_synth_video)
@@ -595,6 +602,9 @@ internal fun HistoryDetailSheetContent(
                     stringResource(R.string.detail_file_location),
                     entity.filePath?.takeIf { it.isNotBlank() } ?: entity.contentUri ?: entity.fileName
                 )
+                if (!entity.companionFileName.isNullOrBlank()) {
+                    DetailRow(stringResource(R.string.detail_pair_companion), entity.companionFileName!!)
+                }
             }
         }
 
@@ -628,6 +638,13 @@ internal fun HistoryDetailSheetContent(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(if (isImage) stringResource(R.string.action_view_media) else stringResource(R.string.action_play))
+            }
+            if (!entity.companionUri.isNullOrBlank()) {
+                FilledTonalButton(onClick = { onOpenCompanionVideo(entity.companionUri!!) }) {
+                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_open_companion_video))
+                }
             }
             OutlinedButton(onClick = { onShareMedia(entity) }) {
                 Icon(Icons.Default.Share, null, Modifier.size(16.dp))
@@ -828,13 +845,15 @@ private fun localizeStageLabel(stage: String): String = when (stage.uppercase())
     "AUDIO_MUX", "MUXER_STOP", "MUX" -> stringResource(R.string.stage_audio_mux)
     "VERIFY", "QUALITY_VERIFY" -> stringResource(R.string.stage_verify)
     "EXPORT" -> stringResource(R.string.stage_export)
+    "MOTION_CONTAINER_UNSUPPORTED" -> stringResource(R.string.stage_motion_container_unsupported)
+    "MOTION_VIDEO_DOWNLOAD", "MOTION_SOURCE_MISSING" -> stringResource(R.string.stage_asset_download)
     "LEGACY_MISCLASSIFIED_VIDEO" -> stringResource(R.string.stage_legacy_video)
     else -> stringResource(R.string.stage_unknown)
 }
 
 @Composable
 private fun localizeStageHint(stage: String): String = when (stage.uppercase()) {
-    "ASSET_DOWNLOAD", "DOWNLOAD" -> stringResource(R.string.stage_hint_download)
+    "ASSET_DOWNLOAD", "DOWNLOAD", "MOTION_VIDEO_DOWNLOAD" -> stringResource(R.string.stage_hint_download)
     "CANVAS_UNSUPPORTED", "ENCODER_PREFLIGHT" -> stringResource(R.string.stage_hint_canvas_unsupported)
     "CAPABILITY_QUERY", "ENCODER_CREATE", "ENCODER_CONFIGURE", "ENCODER_START", "EGL_SURFACE_INIT", "FRAME_RENDER_ENCODE" ->
         stringResource(R.string.stage_hint_encoder)
@@ -846,11 +865,15 @@ private fun localizeStageHint(stage: String): String = when (stage.uppercase()) 
 @Composable
 internal fun localizedDownloadStatus(status: DownloadStatus): String = when (status) {
     DownloadStatus.QUEUED -> stringResource(R.string.status_queued)
+    DownloadStatus.RESOLVING -> stringResource(R.string.status_resolving)
+    DownloadStatus.PROBING -> stringResource(R.string.status_probing)
     DownloadStatus.DOWNLOADING -> stringResource(R.string.status_downloading)
     DownloadStatus.PAUSED -> stringResource(R.string.status_paused)
     DownloadStatus.MUXING -> stringResource(R.string.status_muxing)
+    DownloadStatus.PACKAGING -> stringResource(R.string.status_packaging)
     DownloadStatus.COMPOSING -> stringResource(R.string.status_composing)
     DownloadStatus.VERIFYING -> stringResource(R.string.status_verifying)
+    DownloadStatus.SAVING -> stringResource(R.string.status_saving)
     DownloadStatus.COMPLETED -> stringResource(R.string.status_completed)
     DownloadStatus.FAILED -> stringResource(R.string.status_failed)
     DownloadStatus.CANCELLED -> stringResource(R.string.status_cancelled)

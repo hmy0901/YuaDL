@@ -18,10 +18,13 @@ import com.hmy0901.yuadl.core.model.ExtractorError
 import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.MotionDownloadMode
+import com.hmy0901.yuadl.core.model.MotionPhotoOutputMode
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import com.hmy0901.yuadl.core.network.ShareTextUrlExtractor
@@ -230,7 +233,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _homeState.value = _homeState.value.copy(selectedPhotoVariantIds = updated)
     }
 
-    fun downloadPhotos(item: MediaItem, photos: List<PhotoAsset>) {
+    fun downloadPhotos(
+        item: MediaItem,
+        photos: List<PhotoAsset>,
+        motionDownloadMode: MotionDownloadMode? = null,
+        motionPhotoOutputMode: MotionPhotoOutputMode? = null
+    ) {
         if (photos.isEmpty()) return
         val variantOverrides = buildPhotoVariantOverrides(photos)
         viewModelScope.launch {
@@ -238,7 +246,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 item = item,
                 photos = photos,
                 variantOverrides = variantOverrides,
-                allowDuplicateHistory = true
+                allowDuplicateHistory = true,
+                motionDownloadMode = motionDownloadMode,
+                motionPhotoOutputMode = motionPhotoOutputMode
             )
             val msg = if (outcome.enqueuedCount > 0) {
                 "photo_batch:${outcome.enqueuedCount}"
@@ -650,6 +660,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setStorageSafUri(uri: String) = viewModelScope.launch { container.settingsRepository.setStorageSafUri(uri) }
     fun setFilenameTemplate(tpl: String) = viewModelScope.launch { container.settingsRepository.setFilenameTemplate(tpl) }
     fun setMaxConcurrent(count: Int) = viewModelScope.launch { container.settingsRepository.setMaxConcurrentDownloads(count) }
+    fun setEnableSegmentedDownload(enabled: Boolean) = viewModelScope.launch { container.settingsRepository.setEnableSegmentedDownload(enabled) }
+    fun setMotionDownloadMode(mode: MotionDownloadMode) = viewModelScope.launch { container.settingsRepository.setMotionDownloadMode(mode) }
+    fun setMotionPhotoOutputMode(mode: MotionPhotoOutputMode) = viewModelScope.launch { container.settingsRepository.setMotionPhotoOutputMode(mode) }
+    fun setPreferredSlideshowFitMode(mode: SlideshowCanvasFitMode) = viewModelScope.launch { container.settingsRepository.setPreferredSlideshowFitMode(mode) }
     fun setWifiOnly(enabled: Boolean) = viewModelScope.launch { container.settingsRepository.setWifiOnlyDownloads(enabled) }
     fun setLanguage(lang: AppLanguage) = viewModelScope.launch { container.settingsRepository.setAppLanguage(lang) }
     fun syncLanguageFromSystem(lang: AppLanguage) {

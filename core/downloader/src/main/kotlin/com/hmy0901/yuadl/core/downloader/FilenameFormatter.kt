@@ -70,6 +70,53 @@ object FilenameFormatter {
         return "$cleaned.$cleanExt"
     }
 
+    /**
+     * Generates a paired motion video filename matching [formatPhotoFilename] so the still image
+     * (`..._p01.jpg`) and motion video (`..._p01_motion.mp4`) sort side-by-side and never overwrite.
+     */
+    fun formatMotionVideoFilename(
+        item: MediaItem,
+        photo: PhotoAsset,
+        totalPhotos: Int,
+        extension: String = "mp4",
+        maxBaseLength: Int = 96
+    ): String {
+        val platformStr = item.platform.name.lowercase()
+        val author = sanitizePart(item.authorName.ifBlank { "unknown" }, 18)
+        val title = sanitizePart(item.title.ifBlank { item.id }, 28)
+        val idTag = sanitizePart(item.id, 20).ifBlank { "post" }
+        val padWidth = if (totalPhotos >= 100) 3 else 2
+        val indexPart = "p${(photo.index + 1).toString().padStart(padWidth, '0')}"
+        val suffix = "${indexPart}_motion"
+        val prefixBudget = (maxBaseLength - suffix.length - 1).coerceAtLeast(16)
+        val base = listOf(platformStr, author, title, idTag)
+            .filter { it.isNotBlank() }
+            .joinToString("_")
+            .let { sanitizePart(it, prefixBudget) }
+            .ifBlank { "${platformStr}_$idTag" }
+        val cleanExt = extension.lowercase().trimStart('.').ifBlank { "mp4" }
+        return "${base}_${suffix}.$cleanExt"
+    }
+
+    /**
+     * Generates a filename for an experimental single-file Android Motion Photo 1.0 JPEG (`..._p01_motion.jpg`).
+     */
+    fun formatMotionPhotoSingleFilename(
+        item: MediaItem,
+        photo: PhotoAsset,
+        totalPhotos: Int,
+        maxBaseLength: Int = 96
+    ): String = formatMotionVideoFilename(
+        item = item,
+        photo = photo,
+        totalPhotos = totalPhotos,
+        extension = "jpg",
+        maxBaseLength = maxBaseLength
+    )
+
+    fun buildMotionPairId(itemId: String, photoIndex: Int): String =
+        "${sanitizePart(itemId, 32).ifBlank { "item" }}_p${photoIndex + 1}"
+
     fun formatAudioFilename(
         item: MediaItem,
         audio: AudioAsset,

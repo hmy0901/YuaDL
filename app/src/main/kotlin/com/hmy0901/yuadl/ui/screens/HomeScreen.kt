@@ -77,10 +77,13 @@ import com.hmy0901.yuadl.core.model.ExtractionNoticeCode
 import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
+import com.hmy0901.yuadl.core.model.MotionDownloadMode
+import com.hmy0901.yuadl.core.model.MotionPhotoOutputMode
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.WatermarkStatus
@@ -98,6 +101,9 @@ import com.hmy0901.yuadl.ui.components.UiFormatters
 fun HomeScreen(
     state: HomeUiState,
     selectionStrategy: SelectionStrategy,
+    defaultMotionDownloadMode: MotionDownloadMode,
+    defaultMotionOutputMode: MotionPhotoOutputMode,
+    defaultSlideshowFitMode: SlideshowCanvasFitMode,
     encoderCapabilities: DeviceEncoderCapabilities?,
     isExpandedScreen: Boolean,
     onInputChange: (String) -> Unit,
@@ -114,9 +120,10 @@ fun HomeScreen(
     onSelectAllPhotos: (MediaItem) -> Unit,
     onClearPhotoSelection: (MediaItem) -> Unit,
     onSelectPhotoVariant: (String, String) -> Unit,
-    onDownloadPhotos: (MediaItem, List<PhotoAsset>) -> Unit,
+    onDownloadPhotos: (MediaItem, List<PhotoAsset>, MotionDownloadMode?) -> Unit,
     onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
     onComposeSlideshow: (MediaItem, List<PhotoAsset>, AudioAsset?, SlideshowComposeOptions) -> Unit,
+    onSlideshowFitModeSelected: (SlideshowCanvasFitMode) -> Unit,
     onBuildSlideshowPreviewPlan: (List<PhotoDimension>, SlideshowComposeOptions, Long?, Triple<Int, Int, String>?) -> SlideshowPlan,
     onProbeSlideshowEncoder: suspend (EncoderConstraint, Int, Int, Int, Int) -> RealEncoderProbeResult,
     onConfirmDuplicateDownload: () -> Unit,
@@ -186,6 +193,8 @@ fun HomeScreen(
             ) {
                 ResultsPanel(
                     state = state,
+                    defaultMotionDownloadMode = defaultMotionDownloadMode,
+                    defaultMotionOutputMode = defaultMotionOutputMode,
                     onOpenPicker = { pickerItem = it },
                     onDownloadItem = onDownloadItem,
                     onDownloadCover = onDownloadCover,
@@ -242,11 +251,13 @@ fun HomeScreen(
                             selectedPhotoIds = state.selectedPhotoIds[key].orEmpty(),
                             selectedPhotoVariantIds = state.selectedPhotoVariantIds,
                             selectedPlatformVideoFormat = selectedFmt,
+                            defaultMotionDownloadMode = defaultMotionDownloadMode,
+                            defaultMotionOutputMode = defaultMotionOutputMode,
                             onTogglePhotoSelect = { pid -> onTogglePhotoSelect(item, pid) },
                             onSelectAllPhotos = { onSelectAllPhotos(item) },
                             onClearPhotoSelection = { onClearPhotoSelection(item) },
                             onOpenPhotoPreview = { idx -> lightboxState = item to idx },
-                            onDownloadPhotos = { photos -> onDownloadPhotos(item, photos) },
+                            onDownloadPhotos = { photos, mode -> onDownloadPhotos(item, photos, mode) },
                             onDownloadAudio = { audio -> onDownloadAudio(item, audio) },
                             onCopyAudioUrl = copyAudioUrlSafely,
                             onOpenPlatformVideoPicker = { pickerItem = item },
@@ -301,9 +312,10 @@ fun HomeScreen(
             initialIndex = initIdx,
             selectedPhotoIds = state.selectedPhotoIds[key].orEmpty(),
             selectedPhotoVariantIds = state.selectedPhotoVariantIds,
+            defaultMotionDownloadMode = defaultMotionDownloadMode,
             onToggleSelect = { pid -> onTogglePhotoSelect(latestItem, pid) },
             onSelectVariant = onSelectPhotoVariant,
-            onDownloadSingle = { photo -> onDownloadPhotos(latestItem, listOf(photo)) },
+            onDownloadSingle = { photo, mode -> onDownloadPhotos(latestItem, listOf(photo), mode) },
             onCopyPhotoUrl = copyPhotoUrlSafely,
             onDismiss = { lightboxState = null }
         )
@@ -316,7 +328,9 @@ fun HomeScreen(
                 item = latestItem,
                 photos = compPhotos,
                 selectedPhotoVariantIds = state.selectedPhotoVariantIds,
+                initialFitMode = defaultSlideshowFitMode,
                 encoderCapabilities = encoderCapabilities,
+                onFitModeSelected = onSlideshowFitModeSelected,
                 onBuildPreviewPlan = onBuildSlideshowPreviewPlan,
                 onProbeRealEncoder = onProbeSlideshowEncoder,
                 onStartCompose = { opts ->
@@ -452,6 +466,8 @@ private fun InputPanel(
 @Composable
 private fun ResultsPanel(
     state: HomeUiState,
+    defaultMotionDownloadMode: MotionDownloadMode,
+    defaultMotionOutputMode: MotionPhotoOutputMode,
     onOpenPicker: (MediaItem) -> Unit,
     onDownloadItem: (MediaItem, MediaFormat?) -> Unit,
     onDownloadCover: (MediaItem) -> Unit,
@@ -461,7 +477,7 @@ private fun ResultsPanel(
     onSelectAllPhotos: (MediaItem) -> Unit,
     onClearPhotoSelection: (MediaItem) -> Unit,
     onOpenPhotoPreview: (MediaItem, Int) -> Unit,
-    onDownloadPhotos: (MediaItem, List<PhotoAsset>) -> Unit,
+    onDownloadPhotos: (MediaItem, List<PhotoAsset>, MotionDownloadMode?) -> Unit,
     onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
     onCopyAudioUrl: (AudioAsset) -> Unit,
     onOpenSlideshowComposer: (MediaItem, List<PhotoAsset>) -> Unit,
@@ -491,11 +507,13 @@ private fun ResultsPanel(
                         selectedPhotoIds = state.selectedPhotoIds[key].orEmpty(),
                         selectedPhotoVariantIds = state.selectedPhotoVariantIds,
                         selectedPlatformVideoFormat = selectedFmt,
+                        defaultMotionDownloadMode = defaultMotionDownloadMode,
+                        defaultMotionOutputMode = defaultMotionOutputMode,
                         onTogglePhotoSelect = { pid -> onTogglePhotoSelect(item, pid) },
                         onSelectAllPhotos = { onSelectAllPhotos(item) },
                         onClearPhotoSelection = { onClearPhotoSelection(item) },
                         onOpenPhotoPreview = { idx -> onOpenPhotoPreview(item, idx) },
-                        onDownloadPhotos = { photos -> onDownloadPhotos(item, photos) },
+                        onDownloadPhotos = { photos, mode -> onDownloadPhotos(item, photos, mode) },
                         onDownloadAudio = { audio -> onDownloadAudio(item, audio) },
                         onCopyAudioUrl = onCopyAudioUrl,
                         onOpenPlatformVideoPicker = { onOpenPicker(item) },
@@ -832,6 +850,10 @@ internal fun localizeExtractionNotice(notice: ExtractionNotice): String = when (
         stringResource(R.string.notice_douyin_partial_original_images, notice.detailArg ?: "")
     ExtractionNoticeCode.MIXED_MEDIA_POST_DETECTED ->
         stringResource(R.string.notice_mixed_media_detected, notice.detailArg ?: "")
+    ExtractionNoticeCode.MOTION_PHOTOS_DETECTED ->
+        stringResource(R.string.notice_motion_photos_detected, notice.detailArg ?: "")
+    ExtractionNoticeCode.MOTION_PHOTO_SOURCE_UNAVAILABLE ->
+        stringResource(R.string.notice_motion_photo_unavailable, notice.detailArg ?: "")
 }
 
 @OptIn(ExperimentalLayoutApi::class)

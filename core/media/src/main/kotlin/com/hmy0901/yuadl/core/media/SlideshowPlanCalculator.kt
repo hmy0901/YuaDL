@@ -239,6 +239,7 @@ data class SlideshowPlan(
     val anyScaledUp: Boolean get() = segments.any { it.isScaledUp }
     val anyCropped: Boolean get() = segments.any { it.isCropped }
     val allExact1To1: Boolean get() = segments.isNotEmpty() && segments.all { it.isExact1To1 }
+    val allOriginalResolutionPreserved: Boolean get() = segments.isNotEmpty() && !anyScaledDown && !anyCropped
 }
 
 /**
@@ -386,13 +387,14 @@ object SlideshowPlanCalculator {
             else -> options.videoCodec
         }
 
-        // Enforce mutual-consistency rule: fixed resolution presets (720p/1080p/2K/4K) cannot promise 1:1 original pixels.
+        // Enforce mutual-consistency rule: fixed resolution presets (720p/1080p/2K/4K) cannot promise
+        // original-resolution preservation (neither unified display nor strict 1:1).
         val effectiveFitMode = if (options.resolutionPreset != SlideshowResolutionPreset.ORIGINAL_MAX &&
-            options.canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+            isPreserveQualityMode(options.canvasFitMode)
         ) {
             adjustments += PlanAdjustment(
                 code = PlanAdjustmentCode.FIXED_PRESET_DISABLES_ORIGINAL_1TO1,
-                requested = "${options.resolutionPreset.name}+PRESERVE_ORIGINAL_PIXELS",
+                requested = "${options.resolutionPreset.name}+${options.canvasFitMode.name}",
                 actual = "${options.resolutionPreset.name}+FIT_CANVAS"
             )
             SlideshowCanvasFitMode.FIT_CANVAS
@@ -439,7 +441,7 @@ object SlideshowPlanCalculator {
         var blockInfo: CanvasBlockInfo? = null
         var usedApprovedDownscaleFallback = false
 
-        if (effectiveFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) {
+        if (isPreserveQualityMode(effectiveFitMode)) {
             val computed = computeOriginalPreserveCanvasSize(
                 photoDimensions = validDims,
                 orientation = options.canvasOrientation,
@@ -461,7 +463,7 @@ object SlideshowPlanCalculator {
                 SizeSupportCheckResult(
                     supported = false,
                     reason = SizeUnsupportedReason.DIMENSION_OVERFLOW,
-                    detail = "Requested 1:1 canvas ${computed.width}x${computed.height} overflows safe video encoding bounds"
+                    detail = "Requested preserve-quality canvas ${computed.width}x${computed.height} overflows safe video encoding bounds"
                 )
             } else {
                 checker.check(computed.width.toInt(), computed.height.toInt(), effectiveFps)
@@ -482,7 +484,8 @@ object SlideshowPlanCalculator {
                     totalDurationMs = totalDurationMs,
                     audioBitrateBps = audioBr,
                     encoderConstraint = encoderConstraint,
-                    checker = checker
+                    checker = checker,
+                    targetFitMode = effectiveFitMode
                 )
 
                 val autoAspectCanvas = if (options.canvasOrientation != SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) {
@@ -621,7 +624,8 @@ object SlideshowPlanCalculator {
                     totalDurationMs = totalDurationMs,
                     audioBitrateBps = audioBr,
                     encoderConstraint = encoderConstraint,
-                    checker = checker
+                    checker = checker,
+                    targetFitMode = effectiveFitMode
                 )
                 val bestCand = candidates.firstOrNull()
                 if (bestCand != null) {
@@ -840,7 +844,8 @@ object SlideshowPlanCalculator {
         totalDurationMs: Long,
         audioBitrateBps: Int,
         encoderConstraint: EncoderConstraint?,
-        checker: SizeAndRateSupportChecker
+        checker: SizeAndRateSupportChecker,
+        targetFitMode: SlideshowCanvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
     ): List<FallbackCanvasCandidate> {
         val wAlign = (encoderConstraint?.widthAlignment ?: 2).coerceAtLeast(2)
         val hAlign = (encoderConstraint?.heightAlignment ?: 2).coerceAtLeast(2)
@@ -965,8 +970,8 @@ object SlideshowPlanCalculator {
                     photoDimensions = photoDimensions,
                     canvasW = cw,
                     canvasH = ch,
-                    effectiveFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
-                    noUpscaleFit = true,
+                    effectiveFitMode = targetFitMode,
+                    noUpscaleFit = targetFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
                     fps = fps,
                     totalVideoFrames = max(photoDimensions.size.toLong(), 1L)
                 )
@@ -1005,6 +1010,12 @@ object SlideshowPlanCalculator {
             val durationMs = (endMs - startMs).coerceAtLeast(1L)
 
             val (srcRect, destRect) = when (effectiveFitMode) {
+                SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY -> {
+                    // Unified display sizing on enclosing original canvas:
+                    // s = min(Cw / Wi, Ch / Hi). In normal preserve-quality mode Cw >= Wi and Ch >= Hi so s >= 1.0
+                    // (upscales smaller photos isotropically so same-aspect photos match display size, never shrinks larger photos, never crops).
+                    SourceRect(0, 0, dim.width, dim.height) to computeFitRect(dim.width, dim.height, canvasW, canvasH)
+                }
                 SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS -> {
                     if (!noUpscaleFit && dim.width <= canvasW && dim.height <= canvasH) {
                         SourceRect(0, 0, dim.width, dim.height) to computeExact1To1Rect(dim.width, dim.height, canvasW, canvasH)
@@ -1406,5 +1417,91 @@ object SlideshowPlanCalculator {
         val srcRatio = srcW.toDouble() / srcH.toDouble()
         val dstRatio = rect.width.toDouble() / rect.height.toDouble()
         return abs(srcRatio - dstRatio) / srcRatio <= tolerance
+    }
+
+    fun isPreserveQualityMode(mode: SlideshowCanvasFitMode): Boolean =
+        mode == SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY ||
+            mode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+
+    /**
+     * Catmull-Rom cubic kernel (a = -0.5) used for high-quality isotropic upscaling
+     * (matches our GPU GLES2 bicubic shader exactly for deterministic testing and software fallback).
+     */
+    fun catmullRomWeight(x: Double): Double {
+        val ax = abs(x)
+        return when {
+            ax <= 1.0 -> (1.5 * ax - 2.5) * ax * ax + 1.0
+            ax < 2.0 -> ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+            else -> 0.0
+        }
+    }
+
+    /**
+     * High-quality Catmull-Rom bicubic ARGB_8888 resampler with strict boundary clamping
+     * (zero black-border bleeding, zero AI hallucination).
+     */
+    fun resampleArgbBicubic(
+        src: IntArray,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int
+    ): IntArray {
+        if (srcW == dstW && srcH == dstH) return src.copyOf()
+        val out = IntArray(dstW * dstH)
+        val scaleX = srcW.toDouble() / dstW.toDouble()
+        val scaleY = srcH.toDouble() / dstH.toDouble()
+        for (dy in 0 until dstH) {
+            val sy = (dy + 0.5) * scaleY - 0.5
+            val iy = kotlin.math.floor(sy).toInt()
+            val fy = sy - iy
+            val wy0 = catmullRomWeight(fy + 1.0)
+            val wy1 = catmullRomWeight(fy)
+            val wy2 = catmullRomWeight(1.0 - fy)
+            val wy3 = catmullRomWeight(2.0 - fy)
+            val y0 = (iy - 1).coerceIn(0, srcH - 1) * srcW
+            val y1 = iy.coerceIn(0, srcH - 1) * srcW
+            val y2 = (iy + 1).coerceIn(0, srcH - 1) * srcW
+            val y3 = (iy + 2).coerceIn(0, srcH - 1) * srcW
+
+            val dstRow = dy * dstW
+            for (dx in 0 until dstW) {
+                val sx = (dx + 0.5) * scaleX - 0.5
+                val ix = kotlin.math.floor(sx).toInt()
+                val fx = sx - ix
+                val wx0 = catmullRomWeight(fx + 1.0)
+                val wx1 = catmullRomWeight(fx)
+                val wx2 = catmullRomWeight(1.0 - fx)
+                val wx3 = catmullRomWeight(2.0 - fx)
+                val x0 = (ix - 1).coerceIn(0, srcW - 1)
+                val x1 = ix.coerceIn(0, srcW - 1)
+                val x2 = (ix + 1).coerceIn(0, srcW - 1)
+                val x3 = (ix + 2).coerceIn(0, srcW - 1)
+
+                var r = 0.0; var g = 0.0; var b = 0.0; var wSum = 0.0
+                val ys = intArrayOf(y0, y1, y2, y3)
+                val wys = doubleArrayOf(wy0, wy1, wy2, wy3)
+                val xs = intArrayOf(x0, x1, x2, x3)
+                val wxs = doubleArrayOf(wx0, wx1, wx2, wx3)
+                for (ry in 0..3) {
+                    val wy = wys[ry]
+                    val rowOff = ys[ry]
+                    for (rx in 0..3) {
+                        val w = wy * wxs[rx]
+                        val px = src[rowOff + xs[rx]]
+                        r += ((px ushr 16) and 0xFF) * w
+                        g += ((px ushr 8) and 0xFF) * w
+                        b += (px and 0xFF) * w
+                        wSum += w
+                    }
+                }
+                val inv = if (wSum != 0.0) 1.0 / wSum else 1.0
+                val ri = (r * inv).roundToInt().coerceIn(0, 255)
+                val gi = (g * inv).roundToInt().coerceIn(0, 255)
+                val bi = (b * inv).roundToInt().coerceIn(0, 255)
+                out[dstRow + dx] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+            }
+        }
+        return out
     }
 }

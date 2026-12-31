@@ -283,6 +283,63 @@ class SlideshowComposerReproTest {
         return file
     }
 
+    @Test
+    fun verifiesUnifiedDisplayModeConsistentActiveBoundsAcrossMultiRes3To2Photos() = runBlocking {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val composer = AndroidSlideshowComposer()
+        val workDir = File(ctx.cacheDir, "inst_unified_test").apply { deleteRecursively(); mkdirs() }
+        try {
+            // Same 3:2 aspect ratio at 3 distinct resolutions: 640x426, 426x284, 320x214
+            // In PRESERVE_QUALITY_UNIFIED_DISPLAY on 9:16, ALL 3 MUST display at identical 640x426 active region!
+            val pLarge = writeCheckerboardMarkerPng(File(workDir, "u1_640x426.png"), 640, 426, Color.RED, Color.YELLOW)
+            val pMed = writeCheckerboardMarkerPng(File(workDir, "u2_426x284.png"), 426, 284, Color.GREEN, Color.CYAN)
+            val pSmall = writeCheckerboardMarkerPng(File(workDir, "u3_320x214.png"), 320, 214, Color.BLUE, Color.WHITE)
+
+            val outMp4 = File(workDir, "out_unified_9x16.mp4")
+            val res = composer.compose(
+                photoFiles = listOf(pLarge, pMed, pSmall),
+                audioFile = null,
+                outputFile = outMp4,
+                options = SlideshowComposeOptions(
+                    secondsPerPhoto = 1.5,
+                    fps = 30,
+                    musicPolicy = MusicLengthPolicy.NO_AUDIO,
+                    resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY,
+                    canvasOrientation = SlideshowCanvasOrientation.PORTRAIT_9_16,
+                    videoCodec = SlideshowVideoCodecPreference.H264
+                )
+            )
+            assertTrue("Expected Unified Display Success, got $res", res is SlideshowComposeResult.Success)
+            val ok = res as SlideshowComposeResult.Success
+            assertTrue("Bicubic upscaling must activate for smaller photos", ok.usedBicubicUpscaling)
+            assertTrue("Original resolution retained 100%", ok.plan.allOriginalResolutionPreserved)
+            assertEquals(ok.plan.segments[0].destRect.width, ok.plan.segments[1].destRect.width)
+            assertEquals(ok.plan.segments[0].destRect.width, ok.plan.segments[2].destRect.width)
+
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(ok.outputFile.absolutePath)
+                for ((idx, tUs) in listOf(750_000L, 2_250_000L, 3_750_000L).withIndex()) {
+                    val bmp = mmr.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    assertNotNull("Decoded unified frame #$idx must not be null", bmp)
+                    bmp?.let {
+                        val rect = ok.plan.segments[idx].destRect
+                        assertBorderIsBlack(it, rect.top / 2, it.width / 2)
+                        assertBorderIsBlack(it, rect.bottom + (it.height - rect.bottom) / 2, it.width / 2)
+                        assertActiveRegionNonBlack(it, rect.left + 16, rect.top + 16)
+                        assertActiveRegionNonBlack(it, rect.right - 16, rect.bottom - 16)
+                        it.recycle()
+                    }
+                }
+            } finally {
+                runCatching { mmr.release() }
+            }
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
     companion object {
         private const val TAG = "YUADL_INST"
     }

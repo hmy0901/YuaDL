@@ -15,6 +15,8 @@ import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
 import com.hmy0901.yuadl.core.model.MediaType
+import com.hmy0901.yuadl.core.model.MotionAssetType
+import com.hmy0901.yuadl.core.model.MotionVideoVariant
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.StreamDeliveryType
@@ -175,14 +177,20 @@ class WeiboExtractor(
                         item.copy(formats = formatSelector.rankFormats(updatedFormats))
                     }
                     item.photos.isNotEmpty() -> {
+                        val liveProbeIds = item.photos
+                            .filter { it.motionType == MotionAssetType.LIVE_PHOTO_PAIR && it.bestMotionVariant != null }
+                            .take(3)
+                            .map { it.id }
+                            .toSet()
                         val updatedPhotos = coroutineScope {
                             item.photos.mapIndexed { pIdx, photo ->
-                                if (pIdx < 5 && photo.bestVariant != null) {
-                                    async {
-                                        val best = photo.bestVariant!!
+                                async {
+                                    var cur = photo
+                                    if (pIdx < 5 && cur.bestVariant != null) {
+                                        val best = cur.bestVariant!!
                                         val probed = mediaInspector.probeRemoteImage(best.url, best.httpHeaders)
                                         if (probed?.width != null && probed.height != null) {
-                                            val updatedVariants = photo.variants.mapIndexed { vIdx, v ->
+                                            val updatedVariants = cur.variants.mapIndexed { vIdx, v ->
                                                 if (vIdx == 0) {
                                                     v.copy(
                                                         width = probed.width,
@@ -200,17 +208,42 @@ class WeiboExtractor(
                                                     )
                                                 } else v
                                             }
-                                            photo.copy(
+                                            val detectedMotion = if (cur.motionType == MotionAssetType.STATIC_IMAGE) {
+                                                probed.inferMotionAssetType()
+                                            } else {
+                                                cur.motionType
+                                            }
+                                            cur = cur.copy(
                                                 width = probed.width,
                                                 height = probed.height,
-                                                variants = updatedVariants
+                                                variants = updatedVariants,
+                                                isAnimatedGif = detectedMotion == MotionAssetType.ANIMATED_GIF || cur.isAnimatedGif,
+                                                motionType = detectedMotion,
+                                                animationFrameCount = probed.frameCount ?: cur.animationFrameCount,
+                                                animationDurationMs = probed.durationMs ?: cur.animationDurationMs,
+                                                animationLoopCount = probed.loopCount ?: cur.animationLoopCount
                                             )
-                                        } else {
-                                            photo
                                         }
                                     }
-                                } else {
-                                    async { photo }
+                                    if (cur.id in liveProbeIds && cur.bestMotionVariant != null) {
+                                        val mv = cur.bestMotionVariant!!
+                                        val probedMv = mediaInspector.probeRemoteMp4(mv.url, mv.httpHeaders)
+                                        if (probedMv != null) {
+                                            val updatedMv = mv.copy(
+                                                width = probedMv.width ?: mv.width,
+                                                height = probedMv.height ?: mv.height,
+                                                resolutionSource = if (probedMv.width != null && probedMv.height != null) ValueSource.PROBED else mv.resolutionSource,
+                                                fps = probedMv.fps ?: mv.fps,
+                                                durationMs = probedMv.durationMs ?: mv.durationMs,
+                                                videoCodec = probedMv.videoCodec.takeIf { it != VideoCodec.UNKNOWN } ?: mv.videoCodec,
+                                                bitrateBps = probedMv.videoBitrateBps ?: probedMv.totalBitrateBps ?: mv.bitrateBps,
+                                                fileSizeBytes = probedMv.fileSizeBytes ?: mv.fileSizeBytes,
+                                                hasAudio = probedMv.hasAudioTrack
+                                            )
+                                            cur = cur.copy(motionVariants = listOf(updatedMv) + cur.motionVariants.drop(1))
+                                        }
+                                    }
+                                    cur
                                 }
                             }.awaitAll()
                         }
@@ -370,7 +403,7 @@ class WeiboExtractor(
             val mixPhotos = picEntries.mapIndexedNotNull { idx, entry ->
                 val data = entry["data"]?.asObjectOrNull() ?: return@mapIndexedNotNull null
                 val picId = entry["id"]?.asStringOrNull() ?: data["pic_id"]?.asStringOrNull() ?: "mix_pic_$idx"
-                extractWeiboPhotoAsset(index = idx, picId = picId, picInfo = data, headers = imageHeaders)
+                extractWeiboPhotoAsset(index = idx, picId = picId, picInfo = data, headers = imageHeaders, statusId = statusId)
             }
 
             val photoItems = if (mixPhotos.isNotEmpty()) {
@@ -463,7 +496,7 @@ class WeiboExtractor(
         } else null
 
         // Multi-photo / single-photo post (`pic_ids` + `pic_infos`, preserving exact order!)
-        val photos = extractPhotosFromStatus(effectiveStatus, imageHeaders)
+        val photos = extractPhotosFromStatus(effectiveStatus, imageHeaders, statusId)
         val photoItem = if (photos.isNotEmpty()) {
             val photoNotices = mutableListOf<ExtractionNotice>()
             if (videoItem != null) {
@@ -474,6 +507,26 @@ class WeiboExtractor(
                 )
                 notices += mixedNotice
                 photoNotices += mixedNotice
+            }
+            val motionCnt = photos.count { it.isMotionAsset }
+            if (motionCnt > 0) {
+                val mn = ExtractionNotice(
+                    code = ExtractionNoticeCode.MOTION_PHOTOS_DETECTED,
+                    message = "Detected $motionCnt animated/live photo(s) out of ${photos.size} items.",
+                    detailArg = "$motionCnt/${photos.size}"
+                )
+                notices += mn
+                photoNotices += mn
+            }
+            val unavailCnt = photos.count { it.isMotionUnavailable }
+            if (unavailCnt > 0) {
+                val un = ExtractionNotice(
+                    code = ExtractionNoticeCode.MOTION_PHOTO_SOURCE_UNAVAILABLE,
+                    message = "$unavailCnt Weibo livephoto slot(s) had no playable motion video stream.",
+                    detailArg = "$unavailCnt"
+                )
+                notices += un
+                photoNotices += un
             }
             val effectiveText = extractFullWeiboText(
                 effectiveStatus,
@@ -528,7 +581,11 @@ class WeiboExtractor(
         return raw
     }
 
-    internal fun extractPhotosFromStatus(status: JsonObject, headers: Map<String, String>): List<PhotoAsset> {
+    internal fun extractPhotosFromStatus(
+        status: JsonObject,
+        headers: Map<String, String>,
+        statusId: String = status["idstr"]?.asStringOrNull() ?: "wb"
+    ): List<PhotoAsset> {
         val picInfos = status["pic_infos"]?.asObjectOrNull() ?: return emptyList()
         val picIds = status["pic_ids"]?.asArrayOrNull()
             ?.mapNotNull { it.asStringOrNull()?.takeIf { id -> id.isNotBlank() } }
@@ -537,7 +594,7 @@ class WeiboExtractor(
 
         return picIds.mapIndexedNotNull { index, picId ->
             val info = picInfos[picId]?.asObjectOrNull() ?: return@mapIndexedNotNull null
-            extractWeiboPhotoAsset(index = index, picId = picId, picInfo = info, headers = headers)
+            extractWeiboPhotoAsset(index = index, picId = picId, picInfo = info, headers = headers, statusId = statusId)
         }
     }
 
@@ -548,12 +605,15 @@ class WeiboExtractor(
      *   > `mw2000` (`/mw2000/`, capped at 2000px wide)
      *   > `original` (`/orj1080/`, capped at 1080px wide)
      *   > `large` (`/orj960/`, capped at 960px wide)
+     * Also distinguishes animated GIFs (`type=gif`) from LivePhotos (`type=livephoto` + `video_hd`/`video`)
+     * so original GIFs are never converted to JPG and LivePhoto pairs retain both still + video.
      */
     internal fun extractWeiboPhotoAsset(
         index: Int,
         picId: String,
         picInfo: JsonObject,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        statusId: String = "wb"
     ): PhotoAsset? {
         val picType = picInfo["type"]?.asStringOrNull()?.lowercase().orEmpty()
         val variants = mutableListOf<ImageVariant>()
@@ -600,11 +660,52 @@ class WeiboExtractor(
             ?.let { normalizeWeiboUrl(it) }
             ?: variants.first().url
 
-        val liveVideo = picInfo["video"]?.asStringOrNull()?.trim()
-            ?.takeIf { it.startsWith("http") }
-            ?.let { normalizeWeiboUrl(it) }
+        // Collect all official Weibo motion video fields in priority order (`video_hd` > `video` > `video_src`)
+        val videoEntries = listOf("video_hd" to "Live HD", "video" to "Live", "video_src" to "Live Source")
+            .mapNotNull { (field, tag) ->
+                val raw = picInfo[field]?.asStringOrNull()?.trim()?.takeIf { it.startsWith("http") || it.startsWith("//") }
+                    ?: return@mapNotNull null
+                val url = normalizeWeiboUrl(raw)
+                Triple(field, tag, url)
+            }
+            .distinctBy { it.third }
+
+        val motionVariants = videoEntries.mapIndexed { mIdx, (field, tag, url) ->
+            val pathExt = url.substringBefore('?').substringAfterLast('.', "").lowercase()
+            val container = if (pathExt == "mov") "mov" else "mp4"
+            val resMatch = templateResRegex.find(url)
+            val mw = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val mh = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+            MotionVideoVariant(
+                id = "wb_p${index + 1}_motion_${field}_$mIdx",
+                label = if (picType == "gif") "GIF MP4" else tag,
+                url = url,
+                backupUrls = if (mIdx == 0) videoEntries.drop(1).map { it.third } else emptyList(),
+                width = mw,
+                height = mh,
+                resolutionSource = if (mw != null && mh != null) ValueSource.DECLARED else ValueSource.UNKNOWN,
+                container = container,
+                mimeType = ImageHeaderParser.mimeForExtension(container),
+                httpHeaders = headers,
+                sourceNote = "Weibo pic_infos.$field"
+            )
+        }
 
         val best = variants.first()
+        val isGif = picType == "gif" || best.format == "gif"
+        val isLiveType = picType == "livephoto" || picType == "live_photo" || (!isGif && motionVariants.isNotEmpty())
+        val motionType = when {
+            isGif -> MotionAssetType.ANIMATED_GIF
+            isLiveType && motionVariants.isNotEmpty() -> MotionAssetType.LIVE_PHOTO_PAIR
+            isLiveType -> MotionAssetType.MOTION_UNAVAILABLE
+            else -> MotionAssetType.STATIC_IMAGE
+        }
+        val motionUnavailReason = if (motionType == MotionAssetType.MOTION_UNAVAILABLE) {
+            "Weibo marked pic $picId as $picType but did not return a playable video URL."
+        } else null
+
+        val primaryLiveVideo = motionVariants.firstOrNull()?.url
+        val pairId = "${statusId}_p${(index + 1).toString().padStart(3, '0')}"
         return PhotoAsset(
             index = index,
             id = "wb_img_${index + 1}_$picId",
@@ -612,10 +713,15 @@ class WeiboExtractor(
             thumbnailUrl = thumbUrl,
             width = best.width,
             height = best.height,
-            isAnimatedGif = picType == "gif" || best.format == "gif",
-            livePhotoVideoUrl = liveVideo,
-            livePhotoHeaders = if (liveVideo != null) headers else emptyMap(),
-            variants = variants
+            isAnimatedGif = isGif,
+            livePhotoVideoUrl = primaryLiveVideo,
+            livePhotoHeaders = if (primaryLiveVideo != null) headers else emptyMap(),
+            variants = variants,
+            itemId = statusId,
+            pairId = pairId,
+            motionType = motionType,
+            motionVariants = motionVariants,
+            motionUnavailableReason = motionUnavailReason
         )
     }
 

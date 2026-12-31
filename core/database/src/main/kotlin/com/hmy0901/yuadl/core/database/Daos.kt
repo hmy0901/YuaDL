@@ -11,7 +11,7 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks ORDER BY createdAtEpochMs DESC")
     fun observeAll(): Flow<List<DownloadTaskEntity>>
 
-    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'DOWNLOADING', 'PAUSED', 'MUXING', 'COMPOSING', 'VERIFYING') ORDER BY createdAtEpochMs ASC")
+    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'PAUSED', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') ORDER BY createdAtEpochMs ASC")
     suspend fun getRecoverableTasks(): List<DownloadTaskEntity>
 
     @Query("SELECT * FROM download_tasks WHERE batchId = :batchId ORDER BY batchIndex ASC, createdAtEpochMs ASC")
@@ -29,7 +29,7 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks")
     suspend fun getAllSnapshot(): List<DownloadTaskEntity>
 
-    @Query("SELECT * FROM download_tasks WHERE platform = :platform AND itemId = :itemId AND formatId = :formatId AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED') LIMIT 1")
+    @Query("SELECT * FROM download_tasks WHERE platform = :platform AND itemId = :itemId AND formatId = :formatId AND status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'PAUSED', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') LIMIT 1")
     suspend fun findActiveDuplicate(platform: String, itemId: String, formatId: String): DownloadTaskEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -39,6 +39,18 @@ interface DownloadTaskDao {
     suspend fun updateProgress(
         taskId: String,
         status: String,
+        downloadedBytes: Long,
+        totalBytes: Long?,
+        speed: Long,
+        eta: Long?,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE download_tasks SET status = :status, progressStage = :progressStage, downloadedBytes = :downloadedBytes, totalBytes = :totalBytes, speedBytesPerSec = :speed, etaSeconds = :eta, updatedAtEpochMs = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateStagedProgress(
+        taskId: String,
+        status: String,
+        progressStage: String?,
         downloadedBytes: Long,
         totalBytes: Long?,
         speed: Long,

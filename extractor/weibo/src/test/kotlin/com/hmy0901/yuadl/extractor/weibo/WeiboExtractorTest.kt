@@ -466,4 +466,88 @@ class WeiboExtractorTest {
         val mixVideo = mixItems.first { it.mediaType == MediaType.VIDEO }
         println("[LIVE WEIBO MIX B5] videoFormats=${mixVideo.formats.size} (${mixVideo.formats.first().resolutionText}) photos=${mixPhoto.photos.size} (${mixPhoto.photos.first().bestVariant?.resolutionText})")
     }
+
+    @Test
+    fun extractsWeiboLivePhotoAndAnimatedGifWithUnavailableHonesty() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "ok": 1,
+                  "idstr": "5390000000000001",
+                  "mblogid": "WeiboMotionTest",
+                  "text_raw": "Weibo LivePhoto + GIF audit test",
+                  "user": {"idstr": "999", "screen_name": "WeiboTester"},
+                  "pic_ids": ["liveOk", "gifOk", "liveMissing"],
+                  "pic_infos": {
+                    "liveOk": {
+                      "pic_id": "liveOk",
+                      "type": "livephoto",
+                      "video_hd": "https://video.weibo.com/media/live_hd.mov",
+                      "video": "https://video.weibo.com/media/live_sd.mov",
+                      "largest": {"url": "https://wx1.sinaimg.cn/large/liveOk.jpg", "width": 3024, "height": 4032}
+                    },
+                    "gifOk": {
+                      "pic_id": "gifOk",
+                      "type": "gif",
+                      "video": "https://g.us.sinaimg.cn/gifOk.mp4",
+                      "largest": {"url": "https://wx2.sinaimg.cn/large/gifOk.gif", "width": 540, "height": 960}
+                    },
+                    "liveMissing": {
+                      "pic_id": "liveMissing",
+                      "type": "livephoto",
+                      "largest": {"url": "https://wx3.sinaimg.cn/large/liveMissing.jpg", "width": 1080, "height": 1440}
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val extractor = WeiboExtractor(enableRemoteHeaderProbe = false, weiboBaseUrl = base, passportBaseUrl = base)
+            val res = extractor.extract("https://weibo.com/999/WeiboMotionTest")
+            assertTrue("Expected Success, got $res", res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+            assertEquals(3, item.photos.size)
+
+            // 1. LivePhoto selects video_hd as primary motion variant + video as backup
+            val pLive = item.photos[0]
+            assertEquals(com.hmy0901.yuadl.core.model.MotionAssetType.LIVE_PHOTO_PAIR, pLive.motionType)
+            assertEquals("https://video.weibo.com/media/live_hd.mov", pLive.bestMotionVariant?.url)
+            assertTrue(pLive.bestMotionVariant!!.backupUrls.contains("https://video.weibo.com/media/live_sd.mov"))
+
+            // 2. GIF preserves original .gif verbatim + attaches gif_mp4 companion
+            val pGif = item.photos[1]
+            assertEquals(com.hmy0901.yuadl.core.model.MotionAssetType.ANIMATED_GIF, pGif.motionType)
+            assertTrue(pGif.isAnimatedGif)
+            assertEquals("https://wx2.sinaimg.cn/large/gifOk.gif", pGif.bestVariant?.url)
+            assertEquals("https://g.us.sinaimg.cn/gifOk.mp4", pGif.bestMotionVariant?.url)
+
+            // 3. LivePhoto without video URL marked honestly as MOTION_UNAVAILABLE
+            val pMissing = item.photos[2]
+            assertEquals(com.hmy0901.yuadl.core.model.MotionAssetType.MOTION_UNAVAILABLE, pMissing.motionType)
+            assertTrue(item.notices.any { it.code == ExtractionNoticeCode.MOTION_PHOTOS_DETECTED })
+            assertTrue(item.notices.any { it.code == ExtractionNoticeCode.MOTION_PHOTO_SOURCE_UNAVAILABLE })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun liveWeiboAnimatedGifPostExtractionRyiCHklim() = runBlocking {
+        assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
+        val extractor = WeiboExtractor(enableRemoteHeaderProbe = true)
+        val res = extractor.extract("https://weibo.com/7261795450/RyiCHklim")
+        assertTrue("Expected Success for Weibo GIF post RyiCHklim, got $res", res is ExtractionResult.Success)
+        val item = (res as ExtractionResult.Success).items.single()
+        assertEquals(MediaType.PHOTO_NOTE, item.mediaType)
+        val gifs = item.photos.filter { it.motionType == com.hmy0901.yuadl.core.model.MotionAssetType.ANIMATED_GIF }
+        assertTrue("Expected at least 1 animated GIF in RyiCHklim, got ${item.photos.map { it.motionType }}", gifs.isNotEmpty())
+        val gif = gifs.first()
+        assertTrue("Original GIF URL must end with .gif", gif.bestVariant!!.url.contains(".gif", ignoreCase = true))
+        println("[LIVE WEIBO GIF B8] id=${item.id} photos=${item.photos.size} gifs=${gifs.size} gifUrl=${gif.bestVariant?.url?.substringBefore('?')} res=${gif.bestVariant?.resolutionText} size=${gif.bestVariant?.fileSizeBytes} frames=${gif.animationFrameCount}")
+    }
 }

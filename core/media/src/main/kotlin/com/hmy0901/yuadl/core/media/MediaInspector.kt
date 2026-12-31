@@ -225,28 +225,41 @@ open class DefaultMediaInspector(
         if (!hasUa) {
             reqBuilder.header("User-Agent", YuaHttpClientFactory.MOBILE_SAFARI_UA)
         }
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.code != 206 && resp.code != 200) return null
-            val contentRange = resp.header("Content-Range")
-            val parsedTotal = parseTotalSizeFromContentRange(contentRange)
-            val supportsRange = resp.code == 206 && parsedTotal != null
-            val totalSize = parsedTotal ?: resp.header("Content-Length")?.toLongOrNull()
-            val etag = resp.header("ETag")
-            val body = resp.body ?: return null
-            val maxRead = (endInclusive - start + 1).coerceAtMost(2L * 1024 * 1024).toInt()
-            val bytes = if (resp.code == 206) {
-                // Bounded read even on 206 so a misbehaving server can never force full-file buffering
-                readBounded(body.byteStream(), maxRead)
-            } else {
-                readBounded(body.byteStream(), minOf(maxRead, 131_072))
+        val t0 = System.nanoTime()
+        return try {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val latMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+                if (resp.code != 206 && resp.code != 200) {
+                    if (resp.code == 429 || resp.code >= 500) {
+                        YuaHttpClientFactory.defaultHostHealthTracker.recordFailure(url, resp.code)
+                    }
+                    return null
+                }
+                YuaHttpClientFactory.defaultHostHealthTracker.recordSuccess(url, latMs)
+                val contentRange = resp.header("Content-Range")
+                val parsedTotal = parseTotalSizeFromContentRange(contentRange)
+                val supportsRange = resp.code == 206 && parsedTotal != null
+                val totalSize = parsedTotal ?: resp.header("Content-Length")?.toLongOrNull()
+                val etag = resp.header("ETag")
+                val body = resp.body ?: return null
+                val maxRead = (endInclusive - start + 1).coerceAtMost(2L * 1024 * 1024).toInt()
+                val bytes = if (resp.code == 206) {
+                    // Bounded read even on 206 so a misbehaving server can never force full-file buffering
+                    readBounded(body.byteStream(), maxRead)
+                } else {
+                    readBounded(body.byteStream(), minOf(maxRead, 131_072))
+                }
+                RangeResponse(
+                    bytes = bytes,
+                    totalSize = totalSize,
+                    supportsRange = supportsRange,
+                    etag = etag,
+                    contentType = resp.header("Content-Type")
+                )
             }
-            return RangeResponse(
-                bytes = bytes,
-                totalSize = totalSize,
-                supportsRange = supportsRange,
-                etag = etag,
-                contentType = resp.header("Content-Type")
-            )
+        } catch (e: Exception) {
+            YuaHttpClientFactory.defaultHostHealthTracker.recordFailure(url)
+            throw e
         }
     }
 

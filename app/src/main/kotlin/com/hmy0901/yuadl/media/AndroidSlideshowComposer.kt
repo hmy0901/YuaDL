@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.SurfaceTexture
 import android.media.ExifInterface
 import android.media.Image
 import android.media.MediaCodec
@@ -17,11 +18,16 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
 import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.core.downloader.DownloadControlHandle
 import com.hmy0901.yuadl.core.media.CanvasBlockInfo
 import com.hmy0901.yuadl.core.media.EncoderConstraint
+import com.hmy0901.yuadl.core.media.GifFrameDecoder
 import com.hmy0901.yuadl.core.media.GlSurfaceLimits
+import com.hmy0901.yuadl.core.media.ImageHeaderParser
 import com.hmy0901.yuadl.core.media.PhotoDimension
 import com.hmy0901.yuadl.core.media.SizeAndRateSupportChecker
 import com.hmy0901.yuadl.core.media.SizeSupportCheckResult
@@ -31,6 +37,9 @@ import com.hmy0901.yuadl.core.media.SlideshowPlanCalculator
 import com.hmy0901.yuadl.core.media.SlideshowSegmentPlan
 import com.hmy0901.yuadl.core.media.SourceRect
 import com.hmy0901.yuadl.core.model.DiagnosticsSanitizer
+import com.hmy0901.yuadl.core.model.MotionAssetType
+import com.hmy0901.yuadl.core.model.MotionAudioPolicy
+import com.hmy0901.yuadl.core.model.MotionSlideshowPolicy
 import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
@@ -82,6 +91,13 @@ data class RealEncoderProbeResult(
     val detail: String = ""
 )
 
+data class SlideshowAssetInput(
+    val stillFile: File,
+    val motionVideoFile: File? = null,
+    val motionType: MotionAssetType = MotionAssetType.STATIC_IMAGE,
+    val sourceIndex: Int = 0
+)
+
 sealed class SlideshowComposeResult {
     data class Success(
         val outputFile: File,
@@ -95,7 +111,10 @@ sealed class SlideshowComposeResult {
         val lastVideoPtsUs: Long,
         val lastAudioPtsUs: Long,
         val maxTilesPerPhoto: Int,
-        val diagnosticReport: String
+        val diagnosticReport: String,
+        val renderedMotionSegments: Int = 0,
+        val renderedMotionFrames: Long = 0L,
+        val usedBicubicUpscaling: Boolean = false
     ) : SlideshowComposeResult()
 
     data object Cancelled : SlideshowComposeResult()
@@ -432,8 +451,38 @@ class AndroidSlideshowComposer {
         )
     }
 
+    private enum class ResolvedSlideKind {
+        STATIC_IMAGE,
+        LIVE_PHOTO_VIDEO,
+        ANIMATED_GIF
+    }
+
+    private data class ResolvedSlideAsset(
+        val input: SlideshowAssetInput,
+        val kind: ResolvedSlideKind,
+        val dimension: PhotoDimension,
+        val clipDurationUs: Long = 0L,
+        val videoRotationDegrees: Int = 0
+    )
+
     suspend fun compose(
         photoFiles: List<File>,
+        audioFile: File?,
+        outputFile: File,
+        options: SlideshowComposeOptions,
+        control: DownloadControlHandle = DownloadControlHandle(),
+        onProgress: (Int) -> Unit = {}
+    ): SlideshowComposeResult = composeAssets(
+        assets = photoFiles.mapIndexed { idx, f -> SlideshowAssetInput(stillFile = f, sourceIndex = idx) },
+        audioFile = audioFile,
+        outputFile = outputFile,
+        options = options,
+        control = control,
+        onProgress = onProgress
+    )
+
+    suspend fun composeAssets(
+        assets: List<SlideshowAssetInput>,
         audioFile: File?,
         outputFile: File,
         options: SlideshowComposeOptions,
@@ -447,10 +496,10 @@ class AndroidSlideshowComposer {
         try {
             diag.kv("appVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             diag.kv("device", "${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, ABI=${Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"})")
-            diag.kv("photoCount", photoFiles.size.toString())
+            diag.kv("photoCount", assets.size.toString())
             diag.kv("options", options.toString())
 
-            if (photoFiles.isEmpty()) {
+            if (assets.isEmpty()) {
                 return@withContext SlideshowComposeResult.Failed(
                     reason = "No photos provided for slideshow synthesis",
                     stage = currentStage,
@@ -458,17 +507,97 @@ class AndroidSlideshowComposer {
                 )
             }
 
-            // Stage 1: Inspect real decoded dimensions & EXIF orientation of EVERY photo (zero pixel memory)
+            // Stage 1: Inspect real decoded dimensions, EXIF orientation, and motion containers of EVERY slide
             currentStage = "ASSET_INSPECT"
             val exifHistogram = linkedMapOf<Int, Int>()
-            val photoDims = photoFiles.mapIndexed { idx, file ->
+            val resolvedAssets = mutableListOf<ResolvedSlideAsset>()
+            val unsupportedAnimatedNotes = mutableListOf<String>()
+            var liveVideoSlideCount = 0
+            var animatedGifSlideCount = 0
+
+            for ((idx, asset) in assets.withIndex()) {
+                val file = asset.stillFile
                 if (!file.exists() || file.length() < 12L) {
                     throw IllegalStateException("Photo #${idx + 1} missing or empty (${file.name})")
                 }
+                val allowMotion = options.motionPolicy == MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION
+                val hasMotionMp4 = allowMotion &&
+                    asset.motionVideoFile != null &&
+                    asset.motionVideoFile.exists() &&
+                    asset.motionVideoFile.length() > 64L
+
+                if (hasMotionMp4) {
+                    val videoMeta = inspectVideoTrack(asset.motionVideoFile!!)
+                    if (videoMeta != null) {
+                        liveVideoSlideCount++
+                        exifHistogram[1] = (exifHistogram[1] ?: 0) + 1
+                        resolvedAssets += ResolvedSlideAsset(
+                            input = asset,
+                            kind = ResolvedSlideKind.LIVE_PHOTO_VIDEO,
+                            dimension = PhotoDimension(videoMeta.displayWidth, videoMeta.displayHeight, 1),
+                            clipDurationUs = videoMeta.durationUs,
+                            videoRotationDegrees = videoMeta.rotationDegrees
+                        )
+                        continue
+                    }
+                }
+
+                val headerMeta = ImageHeaderParser.parseImageFile(file)
+                val inferredMotion = headerMeta.inferMotionAssetType()
+                if (allowMotion && inferredMotion == MotionAssetType.ANIMATED_GIF && (headerMeta.frameCount ?: 0) > 1) {
+                    val dim = readDisplayDimensionsWithExif(file)
+                    animatedGifSlideCount++
+                    exifHistogram[dim.exifOrientation] = (exifHistogram[dim.exifOrientation] ?: 0) + 1
+                    resolvedAssets += ResolvedSlideAsset(
+                        input = asset,
+                        kind = ResolvedSlideKind.ANIMATED_GIF,
+                        dimension = dim,
+                        clipDurationUs = (headerMeta.durationMs ?: 0L) * 1000L
+                    )
+                    continue
+                }
+
+                if (allowMotion &&
+                    (headerMeta.frameCount ?: 0) > 1 &&
+                    inferredMotion in setOf(
+                        MotionAssetType.ANIMATED_WEBP,
+                        MotionAssetType.ANIMATED_APNG,
+                        MotionAssetType.ANIMATED_HEIF
+                    )
+                ) {
+                    unsupportedAnimatedNotes += "#${idx + 1}:${headerMeta.format}(${headerMeta.frameCount}f)"
+                }
+
                 val dim = readDisplayDimensionsWithExif(file)
                 exifHistogram[dim.exifOrientation] = (exifHistogram[dim.exifOrientation] ?: 0) + 1
-                dim
+                resolvedAssets += ResolvedSlideAsset(
+                    input = asset,
+                    kind = ResolvedSlideKind.STATIC_IMAGE,
+                    dimension = dim
+                )
             }
+
+            diag.kv(
+                "motionAssetsSummary",
+                "policy=${options.motionPolicy.name} audioPolicy=${options.motionAudioPolicy.name} " +
+                    "liveMp4Slides=$liveVideoSlideCount animatedGifSlides=$animatedGifSlideCount " +
+                    "unsupportedAnimated=${unsupportedAnimatedNotes.joinToString(",").ifBlank { "none" }}"
+            )
+
+            // Never silently pretend an unsupported animated container (e.g., animated WebP/APNG/HEIF)
+            // is animated by rendering only frame 0 when the user asked for animated slideshow playback.
+            if (unsupportedAnimatedNotes.isNotEmpty() &&
+                options.motionPolicy == MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION
+            ) {
+                currentStage = "MOTION_CONTAINER_UNSUPPORTED"
+                return@withContext SlideshowComposeResult.Failed(
+                    reason = "Animated container(s) ${unsupportedAnimatedNotes.joinToString(", ")} cannot be decoded frame-by-frame yet; switch Motion Slideshow Policy to Static First Frame to compose explicitly as still images.",
+                    stage = currentStage,
+                    diagnosticReport = diag.build(currentStage, null)
+                )
+            }
+
+            val photoDims = resolvedAssets.map { it.dimension }
             val minW = photoDims.minOf { it.width }
             val maxW = photoDims.maxOf { it.width }
             val minH = photoDims.minOf { it.height }
@@ -500,14 +629,29 @@ class AndroidSlideshowComposer {
             }
             val altEncoder = deviceCaps.pickAlternateFor(options.videoCodec)
 
-            // Stage 3: Build plan using real VideoCapabilities + GL limits (NEVER silently downscales 1:1!)
+            // Stage 3: Build plan using real VideoCapabilities + GL limits (NEVER silently downscales!)
             currentStage = "PLAN_BUILD"
-            val audioDurationMs = audioFile?.takeIf { it.exists() && it.length() > 64L }?.let { probeAudioDurationMs(it) }
-            diag.kv("audioFile", if (audioFile != null && audioFile.exists()) "present size=${audioFile.length()} probedDurMs=$audioDurationMs" else "none")
+            val effectiveAudioFile: File? = when {
+                audioFile != null && audioFile.exists() && audioFile.length() > 64L -> audioFile
+                options.motionAudioPolicy == MotionAudioPolicy.KEEP_MOTION_AUDIO_WHEN_NO_BGM &&
+                    resolvedAssets.size == 1 &&
+                    resolvedAssets.first().kind == ResolvedSlideKind.LIVE_PHOTO_VIDEO -> {
+                    resolvedAssets.first().input.motionVideoFile
+                }
+                else -> null
+            }
+            if (options.motionAudioPolicy == MotionAudioPolicy.KEEP_MOTION_AUDIO_WHEN_NO_BGM &&
+                audioFile == null &&
+                liveVideoSlideCount > 1
+            ) {
+                diag.kv("motionAudioPolicyNote", "Multi-slide stitched motion audio is not mixed; only single-clip pass-through or BGM is muxed")
+            }
+            val audioDurationMs = effectiveAudioFile?.let { probeAudioDurationMs(it) }
+            diag.kv("audioFile", if (effectiveAudioFile != null) "present size=${effectiveAudioFile.length()} probedDurMs=$audioDurationMs" else "none")
 
             val baseChecker = createCapabilitiesChecker(selectedEncoder)
             val altChecker = altEncoder?.let { createCapabilitiesChecker(it) }
-            var plan = SlideshowPlanCalculator.buildPlan(
+            val plan = SlideshowPlanCalculator.buildPlan(
                 photoDimensions = photoDims,
                 options = options,
                 audioDurationMs = audioDurationMs,
@@ -547,7 +691,6 @@ class AndroidSlideshowComposer {
             )
             diag.kv("encoderPreflight", "supported=${preflight.supported} stage=${preflight.stage} detail=${preflight.detail}")
             if (!preflight.supported) {
-                // Re-plan rejecting this exact size to surface capability-verified fallback candidates cleanly
                 val rejectingChecker = SizeAndRateSupportChecker { w, h, f ->
                     if (w == plan.canvasWidth && h == plan.canvasHeight) {
                         SizeSupportCheckResult(
@@ -576,7 +719,9 @@ class AndroidSlideshowComposer {
                     requestedCanvasHeight = plan.requestedCanvasHeight,
                     candidates = emptyList()
                 )
-                if (plan.effectiveFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS && !options.allowDownscaleFallback) {
+                val isPreserveMode = plan.effectiveFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS ||
+                    plan.effectiveFitMode == SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY
+                if (isPreserveMode && !options.allowDownscaleFallback) {
                     return@withContext SlideshowComposeResult.CanvasUnsupported(
                         reason = info.detail,
                         stage = "ENCODER_PREFLIGHT",
@@ -602,21 +747,29 @@ class AndroidSlideshowComposer {
             // Stage 6: Prepare audio BEFORE starting muxer (enables single-pass MP4 muxing!)
             currentStage = "AUDIO_PREPARE"
             var preparedAudio: PreparedAudio? = null
-            if (plan.includeAudio && audioFile != null && audioFile.exists()) {
-                preparedAudio = prepareAacAudio(audioFile, aacTempFile, plan.totalDurationMs, control, diag)
+            if (plan.includeAudio && effectiveAudioFile != null && effectiveAudioFile.exists()) {
+                preparedAudio = prepareAacAudio(effectiveAudioFile, aacTempFile, plan.totalDurationMs, control, diag)
                 if (control.isCancelled) return@withContext SlideshowComposeResult.Cancelled
                 diag.kv("preparedAudio", preparedAudio?.let { "ok transcoded=${it.transcoded} format=${it.format}" } ?: "unavailable (falling back to silent)")
             }
 
             if (outputFile.exists()) outputFile.delete()
 
-            // Stage 7: Single-pass Video Encode + Audio Mux (Direct Tiled EGL Surface primary, ByteBuffer fallback)
+            // Stage 7: Single-pass Video Encode + Audio Mux (Direct Tiled/Bicubic/OES EGL Surface primary, ByteBuffer fallback)
             val useSurface = selectedEncoder.supportsSurfaceInput
-            diag.kv("encodeInputPath", if (useSurface) "DIRECT_TILED_EGL_SURFACE (COLOR_FormatSurface)" else "BYTE_BUFFER (COLOR_FormatYUV420Flexible)")
+            val scalingPath = when {
+                plan.allExact1To1 -> "DIRECT_1TO1_GL_NEAREST"
+                plan.anyScaledUp -> "GPU_CATMULL_ROM_BICUBIC_UPSCALE"
+                else -> "GL_LINEAR"
+            }
+            diag.kv(
+                "encodeInputPath",
+                if (useSurface) "DIRECT_TILED_EGL_SURFACE ($scalingPath, COLOR_FormatSurface)" else "BYTE_BUFFER ($scalingPath, COLOR_FormatYUV420Flexible)"
+            )
 
             val stats = encodeAndMuxSinglePass(
                 encoder = selectedEncoder,
-                photoFiles = photoFiles,
+                resolvedAssets = resolvedAssets,
                 plan = plan,
                 preparedAudio = preparedAudio,
                 outputMp4 = outputFile,
@@ -637,7 +790,9 @@ class AndroidSlideshowComposer {
                 "plannedFrames=${plan.totalVideoFrames} emittedFrames=${stats.emittedVideoFrames} " +
                     "muxedVideoSamples=${stats.muxedVideoSamples} firstVideoPtsUs=${stats.firstVideoPtsUs} " +
                     "lastVideoPtsUs=${stats.lastVideoPtsUs} audioSamples=${stats.muxedAudioSamples} " +
-                    "lastAudioPtsUs=${stats.lastAudioPtsUs} maxTilesPerPhoto=${stats.maxTilesPerPhoto}"
+                    "lastAudioPtsUs=${stats.lastAudioPtsUs} maxTilesPerPhoto=${stats.maxTilesPerPhoto} " +
+                    "motionSegments=${stats.renderedMotionSegments} motionFrames=${stats.renderedMotionFrames} " +
+                    "bicubicUpscaling=${plan.anyScaledUp}"
             )
             onProgress(100)
             SlideshowComposeResult.Success(
@@ -652,7 +807,10 @@ class AndroidSlideshowComposer {
                 lastVideoPtsUs = stats.lastVideoPtsUs,
                 lastAudioPtsUs = stats.lastAudioPtsUs,
                 maxTilesPerPhoto = stats.maxTilesPerPhoto,
-                diagnosticReport = diag.build("SUCCESS", null)
+                diagnosticReport = diag.build("SUCCESS", null),
+                renderedMotionSegments = stats.renderedMotionSegments,
+                renderedMotionFrames = stats.renderedMotionFrames,
+                usedBicubicUpscaling = plan.anyScaledUp
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             outputFile.delete()
@@ -721,7 +879,16 @@ class AndroidSlideshowComposer {
         val lastVideoPtsUs: Long,
         val muxedAudioSamples: Long,
         val lastAudioPtsUs: Long,
-        val maxTilesPerPhoto: Int
+        val maxTilesPerPhoto: Int,
+        val renderedMotionSegments: Int = 0,
+        val renderedMotionFrames: Long = 0L
+    )
+
+    private data class VideoTrackInfo(
+        val displayWidth: Int,
+        val displayHeight: Int,
+        val durationUs: Long,
+        val rotationDegrees: Int
     )
 
     private data class PreparedAudio(
@@ -733,7 +900,7 @@ class AndroidSlideshowComposer {
 
     private suspend fun encodeAndMuxSinglePass(
         encoder: EncoderConstraint,
-        photoFiles: List<File>,
+        resolvedAssets: List<ResolvedSlideAsset>,
         plan: SlideshowPlan,
         preparedAudio: PreparedAudio?,
         outputMp4: File,
@@ -770,6 +937,8 @@ class AndroidSlideshowComposer {
         var lastAudioPtsUs = -1L
         var activePhotoIdx = -1
         var maxTilesPerPhoto = 0
+        var renderedMotionSegments = 0
+        var renderedMotionFrames = 0L
 
         // Only allocate software canvasBitmap & ARGB buffer when Surface path is unavailable!
         val softwareCanvasBitmap = if (!useSurfaceInput) Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) else null
@@ -865,27 +1034,130 @@ class AndroidSlideshowComposer {
                 }
             }
 
-            // Encode EVERY photo in exact original order with frame-exact count and rational PTS
+            // Encode EVERY slide in exact original order (Static, Live Photo MP4, or Animated GIF)
             onStage("FRAME_RENDER_ENCODE")
             for (segment in plan.segments) {
                 currentCoroutineContext().ensureActive()
                 if (control.isCancelled) return null
 
                 activePhotoIdx = segment.photoIndex
-                val photoFile = photoFiles[segment.photoIndex]
-                val decoded = decodeOrientedBitmapForSegment(photoFile, segment)
+                val slideAsset = resolvedAssets[segment.photoIndex]
                 val segmentFrames = segment.frameCount.coerceAtLeast(1)
+                var remainingSegmentFrames = segmentFrames
+
+                // Branch A: Live Photo MP4 real frame-by-frame decoding
+                if (slideAsset.kind == ResolvedSlideKind.LIVE_PHOTO_VIDEO &&
+                    slideAsset.input.motionVideoFile != null &&
+                    useSurfaceInput &&
+                    eglRenderer != null
+                ) {
+                    val decodedCount = renderLivePhotoVideoSegmentSurface(
+                        videoFile = slideAsset.input.motionVideoFile,
+                        segment = segment,
+                        segmentFrames = remainingSegmentFrames,
+                        fps = fps,
+                        startEmittedFrames = emittedFrames,
+                        totalFrames = totalFrames,
+                        eglRenderer = eglRenderer,
+                        control = control,
+                        drainEncoder = { drainEncoder(false) },
+                        onProgress = onProgress
+                    )
+                    if (control.isCancelled) return null
+                    if (decodedCount > 0) {
+                        emittedFrames += decodedCount
+                        renderedMotionSegments++
+                        renderedMotionFrames += decodedCount
+                        remainingSegmentFrames -= decodedCount
+                        if (remainingSegmentFrames <= 0) {
+                            continue
+                        }
+                    }
+                }
+
+                // Branch B: Animated GIF real frame-by-frame decoding
+                if (slideAsset.kind == ResolvedSlideKind.ANIMATED_GIF) {
+                    val gifSeq = GifFrameDecoder.decodeFile(slideAsset.input.stillFile)
+                    if (gifSeq != null && gifSeq.frames.size > 1) {
+                        renderedMotionSegments++
+                        var lastGifFrameObj: Any? = null
+                        for (f in 0 until remainingSegmentFrames) {
+                            currentCoroutineContext().ensureActive()
+                            if (control.isCancelled) return null
+
+                            val relMs = (f.toLong() * 1000L) / fps.toLong()
+                            val gifFrame = gifSeq.frameAtTimeMs(relMs)
+                            if (gifFrame !== lastGifFrameObj) {
+                                lastGifFrameObj = gifFrame
+                                val frameBmp = Bitmap.createBitmap(
+                                    gifFrame.argbPixels,
+                                    gifFrame.width,
+                                    gifFrame.height,
+                                    Bitmap.Config.ARGB_8888
+                                )
+                                try {
+                                    if (useSurfaceInput) {
+                                        val mappedSrc = mapSourceRectToDecodedBitmap(segment, frameBmp.width, frameBmp.height)
+                                        val exact = segment.isExact1To1 &&
+                                            mappedSrc.width == segment.destRect.width &&
+                                            mappedSrc.height == segment.destRect.height
+                                        val tilesUsed = eglRenderer!!.uploadPhotoForRect(
+                                            photoBitmap = frameBmp,
+                                            srcRect = mappedSrc,
+                                            destRect = segment.destRect,
+                                            isExact1To1 = exact,
+                                            isScaledUp = segment.isScaledUp
+                                        )
+                                        maxTilesPerPhoto = max(maxTilesPerPhoto, tilesUsed)
+                                    } else {
+                                        drawBitmapOntoSoftwareCanvas(softwareCanvas!!, frameBmp, segment)
+                                        softwareCanvasBitmap!!.getPixels(argbPixels!!, 0, width, 0, 0, width, height)
+                                    }
+                                } finally {
+                                    frameBmp.recycle()
+                                }
+                            }
+
+                            val ptsUs = SlideshowPlanCalculator.framePtsUs(emittedFrames, fps)
+                            if (useSurfaceInput) {
+                                drainEncoder(false)
+                                eglRenderer!!.renderFrame(ptsUs)
+                                drainEncoder(false)
+                            } else {
+                                val (yPlane, uPlane, vPlane) = SlideshowPlanCalculator.argbToI420(argbPixels!!, width, height)
+                                var inputIdx = -1
+                                while (inputIdx < 0) {
+                                    drainEncoder(false)
+                                    inputIdx = codec.dequeueInputBuffer(10_000L)
+                                }
+                                val queuedSize = fillYuvInputBufferSafe(codec, inputIdx, yPlane, uPlane, vPlane, width, height)
+                                codec.queueInputBuffer(inputIdx, 0, queuedSize, ptsUs, 0)
+                                drainEncoder(false)
+                            }
+                            emittedFrames++
+                            renderedMotionFrames++
+                            onProgress(((emittedFrames * 88L) / totalFrames).toInt().coerceIn(1, 88))
+                        }
+                        continue
+                    }
+                }
+
+                // Branch C: Static Photo (1:1 GL_NEAREST or Unified Display Catmull-Rom Bicubic or Fit/Fill)
+                val photoFile = slideAsset.input.stillFile
+                val decoded = decodeOrientedBitmapForSegment(photoFile, segment)
 
                 if (useSurfaceInput) {
                     if (decoded != null) {
                         val mappedSrc = mapSourceRectToDecodedBitmap(segment, decoded.width, decoded.height)
+                        val exact = segment.isExact1To1 &&
+                            mappedSrc.width == segment.destRect.width &&
+                            mappedSrc.height == segment.destRect.height
                         val tilesUsed = eglRenderer!!.uploadPhotoForRect(
                             photoBitmap = decoded,
                             srcRect = mappedSrc,
                             destRect = segment.destRect,
-                            isExact1To1 = segment.isExact1To1 &&
-                                mappedSrc.width == segment.destRect.width &&
-                                mappedSrc.height == segment.destRect.height
+                            isExact1To1 = exact,
+                            isScaledUp = segment.isScaledUp
                         )
                         maxTilesPerPhoto = max(maxTilesPerPhoto, tilesUsed)
                         decoded.recycle()
@@ -893,7 +1165,7 @@ class AndroidSlideshowComposer {
                         eglRenderer!!.clearUploadedTiles()
                     }
 
-                    for (f in 0 until segmentFrames) {
+                    for (f in 0 until remainingSegmentFrames) {
                         currentCoroutineContext().ensureActive()
                         if (control.isCancelled) return null
 
@@ -905,25 +1177,11 @@ class AndroidSlideshowComposer {
                         onProgress(((emittedFrames * 88L) / totalFrames).toInt().coerceIn(1, 88))
                     }
                 } else {
-                    softwareCanvas!!.drawColor(Color.BLACK)
-                    if (decoded != null) {
-                        val mappedSrc = mapSourceRectToDecodedBitmap(segment, decoded.width, decoded.height)
-                        val exact = segment.isExact1To1 &&
-                            mappedSrc.width == segment.destRect.width &&
-                            mappedSrc.height == segment.destRect.height
-                        val drawPaint = Paint().apply {
-                            isAntiAlias = !exact
-                            isFilterBitmap = !exact
-                            isDither = false
-                        }
-                        val src = Rect(mappedSrc.left, mappedSrc.top, mappedSrc.right, mappedSrc.bottom)
-                        val dst = Rect(segment.destRect.left, segment.destRect.top, segment.destRect.right, segment.destRect.bottom)
-                        softwareCanvas.drawBitmap(decoded, src, dst, drawPaint)
-                        decoded.recycle()
-                    }
+                    drawBitmapOntoSoftwareCanvas(softwareCanvas!!, decoded, segment)
+                    decoded?.recycle()
                     softwareCanvasBitmap!!.getPixels(argbPixels!!, 0, width, 0, 0, width, height)
                     val (yPlane, uPlane, vPlane) = SlideshowPlanCalculator.argbToI420(argbPixels, width, height)
-                    for (f in 0 until segmentFrames) {
+                    for (f in 0 until remainingSegmentFrames) {
                         currentCoroutineContext().ensureActive()
                         if (control.isCancelled) return null
 
@@ -986,7 +1244,9 @@ class AndroidSlideshowComposer {
                 lastVideoPtsUs = lastVideoPtsUs,
                 muxedAudioSamples = audioSamplesWritten,
                 lastAudioPtsUs = lastAudioPtsUs,
-                maxTilesPerPhoto = maxTilesPerPhoto
+                maxTilesPerPhoto = maxTilesPerPhoto,
+                renderedMotionSegments = renderedMotionSegments,
+                renderedMotionFrames = renderedMotionFrames
             )
         } catch (e: Exception) {
             diag.kv(
@@ -1413,13 +1673,14 @@ class AndroidSlideshowComposer {
             orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
             orientation == ExifInterface.ORIENTATION_TRANSVERSE
 
-        val reqOrientedW = if (segment.isExact1To1) {
+        val preserveFullDecode = segment.isExact1To1 || segment.isScaledUp
+        val reqOrientedW = if (preserveFullDecode) {
             segment.sourceWidth
         } else {
             val cropRatioW = segment.sourceWidth.toDouble() / segment.srcRect.width.coerceAtLeast(1).toDouble()
             ceil(segment.destRect.width * cropRatioW).toInt().coerceAtMost(segment.sourceWidth)
         }
-        val reqOrientedH = if (segment.isExact1To1) {
+        val reqOrientedH = if (preserveFullDecode) {
             segment.sourceHeight
         } else {
             val cropRatioH = segment.sourceHeight.toDouble() / segment.srcRect.height.coerceAtLeast(1).toDouble()
@@ -1434,7 +1695,7 @@ class AndroidSlideshowComposer {
                 srcH = bounds.outHeight,
                 reqW = effectiveReqW,
                 reqH = effectiveReqH,
-                forceOriginal1To1 = segment.isExact1To1
+                forceOriginal1To1 = preserveFullDecode
             )
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inScaled = false
@@ -1456,6 +1717,261 @@ class AndroidSlideshowComposer {
         val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false)
         if (rotated !== raw) raw.recycle()
         return rotated
+    }
+
+    private fun drawBitmapOntoSoftwareCanvas(
+        canvas: Canvas,
+        decoded: Bitmap?,
+        segment: SlideshowSegmentPlan
+    ) {
+        canvas.drawColor(Color.BLACK)
+        if (decoded == null) return
+        val mappedSrc = mapSourceRectToDecodedBitmap(segment, decoded.width, decoded.height)
+        val exact = segment.isExact1To1 &&
+            mappedSrc.width == segment.destRect.width &&
+            mappedSrc.height == segment.destRect.height
+        val dst = Rect(segment.destRect.left, segment.destRect.top, segment.destRect.right, segment.destRect.bottom)
+        if (segment.isScaledUp && !exact && mappedSrc.width > 0 && mappedSrc.height > 0) {
+            val srcPixels = IntArray(mappedSrc.width * mappedSrc.height)
+            decoded.getPixels(srcPixels, 0, mappedSrc.width, mappedSrc.left, mappedSrc.top, mappedSrc.width, mappedSrc.height)
+            val upscaled = SlideshowPlanCalculator.resampleArgbBicubic(
+                src = srcPixels,
+                srcW = mappedSrc.width,
+                srcH = mappedSrc.height,
+                dstW = segment.destRect.width,
+                dstH = segment.destRect.height
+            )
+            val outBmp = Bitmap.createBitmap(upscaled, segment.destRect.width, segment.destRect.height, Bitmap.Config.ARGB_8888)
+            try {
+                canvas.drawBitmap(outBmp, null, dst, Paint().apply { isFilterBitmap = false; isDither = false })
+            } finally {
+                outBmp.recycle()
+            }
+            return
+        }
+        val drawPaint = Paint().apply {
+            isAntiAlias = !exact
+            isFilterBitmap = !exact
+            isDither = false
+        }
+        val src = Rect(mappedSrc.left, mappedSrc.top, mappedSrc.right, mappedSrc.bottom)
+        canvas.drawBitmap(decoded, src, dst, drawPaint)
+    }
+
+    private fun inspectVideoTrack(videoFile: File): VideoTrackInfo? {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(videoFile.absolutePath)
+            val trackIdx = findTrackByPrefix(extractor, "video/")
+            if (trackIdx < 0) return null
+            val fmt = extractor.getTrackFormat(trackIdx)
+            val rawW = runCatching { fmt.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(0)
+            val rawH = runCatching { fmt.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(0)
+            var rot = runCatching { fmt.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
+            var durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+
+            if (rot == 0 || durUs <= 0L) {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(videoFile.absolutePath)
+                    if (rot == 0) {
+                        rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    }
+                    if (durUs <= 0L) {
+                        durUs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { mmr.release() }
+                }
+            }
+            if (rawW <= 0 || rawH <= 0) return null
+            val swap = (rot == 90 || rot == 270)
+            return VideoTrackInfo(
+                displayWidth = if (swap) rawH else rawW,
+                displayHeight = if (swap) rawW else rawH,
+                durationUs = durUs.coerceAtLeast(0L),
+                rotationDegrees = rot
+            )
+        } catch (_: Exception) {
+            return null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * Decodes a Live Photo MP4 clip via hardware MediaCodec onto an external OES SurfaceTexture
+     * and renders real frames in order into [eglRenderer], looping smoothly if the slide duration
+     * exceeds the clip duration and trimming cleanly if the clip is longer than the slide duration.
+     *
+     * Returns the exact number of video frames emitted for this segment (0 if decoder init fails,
+     * allowing caller to fall back cleanly).
+     */
+    private suspend fun renderLivePhotoVideoSegmentSurface(
+        videoFile: File,
+        segment: SlideshowSegmentPlan,
+        segmentFrames: Int,
+        fps: Int,
+        startEmittedFrames: Long,
+        totalFrames: Long,
+        eglRenderer: EglSurfaceRenderer,
+        control: DownloadControlHandle,
+        drainEncoder: () -> Unit,
+        onProgress: (Int) -> Unit
+    ): Int {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var surfaceTexture: SurfaceTexture? = null
+        var decoderSurface: Surface? = null
+        var oesTexId = 0
+        var handlerThread: HandlerThread? = null
+
+        try {
+            extractor.setDataSource(videoFile.absolutePath)
+            val videoTrackIdx = findTrackByPrefix(extractor, "video/")
+            if (videoTrackIdx < 0) return 0
+            extractor.selectTrack(videoTrackIdx)
+            val trackFmt = extractor.getTrackFormat(videoTrackIdx)
+            val mime = trackFmt.getString(MediaFormat.KEY_MIME) ?: return 0
+
+            handlerThread = HandlerThread("YuaDL-LivePhotoDec").apply { start() }
+            val callbackHandler = Handler(handlerThread.looper)
+
+            eglRenderer.makeCurrent()
+            oesTexId = eglRenderer.createExternalOesTexture()
+            surfaceTexture = SurfaceTexture(oesTexId)
+            val frameLock = Object()
+            var frameAvailable = false
+            surfaceTexture.setOnFrameAvailableListener({
+                synchronized(frameLock) {
+                    frameAvailable = true
+                    frameLock.notifyAll()
+                }
+            }, callbackHandler)
+            decoderSurface = Surface(surfaceTexture)
+
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(trackFmt, decoderSurface, null, 0)
+            decoder.start()
+
+            val decInfo = MediaCodec.BufferInfo()
+            val texMatrix = FloatArray(16)
+            var inputEos = false
+            var outputEos = false
+            var lastDecodedPtsUs = -1L
+            var hasRenderedAtLeastOneFrame = false
+            var loopBaseUs = 0L
+            var emittedInSeg = 0
+
+            fun decodeNextFrameToTexture(): Boolean {
+                var spin = 0
+                while (!outputEos && spin < 200) {
+                    spin++
+                    if (!inputEos) {
+                        val inIdx = decoder.dequeueInputBuffer(5_000L)
+                        if (inIdx >= 0) {
+                            val buf = decoder.getInputBuffer(inIdx)!!
+                            val sampleSize = extractor.readSampleData(buf, 0)
+                            if (sampleSize < 0) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputEos = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                    val outIdx = decoder.dequeueOutputBuffer(decInfo, 10_000L)
+                    if (outIdx >= 0) {
+                        val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val doRender = decInfo.size > 0
+                        if (doRender) {
+                            synchronized(frameLock) { frameAvailable = false }
+                        }
+                        decoder.releaseOutputBuffer(outIdx, doRender)
+                        if (doRender) {
+                            synchronized(frameLock) {
+                                val deadline = System.nanoTime() + 500_000_000L
+                                while (!frameAvailable) {
+                                    val waitMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                                    if (System.nanoTime() >= deadline) break
+                                    frameLock.wait(waitMs)
+                                }
+                            }
+                            eglRenderer.makeCurrent()
+                            surfaceTexture.updateTexImage()
+                            surfaceTexture.getTransformMatrix(texMatrix)
+                            lastDecodedPtsUs = decInfo.presentationTimeUs.coerceAtLeast(0L)
+                            hasRenderedAtLeastOneFrame = true
+                            if (isEos) outputEos = true
+                            return true
+                        }
+                        if (isEos) {
+                            outputEos = true
+                            return false
+                        }
+                    }
+                }
+                return false
+            }
+
+            // Prime first frame
+            decodeNextFrameToTexture()
+            if (!hasRenderedAtLeastOneFrame) return 0
+
+            for (f in 0 until segmentFrames) {
+                currentCoroutineContext().ensureActive()
+                if (control.isCancelled) return emittedInSeg
+
+                val relTargetUs = (f.toLong() * 1_000_000L) / fps.toLong()
+                var targetClipUs = (relTargetUs - loopBaseUs).coerceAtLeast(0L)
+
+                while (lastDecodedPtsUs < targetClipUs) {
+                    if (outputEos) {
+                        // Loop live photo clip smoothly from timestamp 0
+                        loopBaseUs = relTargetUs
+                        targetClipUs = 0L
+                        extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        decoder.flush()
+                        inputEos = false
+                        outputEos = false
+                        lastDecodedPtsUs = -1L
+                        if (!decodeNextFrameToTexture()) break
+                    } else {
+                        if (!decodeNextFrameToTexture()) {
+                            if (outputEos) continue else break
+                        }
+                    }
+                }
+
+                drainEncoder()
+                val ptsUs = SlideshowPlanCalculator.framePtsUs(startEmittedFrames + emittedInSeg.toLong(), fps)
+                eglRenderer.makeCurrent()
+                eglRenderer.renderExternalOesFrame(
+                    oesTextureId = oesTexId,
+                    texMatrix = texMatrix,
+                    srcWidth = segment.sourceWidth,
+                    srcHeight = segment.sourceHeight,
+                    srcRect = segment.srcRect,
+                    destRect = segment.destRect,
+                    ptsUs = ptsUs
+                )
+                emittedInSeg++
+                drainEncoder()
+                onProgress((((startEmittedFrames + emittedInSeg.toLong()) * 88L) / totalFrames).toInt().coerceIn(1, 88))
+            }
+            return emittedInSeg
+        } catch (_: Exception) {
+            return 0
+        } finally {
+            runCatching { decoder?.stop(); decoder?.release() }
+            runCatching { decoderSurface?.release() }
+            runCatching { surfaceTexture?.release() }
+            if (oesTexId != 0) runCatching { eglRenderer.deleteTexture(oesTexId) }
+            runCatching { extractor.release() }
+            runCatching { handlerThread?.quitSafely() }
+        }
     }
 
     private fun probeAudioDurationMs(file: File): Long? {
