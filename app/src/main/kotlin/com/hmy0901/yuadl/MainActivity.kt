@@ -500,6 +500,8 @@ private fun YuaMainApp(
                         onDownloadPhotos = viewModel::downloadPhotos,
                         onDownloadAudio = viewModel::downloadAudio,
                         onComposeSlideshow = viewModel::composeLocalSlideshow,
+                        onBuildSlideshowPreviewPlan = viewModel::buildSlideshowPreviewPlan,
+                        onProbeSlideshowEncoder = viewModel::probeSlideshowEncoderConfigureStart,
                         onConfirmDuplicateDownload = {
                             homeState.duplicatePrompt?.let { dup ->
                                 viewModel.downloadItem(dup.item, dup.format, allowDuplicate = true)

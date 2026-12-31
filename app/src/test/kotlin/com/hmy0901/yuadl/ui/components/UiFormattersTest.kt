@@ -14,6 +14,10 @@ class UiFormattersTest {
         assertEquals("未知", UiFormatters.formatBitrate(0L, "未知"))
         assertEquals("1.50 GB", UiFormatters.formatFileSize(1_610_612_736L, "未知"))
         assertEquals("01:25", UiFormatters.formatDuration(85_430L, "未知"))
+        assertEquals("00:57", UiFormatters.formatDuration(56_999L, "未知"))
+        assertEquals("00:57", UiFormatters.formatDuration(57_000L, "未知"))
+        assertEquals("00:56", UiFormatters.formatDuration(56_499L, "未知"))
+        assertEquals("00:57 (57.00s)", UiFormatters.formatDurationPrecise(57_000L, "未知"))
         assertEquals("60 fps", UiFormatters.formatFps(60.0, "未知"))
         assertEquals("23.98 fps", UiFormatters.formatFps(23.976, "未知"))
     }

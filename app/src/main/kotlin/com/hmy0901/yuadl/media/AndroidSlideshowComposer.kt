@@ -14,15 +14,24 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.os.Build
 import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.core.downloader.DownloadControlHandle
+import com.hmy0901.yuadl.core.media.CanvasBlockInfo
 import com.hmy0901.yuadl.core.media.EncoderConstraint
+import com.hmy0901.yuadl.core.media.GlSurfaceLimits
 import com.hmy0901.yuadl.core.media.PhotoDimension
+import com.hmy0901.yuadl.core.media.SizeAndRateSupportChecker
+import com.hmy0901.yuadl.core.media.SizeSupportCheckResult
+import com.hmy0901.yuadl.core.media.SizeUnsupportedReason
 import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.core.media.SlideshowPlanCalculator
+import com.hmy0901.yuadl.core.media.SlideshowSegmentPlan
+import com.hmy0901.yuadl.core.media.SourceRect
 import com.hmy0901.yuadl.core.model.DiagnosticsSanitizer
+import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
 import kotlinx.coroutines.Dispatchers
@@ -33,12 +42,17 @@ import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.nio.ByteBuffer
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.ceil
 import kotlin.math.max
-import kotlin.math.roundToLong
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class DeviceEncoderCapabilities(
     val hevcBest: EncoderConstraint?,
     val avcBest: EncoderConstraint?,
+    val glLimits: GlSurfaceLimits = GlSurfaceLimits(),
     val allScannedEncoders: List<String> = emptyList()
 ) {
     val supportsHevc: Boolean get() = hevcBest != null
@@ -48,7 +62,25 @@ data class DeviceEncoderCapabilities(
         SlideshowVideoCodecPreference.HEVC -> hevcBest ?: avcBest
         SlideshowVideoCodecPreference.H264 -> avcBest ?: hevcBest
     }
+
+    fun pickAlternateFor(pref: SlideshowVideoCodecPreference): EncoderConstraint? = when (pref) {
+        SlideshowVideoCodecPreference.HEVC -> avcBest
+        SlideshowVideoCodecPreference.H264 -> hevcBest
+    }
 }
+
+data class RealEncoderProbeResult(
+    val supported: Boolean,
+    val codecName: String,
+    val mimeType: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val bitrateBps: Int,
+    val usedMinimalFormat: Boolean = false,
+    val stage: String = "OK",
+    val detail: String = ""
+)
 
 sealed class SlideshowComposeResult {
     data class Success(
@@ -58,6 +90,11 @@ sealed class SlideshowComposeResult {
         val audioTranscoded: Boolean,
         val encoderName: String,
         val usedSurfacePath: Boolean,
+        val emittedVideoFrames: Long,
+        val muxedVideoSamples: Long,
+        val lastVideoPtsUs: Long,
+        val lastAudioPtsUs: Long,
+        val maxTilesPerPhoto: Int,
         val diagnosticReport: String
     ) : SlideshowComposeResult()
 
@@ -66,6 +103,14 @@ sealed class SlideshowComposeResult {
     data class EncoderUnsupported(
         val reason: String,
         val stage: String,
+        val diagnosticReport: String
+    ) : SlideshowComposeResult()
+
+    data class CanvasUnsupported(
+        val reason: String,
+        val stage: String,
+        val blockInfo: CanvasBlockInfo,
+        val plan: SlideshowPlan,
         val diagnosticReport: String
     ) : SlideshowComposeResult()
 
@@ -81,17 +126,21 @@ sealed class SlideshowComposeResult {
  * Lightweight native Android slideshow composer built exclusively on Android framework
  * MediaCodec + EGL14/GLES2 Surface + MediaMuxer + MediaExtractor + BitmapFactory (zero FFmpeg APK bloat).
  *
- * Key beta.6 upgrades:
- * - Queries real MediaCodecInfo.VideoCapabilities (HEVC & H.264, skips `.secure` encoders)
- * - Primary path uses COLOR_FormatSurface + EGL14/GLES2 + EGLExt.eglPresentationTimeANDROID
- *   to eliminate vendor YUV420 NV12/UBWC stride bugs and accelerate 4K/2K encoding
- * - Single-pass muxing (Video + lossless AAC copy or MediaCodec AAC transcode) with dynamic buffer sizing
- * - Enforces strictly monotonic PTS, KEY_MAX_B_FRAMES=0, explicit SDR BT.709 tags, and sanitized Muxer flags
- * - Captures privacy-sanitized stage-by-stage diagnostic reports without requiring Root/ADB
+ * Beta.7 upgrades:
+ * - Preserves original photo 1:1 pixels on extended black canvas (no forced 4K cap or 3240 long-edge cap),
+ *   rendering directly via tiled GL_TEXTURE_2D (GL_NEAREST + highp UV) without full-canvas Bitmap allocation.
+ * - Dynamically queries VideoCapabilities (alignment, isSizeSupported, areSizeAndRateSupported, bitrateRange)
+ *   + real EGL/GL limits (GL_MAX_TEXTURE_SIZE, GL_MAX_VIEWPORT_DIMS) + real MediaCodec configure/start probe.
+ * - Never silently downscales unsupported 1:1 canvases and never bypasses hardware limits with software encoders;
+ *   returns structured CanvasUnsupported with capability-verified candidates, scale ratio & pixel retention.
+ * - Frame-exact segment scheduling + rational PTS ((frameIndex * 1_000_000L) / fps) + exact audio sync.
  */
 class AndroidSlideshowComposer {
 
+    private val realProbeCache = ConcurrentHashMap<String, RealEncoderProbeResult>()
+
     fun queryDeviceCapabilities(): DeviceEncoderCapabilities {
+        val glLimits = EglSurfaceRenderer.probeDeviceGlLimits()
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         val hevcCandidates = mutableListOf<EncoderConstraint>()
         val avcCandidates = mutableListOf<EncoderConstraint>()
@@ -100,7 +149,6 @@ class AndroidSlideshowComposer {
         for (info in list.codecInfos) {
             if (!info.isEncoder) continue
             val nameLower = info.name.lowercase()
-            // Never pick secure/DRM encoders for local file export
             if (nameLower.contains(".secure") || nameLower.contains("drm")) continue
 
             for (type in info.supportedTypes) {
@@ -114,10 +162,11 @@ class AndroidSlideshowComposer {
                 val supportsYuv = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
                 if (!supportsSurface && !supportsYuv) continue
 
+                val isHw = info.isHardwareAccelerated && !info.isSoftwareOnly
                 val constraint = EncoderConstraint(
                     codecName = info.name,
                     mimeType = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC,
-                    isHardwareAccelerated = info.isHardwareAccelerated && !info.isSoftwareOnly,
+                    isHardwareAccelerated = isHw,
                     supportsSurfaceInput = supportsSurface,
                     supportsYuv420Flexible = supportsYuv,
                     minWidth = vc.supportedWidths.lower,
@@ -128,83 +177,259 @@ class AndroidSlideshowComposer {
                     heightAlignment = vc.heightAlignment.coerceAtLeast(2),
                     minBitrateBps = vc.bitrateRange.lower,
                     maxBitrateBps = vc.bitrateRange.upper,
-                    maxSupportedFps = vc.supportedFrameRates.upper.toDouble()
+                    maxSupportedFps = vc.supportedFrameRates.upper.toDouble(),
+                    glLimits = glLimits
                 )
-                summaryLines += "${info.name} [$type] hw=${constraint.isHardwareAccelerated} surface=$supportsSurface yuv=$supportsYuv " +
+                summaryLines += "${info.name} [$type] hw=$isHw surface=$supportsSurface yuv=$supportsYuv " +
                     "w=${constraint.minWidth}..${constraint.maxWidth} h=${constraint.minHeight}..${constraint.maxHeight} " +
-                    "align=${constraint.widthAlignment}x${constraint.heightAlignment} br=${constraint.minBitrateBps}..${constraint.maxBitrateBps}"
+                    "align=${constraint.widthAlignment}x${constraint.heightAlignment} " +
+                    "fps=${vc.supportedFrameRates.lower}..${vc.supportedFrameRates.upper} " +
+                    "br=${constraint.minBitrateBps}..${constraint.maxBitrateBps}"
 
                 if (isHevc) hevcCandidates += constraint else avcCandidates += constraint
             }
         }
 
-        val comparator = compareByDescending<EncoderConstraint> { it.isHardwareAccelerated }
-            .thenByDescending { it.supportsSurfaceInput }
-            .thenByDescending { it.maxWidth.toLong() * it.maxHeight.toLong() }
-            .thenByDescending { it.maxBitrateBps }
-
-        return DeviceEncoderCapabilities(
-            hevcBest = hevcCandidates.sortedWith(comparator).firstOrNull(),
-            avcBest = avcCandidates.sortedWith(comparator).firstOrNull(),
-            allScannedEncoders = summaryLines
-        )
-    }
-
-    fun findCompatibleEncoder(
-        pref: SlideshowVideoCodecPreference,
-        width: Int,
-        height: Int,
-        fps: Int
-    ): EncoderConstraint? {
-        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        val desiredMime = if (pref == SlideshowVideoCodecPreference.HEVC) {
-            MediaFormat.MIMETYPE_VIDEO_HEVC
-        } else {
-            MediaFormat.MIMETYPE_VIDEO_AVC
-        }
-
-        fun scanForMime(targetMime: String): EncoderConstraint? {
-            val matches = mutableListOf<EncoderConstraint>()
-            for (info in list.codecInfos) {
-                if (!info.isEncoder) continue
-                val nameLower = info.name.lowercase()
-                if (nameLower.contains(".secure") || nameLower.contains("drm")) continue
-                if (info.supportedTypes.none { it.equals(targetMime, ignoreCase = true) }) continue
-                val caps = runCatching { info.getCapabilitiesForType(targetMime) }.getOrNull() ?: continue
-                val vc = caps.videoCapabilities ?: continue
-                val supportsSurface = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                val supportsYuv = caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                if (!supportsSurface && !supportsYuv) continue
-                val sizeRateOk = runCatching { vc.areSizeAndRateSupported(width, height, fps.toDouble()) }.getOrDefault(false) ||
-                    runCatching { vc.isSizeSupported(width, height) }.getOrDefault(false)
-                if (!sizeRateOk) continue
-
-                val maxFpsAtSize = runCatching { vc.getSupportedFrameRatesFor(width, height).upper }.getOrDefault(vc.supportedFrameRates.upper.toDouble())
-                matches += EncoderConstraint(
-                    codecName = info.name,
-                    mimeType = targetMime,
-                    isHardwareAccelerated = info.isHardwareAccelerated && !info.isSoftwareOnly,
-                    supportsSurfaceInput = supportsSurface,
-                    supportsYuv420Flexible = supportsYuv,
-                    minWidth = vc.supportedWidths.lower,
-                    maxWidth = vc.supportedWidths.upper,
-                    minHeight = vc.supportedHeights.lower,
-                    maxHeight = vc.supportedHeights.upper,
-                    widthAlignment = vc.widthAlignment.coerceAtLeast(2),
-                    heightAlignment = vc.heightAlignment.coerceAtLeast(2),
-                    minBitrateBps = vc.bitrateRange.lower,
-                    maxBitrateBps = vc.bitrateRange.upper,
-                    maxSupportedFps = maxFpsAtSize
-                )
-            }
-            return matches.sortedWith(
-                compareByDescending<EncoderConstraint> { it.isHardwareAccelerated }
-                    .thenByDescending { it.supportsSurfaceInput }
+        // Prefer hardware encoders; NEVER bypass hardware limits by substituting high-power software encoders
+        // when a hardware encoder exists for that codec.
+        fun pickBest(candidates: List<EncoderConstraint>): EncoderConstraint? {
+            val hwOnly = candidates.filter { it.isHardwareAccelerated }
+            val pool = if (hwOnly.isNotEmpty()) hwOnly else candidates
+            return pool.sortedWith(
+                compareByDescending<EncoderConstraint> { it.supportsSurfaceInput }
+                    .thenByDescending { it.maxWidth.toLong() * it.maxHeight.toLong() }
                     .thenByDescending { it.maxBitrateBps }
             ).firstOrNull()
         }
 
-        return scanForMime(desiredMime)
+        return DeviceEncoderCapabilities(
+            hevcBest = pickBest(hevcCandidates),
+            avcBest = pickBest(avcCandidates),
+            glLimits = glLimits,
+            allScannedEncoders = summaryLines
+        )
+    }
+
+    /**
+     * Builds a real MediaCodecInfo.VideoCapabilities + EGL/GL limit checker for [constraint].
+     * Uses real `areSizeAndRateSupported`, `isSizeSupported`, `supportedWidths`/`supportedHeights`,
+     * alignment, and `GL_MAX_VIEWPORT_DIMS` (never hardcodes a 4K ceiling!).
+     */
+    fun createCapabilitiesChecker(constraint: EncoderConstraint): SizeAndRateSupportChecker {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        val info = list.codecInfos.firstOrNull { it.isEncoder && it.name == constraint.codecName }
+        val vc = info?.let { runCatching { it.getCapabilitiesForType(constraint.mimeType)?.videoCapabilities }.getOrNull() }
+        val gl = constraint.glLimits
+
+        return SizeAndRateSupportChecker { width, height, fps ->
+            if (width <= 0 || height <= 0) {
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.DIMENSION_OVERFLOW,
+                    detail = "Invalid canvas ${width}x${height}"
+                )
+            }
+            if (gl != null && gl.probed && (width > gl.maxViewportWidth || height > gl.maxViewportHeight)) {
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.EXCEEDS_GL_VIEWPORT_LIMIT,
+                    detail = "${width}x${height} exceeds GL_MAX_VIEWPORT_DIMS ${gl.maxViewportWidth}x${gl.maxViewportHeight}"
+                )
+            }
+            if (vc == null) {
+                return@SizeAndRateSupportChecker SlideshowPlanCalculator.defaultConstraintChecker(constraint)
+                    .check(width, height, fps)
+            }
+            val wAlign = vc.widthAlignment.coerceAtLeast(2)
+            val hAlign = vc.heightAlignment.coerceAtLeast(2)
+            if (width % wAlign != 0 || height % hAlign != 0) {
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.ALIGNMENT_MISMATCH,
+                    detail = "${width}x${height} violates ${constraint.codecName} alignment ${wAlign}x${hAlign}"
+                )
+            }
+            if (width !in vc.supportedWidths) {
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.EXCEEDS_WIDTH_RANGE,
+                    detail = "Width $width outside ${constraint.codecName} range ${vc.supportedWidths.lower}..${vc.supportedWidths.upper}"
+                )
+            }
+            if (height !in vc.supportedHeights) {
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.EXCEEDS_HEIGHT_RANGE,
+                    detail = "Height $height outside ${constraint.codecName} range ${vc.supportedHeights.lower}..${vc.supportedHeights.upper}"
+                )
+            }
+            val sizeOk = runCatching { vc.isSizeSupported(width, height) }.getOrDefault(false)
+            if (!sizeOk) {
+                val hForW = runCatching { vc.getSupportedHeightsFor(width) }.getOrNull()
+                val hint = hForW?.let { " (supportedHeightsFor($width)=${it.lower}..${it.upper})" }.orEmpty()
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.EXCEEDS_SIZE_OR_RATE_LIMIT,
+                    detail = "${constraint.codecName} isSizeSupported(${width}x${height})=false$hint"
+                )
+            }
+            val rateOk = runCatching { vc.areSizeAndRateSupported(width, height, fps.toDouble()) }.getOrDefault(false)
+            val maxFpsAtSize = runCatching { vc.getSupportedFrameRatesFor(width, height).upper }.getOrNull()
+            if (!rateOk) {
+                return@SizeAndRateSupportChecker SizeSupportCheckResult(
+                    supported = false,
+                    reason = SizeUnsupportedReason.EXCEEDS_SIZE_OR_RATE_LIMIT,
+                    detail = "${constraint.codecName} areSizeAndRateSupported(${width}x${height}@${fps}fps)=false" +
+                        (maxFpsAtSize?.let { " (maxFps=${String.format(Locale.US, "%.1f", it)})" }.orEmpty()),
+                    maxFpsAtSize = maxFpsAtSize
+                )
+            }
+            SizeSupportCheckResult(supported = true, maxFpsAtSize = maxFpsAtSize)
+        }
+    }
+
+    /**
+     * Validates real hardware encoder acceptance via MediaCodec.configure + createInputSurface + start,
+     * catching vendor firmware/driver rejections that VideoCapabilities alone may not declare.
+     * Cached per (codecName, mimeType, width, height, fps) to keep UI sheet previews responsive.
+     */
+    suspend fun probeRealEncoderConfigureStart(
+        constraint: EncoderConstraint,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int
+    ): RealEncoderProbeResult = withContext(Dispatchers.IO) {
+        val cacheKey = "${constraint.codecName}|${constraint.mimeType}|${width}x${height}|$fps"
+        realProbeCache[cacheKey]?.let { return@withContext it }
+
+        val result = runRealConfigureStartCheck(constraint, width, height, fps, bitrateBps)
+        realProbeCache[cacheKey] = result
+        result
+    }
+
+    private fun runRealConfigureStartCheck(
+        constraint: EncoderConstraint,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int
+    ): RealEncoderProbeResult {
+        val gl = constraint.glLimits
+        if (gl != null && gl.probed && (width > gl.maxViewportWidth || height > gl.maxViewportHeight)) {
+            return RealEncoderProbeResult(
+                supported = false,
+                codecName = constraint.codecName,
+                mimeType = constraint.mimeType,
+                width = width,
+                height = height,
+                fps = fps,
+                bitrateBps = bitrateBps,
+                stage = "GL_LIMIT_CHECK",
+                detail = "Canvas ${width}x${height} exceeds GL_MAX_VIEWPORT_DIMS ${gl.maxViewportWidth}x${gl.maxViewportHeight}"
+            )
+        }
+
+        val useSurface = constraint.supportsSurfaceInput
+        val colorFormat = if (useSurface) {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        } else {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        }
+        val clampedBr = bitrateBps.coerceIn(constraint.minBitrateBps, constraint.maxBitrateBps)
+        var codec: MediaCodec? = null
+        var surface: android.view.Surface? = null
+        var stage = "ENCODER_CREATE"
+        var usedMinimal = false
+
+        try {
+            codec = MediaCodec.createByCodecName(constraint.codecName)
+            stage = "ENCODER_CONFIGURE"
+            val fullFmt = buildVideoMediaFormat(constraint.mimeType, width, height, colorFormat, clampedBr, fps, minimal = false)
+            try {
+                codec.configure(fullFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Exception) {
+                usedMinimal = true
+                val minFmt = buildVideoMediaFormat(constraint.mimeType, width, height, colorFormat, clampedBr, fps, minimal = true)
+                codec.configure(minFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            if (useSurface) {
+                stage = "CREATE_INPUT_SURFACE"
+                surface = codec.createInputSurface()
+            }
+            stage = "ENCODER_START"
+            codec.start()
+            return RealEncoderProbeResult(
+                supported = true,
+                codecName = constraint.codecName,
+                mimeType = constraint.mimeType,
+                width = width,
+                height = height,
+                fps = fps,
+                bitrateBps = clampedBr,
+                usedMinimalFormat = usedMinimal,
+                stage = "OK",
+                detail = "configure+start succeeded (surface=$useSurface, minimal=$usedMinimal)"
+            )
+        } catch (e: Exception) {
+            return RealEncoderProbeResult(
+                supported = false,
+                codecName = constraint.codecName,
+                mimeType = constraint.mimeType,
+                width = width,
+                height = height,
+                fps = fps,
+                bitrateBps = clampedBr,
+                usedMinimalFormat = usedMinimal,
+                stage = stage,
+                detail = "${e::class.simpleName}: ${e.message ?: "rejected"}"
+            )
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { surface?.release() }
+        }
+    }
+
+    /**
+     * Builds a preview plan using the device's real VideoCapabilities + GL limits (no silent downgrade).
+     */
+    fun buildPreviewPlan(
+        photoDimensions: List<PhotoDimension>,
+        options: SlideshowComposeOptions,
+        audioDurationMs: Long?,
+        deviceCaps: DeviceEncoderCapabilities?,
+        rejectedRealProbeSize: Triple<Int, Int, String>? = null
+    ): SlideshowPlan {
+        val activeConstraint = deviceCaps?.pickFor(options.videoCodec)
+        val altConstraint = deviceCaps?.pickAlternateFor(options.videoCodec)
+        val baseChecker = activeConstraint?.let { createCapabilitiesChecker(it) }
+            ?: SlideshowPlanCalculator.defaultConstraintChecker(null)
+        val effectiveChecker = if (rejectedRealProbeSize != null) {
+            SizeAndRateSupportChecker { w, h, f ->
+                if (w == rejectedRealProbeSize.first && h == rejectedRealProbeSize.second) {
+                    SizeSupportCheckResult(
+                        supported = false,
+                        reason = SizeUnsupportedReason.CODEC_CONFIGURE_REJECTED,
+                        detail = rejectedRealProbeSize.third
+                    )
+                } else {
+                    baseChecker.check(w, h, f)
+                }
+            }
+        } else {
+            baseChecker
+        }
+        val altChecker = altConstraint?.let { createCapabilitiesChecker(it) }
+        return SlideshowPlanCalculator.buildPlan(
+            photoDimensions = photoDimensions,
+            options = options,
+            audioDurationMs = audioDurationMs,
+            encoderConstraint = activeConstraint,
+            supportChecker = effectiveChecker,
+            alternateCodecConstraint = altConstraint,
+            alternateCodecChecker = altChecker
+        )
     }
 
     suspend fun compose(
@@ -233,58 +458,139 @@ class AndroidSlideshowComposer {
                 )
             }
 
-            // Stage 1: Inspect input photos (bounds + EXIF, zero pixel memory)
+            // Stage 1: Inspect real decoded dimensions & EXIF orientation of EVERY photo (zero pixel memory)
             currentStage = "ASSET_INSPECT"
-            val exifRotatedCount = intArrayOf(0)
+            val exifHistogram = linkedMapOf<Int, Int>()
             val photoDims = photoFiles.mapIndexed { idx, file ->
                 if (!file.exists() || file.length() < 12L) {
                     throw IllegalStateException("Photo #${idx + 1} missing or empty (${file.name})")
                 }
-                val (dim, orient) = readDisplayDimensionsWithExif(file)
-                if (orient != ExifInterface.ORIENTATION_NORMAL && orient != ExifInterface.ORIENTATION_UNDEFINED) {
-                    exifRotatedCount[0]++
-                }
+                val dim = readDisplayDimensionsWithExif(file)
+                exifHistogram[dim.exifOrientation] = (exifHistogram[dim.exifOrientation] ?: 0) + 1
                 dim
             }
             val minW = photoDims.minOf { it.width }
             val maxW = photoDims.maxOf { it.width }
             val minH = photoDims.minOf { it.height }
             val maxH = photoDims.maxOf { it.height }
-            diag.kv("inputPhotoDims", "w=$minW..$maxW, h=$minH..$maxH, exifOriented=${exifRotatedCount[0]}")
+            val oddCount = photoDims.count { (it.width and 1) != 0 || (it.height and 1) != 0 }
+            val uniqueDims = photoDims.map { "${it.width}x${it.height}" }.distinct()
+            diag.kv("inputPhotoDims", "count=${photoDims.size} w=$minW..$maxW h=$minH..$maxH oddDimCount=$oddCount uniqueSizes=${uniqueDims.size}")
+            diag.kv("inputPhotoSizesSample", uniqueDims.take(12).joinToString(", "))
+            diag.kv("inputExifOrientations", exifHistogram.entries.joinToString(", ") { "orient${it.key}=${it.value}" })
 
-            // Stage 2: Query real MediaCodec capabilities
+            // Stage 2: Query real MediaCodec VideoCapabilities & EGL/GL limits
             currentStage = "CAPABILITY_QUERY"
             val deviceCaps = queryDeviceCapabilities()
+            val gl = deviceCaps.glLimits
+            diag.kv(
+                "glLimits",
+                "probed=${gl.probed} maxTex=${gl.maxTextureSize} maxViewport=${gl.maxViewportWidth}x${gl.maxViewportHeight} " +
+                    "maxRb=${gl.maxRenderbufferSize} renderer=${gl.glRenderer} version=${gl.glVersion}"
+            )
             diag.kv("availableEncoders", deviceCaps.allScannedEncoders.joinToString(" | ").ifBlank { "NONE" })
 
-            val initialConstraint = deviceCaps.pickFor(options.videoCodec)
-            if (initialConstraint == null) {
+            val selectedEncoder = deviceCaps.pickFor(options.videoCodec)
+            if (selectedEncoder == null) {
                 return@withContext SlideshowComposeResult.EncoderUnsupported(
                     reason = "No compatible HEVC or H.264 MediaCodec encoder found on device",
                     stage = currentStage,
                     diagnosticReport = diag.build("ENCODER_UNSUPPORTED", null)
                 )
             }
+            val altEncoder = deviceCaps.pickAlternateFor(options.videoCodec)
 
-            // Stage 3: Build plan validated against encoder constraints
+            // Stage 3: Build plan using real VideoCapabilities + GL limits (NEVER silently downscales 1:1!)
             currentStage = "PLAN_BUILD"
             val audioDurationMs = audioFile?.takeIf { it.exists() && it.length() > 64L }?.let { probeAudioDurationMs(it) }
-            diag.kv("audioFile", if (audioFile != null && audioFile.exists()) "present size=${audioFile.length()} durMs=$audioDurationMs" else "none")
+            diag.kv("audioFile", if (audioFile != null && audioFile.exists()) "present size=${audioFile.length()} probedDurMs=$audioDurationMs" else "none")
 
-            val initialPlan = SlideshowPlanCalculator.buildPlan(photoDims, options, audioDurationMs, initialConstraint)
-            // Re-verify exact (width, height, fps) support with VideoCapabilities.areSizeAndRateSupported
-            val exactEncoder = findCompatibleEncoder(initialPlan.videoCodec, initialPlan.canvasWidth, initialPlan.canvasHeight, initialPlan.fps)
-                ?: findCompatibleEncoder(SlideshowVideoCodecPreference.H264, initialPlan.canvasWidth, initialPlan.canvasHeight, initialPlan.fps)
-                ?: initialConstraint
-            val plan = SlideshowPlanCalculator.buildPlan(photoDims, options, audioDurationMs, exactEncoder)
+            val baseChecker = createCapabilitiesChecker(selectedEncoder)
+            val altChecker = altEncoder?.let { createCapabilitiesChecker(it) }
+            var plan = SlideshowPlanCalculator.buildPlan(
+                photoDimensions = photoDims,
+                options = options,
+                audioDurationMs = audioDurationMs,
+                encoderConstraint = selectedEncoder,
+                supportChecker = baseChecker,
+                alternateCodecConstraint = altEncoder,
+                alternateCodecChecker = altChecker
+            )
 
-            diag.kv("selectedEncoder", "${exactEncoder.codecName} (mime=${exactEncoder.mimeType}, hw=${exactEncoder.isHardwareAccelerated}, surface=${exactEncoder.supportsSurfaceInput}, yuv=${exactEncoder.supportsYuv420Flexible})")
-            diag.kv("plan", "canvas=${plan.canvasWidth}x${plan.canvasHeight} fps=${plan.fps} videoBitrate=${plan.videoBitrateBps} totalMs=${plan.totalDurationMs} estBytes=${plan.estimatedFileSizeBytes} includeAudio=${plan.includeAudio} loops=${plan.audioLoopCount}")
-            if (plan.adjustments.isNotEmpty()) {
-                diag.kv("planAdjustments", plan.adjustments.joinToString("; ") { "${it.code}:${it.requested}->${it.actual}" })
+            diag.kv(
+                "selectedEncoder",
+                "${selectedEncoder.codecName} (mime=${selectedEncoder.mimeType}, hw=${selectedEncoder.isHardwareAccelerated}, " +
+                    "surface=${selectedEncoder.supportsSurfaceInput}, yuv=${selectedEncoder.supportsYuv420Flexible}, " +
+                    "align=${selectedEncoder.widthAlignment}x${selectedEncoder.heightAlignment}, " +
+                    "range=${selectedEncoder.minWidth}..${selectedEncoder.maxWidth}x${selectedEncoder.minHeight}..${selectedEncoder.maxHeight})"
+            )
+
+            if (plan.isBlockedByHardware && plan.blockInfo != null) {
+                recordPlanDiagnostics(diag, plan)
+                return@withContext SlideshowComposeResult.CanvasUnsupported(
+                    reason = plan.blockInfo!!.detail,
+                    stage = currentStage,
+                    blockInfo = plan.blockInfo!!,
+                    plan = plan,
+                    diagnosticReport = diag.build("CANVAS_UNSUPPORTED", null)
+                )
             }
 
-            // Stage 4: Check disk space (estimated output + 64 MB safety buffer)
+            // Stage 4: Real MediaCodec configure + createInputSurface + start validation before full encode
+            currentStage = "ENCODER_PREFLIGHT"
+            val preflight = probeRealEncoderConfigureStart(
+                constraint = selectedEncoder,
+                width = plan.canvasWidth,
+                height = plan.canvasHeight,
+                fps = plan.fps,
+                bitrateBps = plan.videoBitrateBps
+            )
+            diag.kv("encoderPreflight", "supported=${preflight.supported} stage=${preflight.stage} detail=${preflight.detail}")
+            if (!preflight.supported) {
+                // Re-plan rejecting this exact size to surface capability-verified fallback candidates cleanly
+                val rejectingChecker = SizeAndRateSupportChecker { w, h, f ->
+                    if (w == plan.canvasWidth && h == plan.canvasHeight) {
+                        SizeSupportCheckResult(
+                            supported = false,
+                            reason = SizeUnsupportedReason.CODEC_CONFIGURE_REJECTED,
+                            detail = "Real configure/start rejected ${w}x${h}@${f}fps at ${preflight.stage}: ${preflight.detail}"
+                        )
+                    } else {
+                        baseChecker.check(w, h, f)
+                    }
+                }
+                val blockedPlan = SlideshowPlanCalculator.buildPlan(
+                    photoDimensions = photoDims,
+                    options = options.copy(allowDownscaleFallback = false, approvedFallbackCanvasWidth = null, approvedFallbackCanvasHeight = null),
+                    audioDurationMs = audioDurationMs,
+                    encoderConstraint = selectedEncoder,
+                    supportChecker = rejectingChecker,
+                    alternateCodecConstraint = altEncoder,
+                    alternateCodecChecker = altChecker
+                )
+                recordPlanDiagnostics(diag, blockedPlan)
+                val info = blockedPlan.blockInfo ?: CanvasBlockInfo(
+                    reason = SizeUnsupportedReason.CODEC_CONFIGURE_REJECTED,
+                    detail = preflight.detail,
+                    requestedCanvasWidth = plan.requestedCanvasWidth,
+                    requestedCanvasHeight = plan.requestedCanvasHeight,
+                    candidates = emptyList()
+                )
+                if (plan.effectiveFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS && !options.allowDownscaleFallback) {
+                    return@withContext SlideshowComposeResult.CanvasUnsupported(
+                        reason = info.detail,
+                        stage = "ENCODER_PREFLIGHT",
+                        blockInfo = info,
+                        plan = blockedPlan,
+                        diagnosticReport = diag.build("CANVAS_UNSUPPORTED", null)
+                    )
+                }
+                throw IllegalStateException("MediaCodec preflight rejected ${plan.canvasWidth}x${plan.canvasHeight}: ${preflight.detail}")
+            }
+
+            recordPlanDiagnostics(diag, plan)
+
+            // Stage 5: Check disk space (estimated output + 64 MB safety buffer)
             currentStage = "STORAGE_CHECK"
             val usableBytes = (outputFile.parentFile ?: outputFile).usableSpace
             val neededBytes = plan.estimatedFileSizeBytes + 64L * 1024L * 1024L
@@ -293,7 +599,7 @@ class AndroidSlideshowComposer {
                 throw IllegalStateException("Insufficient storage: need ~${neededBytes / (1024 * 1024)} MB, available ${usableBytes / (1024 * 1024)} MB")
             }
 
-            // Stage 5: Prepare audio BEFORE starting muxer (enables single-pass MP4 muxing!)
+            // Stage 6: Prepare audio BEFORE starting muxer (enables single-pass MP4 muxing!)
             currentStage = "AUDIO_PREPARE"
             var preparedAudio: PreparedAudio? = null
             if (plan.includeAudio && audioFile != null && audioFile.exists()) {
@@ -304,12 +610,12 @@ class AndroidSlideshowComposer {
 
             if (outputFile.exists()) outputFile.delete()
 
-            // Stage 6: Single-pass Video Encode + Interleaved/Sequential Mux (Surface primary, ByteBuffer fallback)
-            val useSurface = exactEncoder.supportsSurfaceInput
-            diag.kv("encodeInputPath", if (useSurface) "EGL_SURFACE (COLOR_FormatSurface)" else "BYTE_BUFFER (COLOR_FormatYUV420Flexible)")
+            // Stage 7: Single-pass Video Encode + Audio Mux (Direct Tiled EGL Surface primary, ByteBuffer fallback)
+            val useSurface = selectedEncoder.supportsSurfaceInput
+            diag.kv("encodeInputPath", if (useSurface) "DIRECT_TILED_EGL_SURFACE (COLOR_FormatSurface)" else "BYTE_BUFFER (COLOR_FormatYUV420Flexible)")
 
-            val encodeStats = encodeAndMuxSinglePass(
-                encoder = exactEncoder,
+            val stats = encodeAndMuxSinglePass(
+                encoder = selectedEncoder,
                 photoFiles = photoFiles,
                 plan = plan,
                 preparedAudio = preparedAudio,
@@ -321,20 +627,31 @@ class AndroidSlideshowComposer {
                 onProgress = onProgress
             )
 
-            if (control.isCancelled) {
+            if (control.isCancelled || stats == null) {
                 outputFile.delete()
                 return@withContext SlideshowComposeResult.Cancelled
             }
 
-            diag.kv("encodeStats", encodeStats)
+            diag.kv(
+                "encodeStats",
+                "plannedFrames=${plan.totalVideoFrames} emittedFrames=${stats.emittedVideoFrames} " +
+                    "muxedVideoSamples=${stats.muxedVideoSamples} firstVideoPtsUs=${stats.firstVideoPtsUs} " +
+                    "lastVideoPtsUs=${stats.lastVideoPtsUs} audioSamples=${stats.muxedAudioSamples} " +
+                    "lastAudioPtsUs=${stats.lastAudioPtsUs} maxTilesPerPhoto=${stats.maxTilesPerPhoto}"
+            )
             onProgress(100)
             SlideshowComposeResult.Success(
                 outputFile = outputFile,
                 plan = plan,
                 audioIncluded = preparedAudio != null,
                 audioTranscoded = preparedAudio?.transcoded == true,
-                encoderName = exactEncoder.codecName,
+                encoderName = selectedEncoder.codecName,
                 usedSurfacePath = useSurface,
+                emittedVideoFrames = stats.emittedVideoFrames,
+                muxedVideoSamples = stats.muxedVideoSamples,
+                lastVideoPtsUs = stats.lastVideoPtsUs,
+                lastAudioPtsUs = stats.lastAudioPtsUs,
+                maxTilesPerPhoto = stats.maxTilesPerPhoto,
                 diagnosticReport = diag.build("SUCCESS", null)
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -354,6 +671,59 @@ class AndroidSlideshowComposer {
         }
     }
 
+    private fun recordPlanDiagnostics(diag: DiagnosticRecorder, plan: SlideshowPlan) {
+        diag.kv("fitMode", "${plan.effectiveFitMode.name} (approvedDownscale=${plan.usedApprovedDownscaleFallback}, blocked=${plan.isBlockedByHardware})")
+        diag.kv("aspectDecision", plan.aspectDecisionNote)
+        diag.kv(
+            "canvasRequestedVsActual",
+            "requested=${plan.requestedCanvasWidth}x${plan.requestedCanvasHeight} actual=${plan.canvasWidth}x${plan.canvasHeight} " +
+                "maxSource=${plan.maxSourceWidth}x${plan.maxSourceHeight}"
+        )
+        diag.kv(
+            "renderedRange",
+            "w=${plan.minRenderedWidth}..${plan.maxRenderedWidth} h=${plan.minRenderedHeight}..${plan.maxRenderedHeight} " +
+                "all1to1=${plan.allExact1To1} anyScaledDown=${plan.anyScaledDown} anyScaledUp=${plan.anyScaledUp} anyCropped=${plan.anyCropped} " +
+                "scaleRange=${fmtPct(plan.minEffectiveScale)}..${fmtPct(plan.maxEffectiveScale)} " +
+                "pixelRetentionMin=${fmtPct(plan.minPixelRetentionRatio)} avg=${fmtPct(plan.averagePixelRetentionRatio)}"
+        )
+        val perPhotoPreview = plan.segments.take(10).joinToString("; ") { seg ->
+            "#${seg.photoIndex + 1}:${seg.sourceWidth}x${seg.sourceHeight}->${seg.destRect.width}x${seg.destRect.height}" +
+                "@(${seg.destRect.left},${seg.destRect.top})[${seg.frameCount}f,1to1=${seg.isExact1To1},ret=${fmtPct(seg.pixelRetentionRatio)}]"
+        }
+        val suffix = if (plan.segments.size > 10) " ... (+${plan.segments.size - 10} more, last=#${plan.segments.size}:${plan.segments.last().sourceWidth}x${plan.segments.last().sourceHeight}->${plan.segments.last().destRect.width}x${plan.segments.last().destRect.height}[${plan.segments.last().frameCount}f])" else ""
+        diag.kv("perPhotoRenderPlan", perPhotoPreview + suffix)
+        diag.kv(
+            "planTiming",
+            "fps=${plan.fps} totalFrames=${plan.totalVideoFrames} plannedDurationMs=${plan.totalDurationMs} " +
+                "videoBitrate=${plan.videoBitrateBps} estBytes=${plan.estimatedFileSizeBytes} " +
+                "includeAudio=${plan.includeAudio} audioLoops=${plan.audioLoopCount}"
+        )
+        if (plan.adjustments.isNotEmpty()) {
+            diag.kv("planAdjustments", plan.adjustments.joinToString("; ") { "${it.code}:${it.requested}->${it.actual}" })
+        }
+        plan.blockInfo?.let { b ->
+            diag.kv("blockReason", "${b.reason.name}: ${b.detail}")
+            if (b.candidates.isNotEmpty()) {
+                diag.kv(
+                    "fallbackCandidates",
+                    b.candidates.joinToString("; ") {
+                        "${it.canvasWidth}x${it.canvasHeight}(scaleMin=${fmtPct(it.minEffectiveScale)},retMin=${fmtPct(it.minPixelRetentionRatio)})"
+                    }
+                )
+            }
+        }
+    }
+
+    private data class EncodePassStats(
+        val emittedVideoFrames: Long,
+        val muxedVideoSamples: Long,
+        val firstVideoPtsUs: Long,
+        val lastVideoPtsUs: Long,
+        val muxedAudioSamples: Long,
+        val lastAudioPtsUs: Long,
+        val maxTilesPerPhoto: Int
+    )
+
     private data class PreparedAudio(
         val file: File,
         val trackIndex: Int,
@@ -372,7 +742,7 @@ class AndroidSlideshowComposer {
         diag: DiagnosticRecorder,
         onStage: (String) -> Unit,
         onProgress: (Int) -> Unit
-    ): String {
+    ): EncodePassStats? {
         val width = plan.canvasWidth
         val height = plan.canvasHeight
         val fps = plan.fps
@@ -382,18 +752,7 @@ class AndroidSlideshowComposer {
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
         }
 
-        val format = MediaFormat.createVideoFormat(encoder.mimeType, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-            setInteger(MediaFormat.KEY_BIT_RATE, plan.videoBitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            // Honest SDR BT.709 signaling (never fake HDR or 10-bit)
-            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            // Disable B-frames so presentation timestamps stay strictly monotonic in MediaMuxer
-            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-        }
+        val format = buildVideoMediaFormat(encoder.mimeType, width, height, colorFormat, plan.videoBitrateBps, fps, minimal = false)
         diag.kv("configuredVideoFormat", format.toString())
 
         onStage("ENCODER_CREATE")
@@ -404,15 +763,17 @@ class AndroidSlideshowComposer {
         var muxerStarted = false
         var videoTrackIndex = -1
         var audioTrackIndex = -1
+        var firstVideoPtsUs = -1L
         var lastVideoPtsUs = -1L
         var videoSamplesWritten = 0L
         var audioSamplesWritten = 0L
         var lastAudioPtsUs = -1L
         var activePhotoIdx = -1
+        var maxTilesPerPhoto = 0
 
-        val canvasBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(canvasBitmap)
-        val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        // Only allocate software canvasBitmap & ARGB buffer when Surface path is unavailable!
+        val softwareCanvasBitmap = if (!useSurfaceInput) Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) else null
+        val softwareCanvas = softwareCanvasBitmap?.let { Canvas(it) }
         val argbPixels = if (!useSurfaceInput) IntArray(width * height) else null
 
         try {
@@ -420,14 +781,8 @@ class AndroidSlideshowComposer {
             try {
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (cfgErr: Exception) {
-                // Retry once without optional keys (some vendor codecs reject KEY_MAX_B_FRAMES or color keys)
                 diag.kv("configureRetryNote", "Initial configure failed (${cfgErr::class.simpleName}: ${cfgErr.message}); retrying minimal SDR MediaFormat")
-                val minimalFormat = MediaFormat.createVideoFormat(encoder.mimeType, width, height).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-                    setInteger(MediaFormat.KEY_BIT_RATE, plan.videoBitrateBps)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
+                val minimalFormat = buildVideoMediaFormat(encoder.mimeType, width, height, colorFormat, plan.videoBitrateBps, fps, minimal = true)
                 diag.kv("configuredVideoFormatMinimal", minimalFormat.toString())
                 codec.configure(minimalFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
@@ -436,6 +791,8 @@ class AndroidSlideshowComposer {
                 onStage("EGL_SURFACE_INIT")
                 inputSurface = codec.createInputSurface()
                 eglRenderer = EglSurfaceRenderer(inputSurface, width, height).apply { init() }
+                val activeGl = eglRenderer.activeGlLimits
+                diag.kv("activeEglLimits", "maxTex=${activeGl.maxTextureSize} maxViewport=${activeGl.maxViewportWidth}x${activeGl.maxViewportHeight}")
             }
 
             onStage("ENCODER_START")
@@ -446,8 +803,8 @@ class AndroidSlideshowComposer {
 
             val bufferInfo = MediaCodec.BufferInfo()
             val writeInfo = MediaCodec.BufferInfo()
-            val frameDurationUs = 1_000_000L / fps
-            val totalFrames = max(1L, ((plan.totalDurationMs * fps) / 1000.0).roundToLong())
+            val minStepUs = max(1L, 1_000_000L / fps.toLong())
+            val totalFrames = plan.totalVideoFrames.coerceAtLeast(1L)
             var emittedFrames = 0L
 
             fun drainEncoder(endOfStream: Boolean) {
@@ -459,7 +816,7 @@ class AndroidSlideshowComposer {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) return
                             emptyEosPolls++
-                            if (emptyEosPolls > 500) return // 5s safety cap against stalled encoder EOS
+                            if (emptyEosPolls > 500) return
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
@@ -484,7 +841,7 @@ class AndroidSlideshowComposer {
                             if (outBuf != null && !isConfig && bufferInfo.size > 0 && muxerStarted) {
                                 onStage("MUXER_WRITE_VIDEO")
                                 val safePts = if (bufferInfo.presentationTimeUs <= lastVideoPtsUs) {
-                                    lastVideoPtsUs + frameDurationUs
+                                    lastVideoPtsUs + minStepUs
                                 } else {
                                     bufferInfo.presentationTimeUs
                                 }
@@ -497,6 +854,7 @@ class AndroidSlideshowComposer {
                                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
                                 writeInfo.set(bufferInfo.offset, bufferInfo.size, safePts, safeFlags)
                                 muxer!!.writeSampleData(videoTrackIndex, outBuf, writeInfo)
+                                if (firstVideoPtsUs < 0L) firstVideoPtsUs = safePts
                                 lastVideoPtsUs = safePts
                                 videoSamplesWritten++
                             }
@@ -507,54 +865,74 @@ class AndroidSlideshowComposer {
                 }
             }
 
-            // Encode every photo in exact original order
+            // Encode EVERY photo in exact original order with frame-exact count and rational PTS
             onStage("FRAME_RENDER_ENCODE")
             for (segment in plan.segments) {
                 currentCoroutineContext().ensureActive()
-                if (control.isCancelled) return "cancelled"
+                if (control.isCancelled) return null
 
                 activePhotoIdx = segment.photoIndex
                 val photoFile = photoFiles[segment.photoIndex]
-                val decoded = decodeOrientedBitmapSampled(
-                    file = photoFile,
-                    reqW = segment.destRect.width,
-                    reqH = segment.destRect.height
-                )
-                canvas.drawColor(Color.BLACK)
-                if (decoded != null) {
-                    val dst = Rect(segment.destRect.left, segment.destRect.top, segment.destRect.right, segment.destRect.bottom)
-                    canvas.drawBitmap(decoded, null, dst, drawPaint)
-                    decoded.recycle()
-                }
-
-                val segmentFrames = max(1, ((segment.durationMs * fps) / 1000.0).roundToLong().toInt())
+                val decoded = decodeOrientedBitmapForSegment(photoFile, segment)
+                val segmentFrames = segment.frameCount.coerceAtLeast(1)
 
                 if (useSurfaceInput) {
-                    eglRenderer!!.uploadBitmapTexture(canvasBitmap)
+                    if (decoded != null) {
+                        val mappedSrc = mapSourceRectToDecodedBitmap(segment, decoded.width, decoded.height)
+                        val tilesUsed = eglRenderer!!.uploadPhotoForRect(
+                            photoBitmap = decoded,
+                            srcRect = mappedSrc,
+                            destRect = segment.destRect,
+                            isExact1To1 = segment.isExact1To1 &&
+                                mappedSrc.width == segment.destRect.width &&
+                                mappedSrc.height == segment.destRect.height
+                        )
+                        maxTilesPerPhoto = max(maxTilesPerPhoto, tilesUsed)
+                        decoded.recycle()
+                    } else {
+                        eglRenderer!!.clearUploadedTiles()
+                    }
+
                     for (f in 0 until segmentFrames) {
                         currentCoroutineContext().ensureActive()
-                        if (control.isCancelled) return "cancelled"
+                        if (control.isCancelled) return null
 
                         drainEncoder(false)
-                        val ptsUs = emittedFrames * frameDurationUs
+                        val ptsUs = SlideshowPlanCalculator.framePtsUs(emittedFrames, fps)
                         eglRenderer.renderFrame(ptsUs)
                         emittedFrames++
                         drainEncoder(false)
                         onProgress(((emittedFrames * 88L) / totalFrames).toInt().coerceIn(1, 88))
                     }
                 } else {
-                    canvasBitmap.getPixels(argbPixels!!, 0, width, 0, 0, width, height)
+                    softwareCanvas!!.drawColor(Color.BLACK)
+                    if (decoded != null) {
+                        val mappedSrc = mapSourceRectToDecodedBitmap(segment, decoded.width, decoded.height)
+                        val exact = segment.isExact1To1 &&
+                            mappedSrc.width == segment.destRect.width &&
+                            mappedSrc.height == segment.destRect.height
+                        val drawPaint = Paint().apply {
+                            isAntiAlias = !exact
+                            isFilterBitmap = !exact
+                            isDither = false
+                        }
+                        val src = Rect(mappedSrc.left, mappedSrc.top, mappedSrc.right, mappedSrc.bottom)
+                        val dst = Rect(segment.destRect.left, segment.destRect.top, segment.destRect.right, segment.destRect.bottom)
+                        softwareCanvas.drawBitmap(decoded, src, dst, drawPaint)
+                        decoded.recycle()
+                    }
+                    softwareCanvasBitmap!!.getPixels(argbPixels!!, 0, width, 0, 0, width, height)
                     val (yPlane, uPlane, vPlane) = SlideshowPlanCalculator.argbToI420(argbPixels, width, height)
                     for (f in 0 until segmentFrames) {
                         currentCoroutineContext().ensureActive()
-                        if (control.isCancelled) return "cancelled"
+                        if (control.isCancelled) return null
 
                         var inputIdx = -1
                         while (inputIdx < 0) {
                             drainEncoder(false)
                             inputIdx = codec.dequeueInputBuffer(10_000L)
                         }
-                        val ptsUs = emittedFrames * frameDurationUs
+                        val ptsUs = SlideshowPlanCalculator.framePtsUs(emittedFrames, fps)
                         val queuedSize = fillYuvInputBufferSafe(codec, inputIdx, yPlane, uPlane, vPlane, width, height)
                         codec.queueInputBuffer(inputIdx, 0, queuedSize, ptsUs, 0)
                         emittedFrames++
@@ -574,18 +952,20 @@ class AndroidSlideshowComposer {
                     drainEncoder(false)
                     eosIdx = codec.dequeueInputBuffer(10_000L)
                 }
-                codec.queueInputBuffer(eosIdx, 0, 0, emittedFrames * frameDurationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                val eosPtsUs = SlideshowPlanCalculator.framePtsUs(emittedFrames, fps)
+                codec.queueInputBuffer(eosIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
             drainEncoder(true)
 
-            // Write audio samples directly into the SAME muxer before stopping (no duplicate video pass!)
+            // Write audio samples directly into the SAME muxer synced strictly to exact video track duration
+            val exactTargetVideoUs = SlideshowPlanCalculator.framePtsUs(emittedFrames, fps)
             if (preparedAudio != null && muxerStarted && audioTrackIndex >= 0) {
                 onStage("AUDIO_MUX")
                 val (aCount, aLastPts) = writeLoopedAudioTrack(
                     preparedAudio = preparedAudio,
                     muxer = muxer!!,
                     audioTrackDst = audioTrackIndex,
-                    targetDurationUs = plan.totalDurationMs * 1000L,
+                    targetDurationUs = exactTargetVideoUs,
                     control = control
                 )
                 audioSamplesWritten = aCount
@@ -599,26 +979,73 @@ class AndroidSlideshowComposer {
                 muxerStarted = false
             }
 
-            return "videoSamples=$videoSamplesWritten lastVideoPtsUs=$lastVideoPtsUs audioSamples=$audioSamplesWritten lastAudioPtsUs=$lastAudioPtsUs"
+            return EncodePassStats(
+                emittedVideoFrames = emittedFrames,
+                muxedVideoSamples = videoSamplesWritten,
+                firstVideoPtsUs = firstVideoPtsUs,
+                lastVideoPtsUs = lastVideoPtsUs,
+                muxedAudioSamples = audioSamplesWritten,
+                lastAudioPtsUs = lastAudioPtsUs,
+                maxTilesPerPhoto = maxTilesPerPhoto
+            )
         } catch (e: Exception) {
-            diag.kv("failureContext", "activePhotoIndex=$activePhotoIdx videoSamples=$videoSamplesWritten lastVideoPtsUs=$lastVideoPtsUs audioSamples=$audioSamplesWritten lastAudioPtsUs=$lastAudioPtsUs muxerStarted=$muxerStarted videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex")
+            diag.kv(
+                "failureContext",
+                "activePhotoIndex=$activePhotoIdx videoSamples=$videoSamplesWritten lastVideoPtsUs=$lastVideoPtsUs " +
+                    "audioSamples=$audioSamplesWritten lastAudioPtsUs=$lastAudioPtsUs muxerStarted=$muxerStarted " +
+                    "videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex"
+            )
             throw e
         } finally {
-            canvasBitmap.recycle()
+            softwareCanvasBitmap?.recycle()
             runCatching { eglRenderer?.release() }
-            runCatching { inputSurface?.release() }
             runCatching { codec.stop() }
             runCatching { codec.release() }
+            runCatching { inputSurface?.release() }
             if (muxerStarted) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
         }
     }
 
-    /**
-     * Safe ByteBuffer fallback when COLOR_FormatSurface is unavailable:
-     * reads inputBuffer capacity safely, writes via MediaImage honoring hardware strides,
-     * closes Image cleanly, and queues exact valid size (never exceeding buffer capacity).
-     */
+    private fun buildVideoMediaFormat(
+        mimeType: String,
+        width: Int,
+        height: Int,
+        colorFormat: Int,
+        bitrateBps: Int,
+        fps: Int,
+        minimal: Boolean
+    ): MediaFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
+        setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
+        setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        if (!minimal) {
+            // Honest SDR BT.709 signaling (never fake HDR or 10-bit)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        }
+    }
+
+    private fun mapSourceRectToDecodedBitmap(
+        segment: SlideshowSegmentPlan,
+        decodedW: Int,
+        decodedH: Int
+    ): SourceRect {
+        if (decodedW == segment.sourceWidth && decodedH == segment.sourceHeight) {
+            return segment.srcRect
+        }
+        val sx = decodedW.toDouble() / segment.sourceWidth.coerceAtLeast(1).toDouble()
+        val sy = decodedH.toDouble() / segment.sourceHeight.coerceAtLeast(1).toDouble()
+        val l = (segment.srcRect.left * sx).roundToInt().coerceIn(0, (decodedW - 1).coerceAtLeast(0))
+        val t = (segment.srcRect.top * sy).roundToInt().coerceIn(0, (decodedH - 1).coerceAtLeast(0))
+        val r = (segment.srcRect.right * sx).roundToInt().coerceIn(l + 1, decodedW)
+        val b = (segment.srcRect.bottom * sy).roundToInt().coerceIn(t + 1, decodedH)
+        return SourceRect(l, t, r, b)
+    }
+
     private fun fillYuvInputBufferSafe(
         codec: MediaCodec,
         inputIdx: Int,
@@ -634,7 +1061,6 @@ class AndroidSlideshowComposer {
             try {
                 writeI420ToMediaImageBounded(inputImage, yPlane, uPlane, vPlane, width, height)
                 val yStride = inputImage.planes[0].rowStride
-                // Use exact plane capacity/limit from Y+UV planes safely
                 val yBytes = inputImage.planes[0].buffer.capacity()
                 val uvBytes = inputImage.planes[1].buffer.capacity()
                 return max(rawSize, minOf(yBytes + uvBytes, yStride * height * 3 / 2))
@@ -715,7 +1141,6 @@ class AndroidSlideshowComposer {
                 return PreparedAudio(file = audioFile, trackIndex = audioTrackIdx, format = audioFmt, transcoded = false)
             }
 
-            // Transcode MP3/OGG/AAC-without-csd0 into clean AAC LC M4A
             val transcoded = transcodeAudioToAacM4a(audioFile, audioTrackIdx, audioFmt, tempAacOut, maxDurationMs, control)
                 ?: return null
             val outExt = MediaExtractor()
@@ -760,7 +1185,8 @@ class AndroidSlideshowComposer {
 
             while (loopOffsetUs < targetDurationUs && loops < 100 && !control.isCancelled) {
                 audioExt.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                var passMaxPts = 0L
+                var passFirstRawPts = -1L
+                var passMaxRelPts = 0L
                 var wroteAny = false
                 while (!control.isCancelled) {
                     val sampleSize = audioExt.sampleSize
@@ -771,7 +1197,9 @@ class AndroidSlideshowComposer {
                     val n = audioExt.readSampleData(buffer, 0)
                     if (n < 0) break
                     val rawPts = audioExt.sampleTime.coerceAtLeast(0L)
-                    val outPts = loopOffsetUs + rawPts
+                    if (passFirstRawPts < 0L) passFirstRawPts = rawPts
+                    val relPts = (rawPts - passFirstRawPts).coerceAtLeast(0L)
+                    val outPts = loopOffsetUs + relPts
                     if (outPts >= targetDurationUs) {
                         loopOffsetUs = targetDurationUs
                         break
@@ -785,13 +1213,13 @@ class AndroidSlideshowComposer {
                     buffer.limit(n)
                     muxer.writeSampleData(audioTrackDst, buffer, info)
                     lastAudioPtsUs = outPts
-                    passMaxPts = max(passMaxPts, rawPts)
+                    passMaxRelPts = max(passMaxRelPts, relPts)
                     writtenCount++
                     wroteAny = true
                     audioExt.advance()
                 }
                 if (!wroteAny) break
-                loopOffsetUs += passMaxPts + aacFrameDurUs
+                loopOffsetUs += passMaxRelPts + aacFrameDurUs
                 loops++
             }
             return writtenCount to lastAudioPtsUs
@@ -941,8 +1369,11 @@ class AndroidSlideshowComposer {
         }
     }
 
-    private fun readDisplayDimensionsWithExif(file: File): Pair<PhotoDimension, Int> {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    private fun readDisplayDimensionsWithExif(file: File): PhotoDimension {
+        val opts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+            inScaled = false
+        }
         BitmapFactory.decodeFile(file.absolutePath, opts)
         val rawW = opts.outWidth.coerceAtLeast(1)
         val rawH = opts.outHeight.coerceAtLeast(1)
@@ -952,20 +1383,21 @@ class AndroidSlideshowComposer {
                 ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        val dim = if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
-            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
-            orientation == ExifInterface.ORIENTATION_TRANSVERSE
-        ) {
-            PhotoDimension(rawH, rawW)
-        } else {
-            PhotoDimension(rawW, rawH)
-        }
-        return dim to orientation
+        return PhotoDimension.fromRawWithExif(rawW, rawH, orientation)
     }
 
-    private fun decodeOrientedBitmapSampled(file: File, reqW: Int, reqH: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    /**
+     * Decodes a photo respecting EXIF orientation:
+     * - In 1:1 original mode (segment.isExact1To1), STRICTLY enforces inSampleSize = 1, inScaled = false,
+     *   inDither = false, and filter = false for exact 90/180/270/flip pixel permutation!
+     * - In scaled modes (FIT/FILL/approved downscale), computes non-degrading inSampleSize accounting
+     *   for any source crop so decoded resolution is never lower than rendered destRect.
+     */
+    private fun decodeOrientedBitmapForSegment(file: File, segment: SlideshowSegmentPlan): Bitmap? {
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+            inScaled = false
+        }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
@@ -980,12 +1412,32 @@ class AndroidSlideshowComposer {
             orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
             orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
             orientation == ExifInterface.ORIENTATION_TRANSVERSE
-        val effectiveReqW = if (rotated90) reqH else reqW
-        val effectiveReqH = if (rotated90) reqW else reqH
+
+        val reqOrientedW = if (segment.isExact1To1) {
+            segment.sourceWidth
+        } else {
+            val cropRatioW = segment.sourceWidth.toDouble() / segment.srcRect.width.coerceAtLeast(1).toDouble()
+            ceil(segment.destRect.width * cropRatioW).toInt().coerceAtMost(segment.sourceWidth)
+        }
+        val reqOrientedH = if (segment.isExact1To1) {
+            segment.sourceHeight
+        } else {
+            val cropRatioH = segment.sourceHeight.toDouble() / segment.srcRect.height.coerceAtLeast(1).toDouble()
+            ceil(segment.destRect.height * cropRatioH).toInt().coerceAtMost(segment.sourceHeight)
+        }
+        val effectiveReqW = if (rotated90) reqOrientedH else reqOrientedW
+        val effectiveReqH = if (rotated90) reqOrientedW else reqOrientedH
 
         val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = SlideshowPlanCalculator.computeInSampleSize(bounds.outWidth, bounds.outHeight, effectiveReqW, effectiveReqH)
+            inSampleSize = SlideshowPlanCalculator.computeInSampleSize(
+                srcW = bounds.outWidth,
+                srcH = bounds.outHeight,
+                reqW = effectiveReqW,
+                reqH = effectiveReqH,
+                forceOriginal1To1 = segment.isExact1To1
+            )
             inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
         }
         val raw = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
 
@@ -1000,26 +1452,40 @@ class AndroidSlideshowComposer {
             ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.preScale(-1f, 1f) }
             else -> return raw
         }
-        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        // Use filter=false: 90/180/270 rotations & axis flips are exact integer pixel permutations (zero blur!)
+        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false)
         if (rotated !== raw) raw.recycle()
         return rotated
     }
 
     private fun probeAudioDurationMs(file: File): Long? {
+        var extDurMs: Long? = null
         val extractor = MediaExtractor()
-        return try {
+        try {
             extractor.setDataSource(file.absolutePath)
             val idx = findTrackByPrefix(extractor, "audio/")
-            if (idx < 0) return null
-            val fmt = extractor.getTrackFormat(idx)
-            if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
-                (fmt.getLong(MediaFormat.KEY_DURATION) / 1000L).takeIf { it > 0L }
-            } else null
+            if (idx >= 0) {
+                val fmt = extractor.getTrackFormat(idx)
+                if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    extDurMs = (fmt.getLong(MediaFormat.KEY_DURATION) / 1000L).takeIf { it > 0L }
+                }
+            }
         } catch (_: Exception) {
-            null
         } finally {
             runCatching { extractor.release() }
         }
+
+        var mmrDurMs: Long? = null
+        val mmr = MediaMetadataRetriever()
+        try {
+            mmr.setDataSource(file.absolutePath)
+            mmrDurMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.takeIf { it > 0L }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { mmr.release() }
+        }
+
+        return extDurMs ?: mmrDurMs
     }
 
     private fun findTrackByPrefix(extractor: MediaExtractor, prefix: String): Int {
@@ -1029,6 +1495,8 @@ class AndroidSlideshowComposer {
         }
         return -1
     }
+
+    private fun fmtPct(ratio: Double): String = String.format(Locale.US, "%.1f%%", ratio * 100.0)
 
     private class DiagnosticRecorder {
         private val entries = mutableListOf<Pair<String, String>>()

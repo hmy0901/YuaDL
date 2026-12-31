@@ -33,6 +33,8 @@ class AndroidMediaInspector(
         var acodec = boxMeta.audioCodec
         var dynamicRange = boxMeta.dynamicRange
         var durationMs = boxMeta.durationMs
+        var videoTrackDurationMs = boxMeta.videoTrackDurationMs
+        var audioTrackDurationMs = boxMeta.audioTrackDurationMs
         var audioSampleRate = boxMeta.audioSampleRateHz
         var audioChannels = boxMeta.audioChannels
         var hasVideo = boxMeta.hasVideoTrack
@@ -84,8 +86,9 @@ class AndroidMediaInspector(
                     }
                     if (detectedDr != DynamicRange.UNKNOWN) dynamicRange = detectedDr
 
-                    if (durationMs == null && fmt.containsKey(MediaFormat.KEY_DURATION)) {
-                        durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1000L
+                    if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                        val vDur = (fmt.getLong(MediaFormat.KEY_DURATION) / 1000L).takeIf { it > 0L }
+                        if (vDur != null) videoTrackDurationMs = vDur
                     }
                 } else if (mime.startsWith("audio/")) {
                     hasAudio = true
@@ -99,6 +102,10 @@ class AndroidMediaInspector(
                     if (detectedAudio != AudioCodec.UNKNOWN) acodec = detectedAudio
                     fmt.intOrNull(MediaFormat.KEY_SAMPLE_RATE)?.let { if (it > 0) audioSampleRate = it }
                     fmt.intOrNull(MediaFormat.KEY_CHANNEL_COUNT)?.let { if (it > 0) audioChannels = it }
+                    if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                        val aDur = (fmt.getLong(MediaFormat.KEY_DURATION) / 1000L).takeIf { it > 0L }
+                        if (aDur != null) audioTrackDurationMs = aDur
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -107,14 +114,15 @@ class AndroidMediaInspector(
             runCatching { extractor.release() }
         }
 
-        // Cross-check duration and total bitrate via MediaMetadataRetriever if needed
+        // Cross-check authoritative post-mux duration & total bitrate via MediaMetadataRetriever
         val mmr = MediaMetadataRetriever()
+        var mmrDurationMs: Long? = null
         var totalBitrate = boxMeta.totalBitrateBps
         try {
             mmr.setDataSource(file.absolutePath)
-            if (durationMs == null) {
-                durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-            }
+            mmrDurationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
             if (totalBitrate == null) {
                 totalBitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull()
             }
@@ -122,6 +130,9 @@ class AndroidMediaInspector(
         } finally {
             runCatching { mmr.release() }
         }
+
+        val extractorMaxDurMs = listOfNotNull(videoTrackDurationMs, audioTrackDurationMs).maxOrNull()
+        durationMs = mmrDurationMs ?: extractorMaxDurMs ?: durationMs
 
         val finalValid = (boxMeta.isIntegrityValid || sampleReadable) && (hasVideo || hasAudio) && file.length() > 0L
         boxMeta.copy(
@@ -133,6 +144,8 @@ class AndroidMediaInspector(
             totalBitrateBps = totalBitrate ?: durationMs?.takeIf { it > 0 }?.let { (file.length() * 8L * 1000L) / it },
             dynamicRange = dynamicRange,
             durationMs = durationMs,
+            videoTrackDurationMs = videoTrackDurationMs,
+            audioTrackDurationMs = audioTrackDurationMs,
             audioSampleRateHz = audioSampleRate,
             audioChannels = audioChannels,
             hasVideoTrack = hasVideo,

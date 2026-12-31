@@ -250,6 +250,28 @@ class DownloadEngineTest {
         val slideName = FilenameFormatter.formatSlideshowFilename(item1, photoCount = 5, durationSeconds = 15)
         assertTrue(slideName.endsWith("_slideshow_5p_15s.mp4"))
 
+        // Authoritative post-mux slideshow filename never truncates duration/canvas suffix even on long titles
+        val longTitleActualName = FilenameFormatter.formatSlideshowFilenameFromActual(
+            platformName = "DOUYIN",
+            authorName = "VeryLongCreatorNicknameForTestingTruncation",
+            title = "A Very Long Post Title That Exceeds Normal Filename Budget With Hashtags #travel #4k #photo",
+            itemId = "7725127792552019593",
+            photoCount = 58,
+            actualDurationMs = 56_999L,
+            canvasWidth = 3240,
+            canvasHeight = 5760
+        )
+        assertTrue("Expected _slideshow_58p_57s_3240x5760.mp4, got $longTitleActualName", longTitleActualName.endsWith("_slideshow_58p_57s_3240x5760.mp4"))
+        val roundedDownName = FilenameFormatter.formatSlideshowFilenameFromActual(
+            platformName = "DOUYIN",
+            authorName = "Author",
+            title = "Title",
+            itemId = "7725127792552019593",
+            photoCount = 58,
+            actualDurationMs = 56_499L
+        )
+        assertTrue("Expected 56s rounding, got $roundedDownName", roundedDownName.endsWith("_slideshow_58p_56s.mp4"))
+
         // DownloadEngine.downloadImageAsset with failover + integrity check
         val server = MockWebServer()
         val validGif = byteArrayOf(

@@ -306,6 +306,14 @@ internal fun DownloadDetailSheetContent(
                     }
                 )
                 DetailRow(
+                    stringResource(R.string.meta_duration),
+                    when {
+                        isImage -> notApplicable
+                        task.verifiedDurationMs != null -> UiFormatters.formatDurationPrecise(task.verifiedDurationMs, unknown)
+                        else -> unknown
+                    }
+                )
+                DetailRow(
                     stringResource(R.string.meta_size),
                     if (isSlideshowSynth && status != DownloadStatus.COMPLETED) "${task.downloadedBytes.coerceIn(0, 100)}%"
                     else UiFormatters.formatFileSize(task.totalBytes ?: task.downloadedBytes.takeIf { it > 0 }, unknown)
@@ -579,7 +587,7 @@ internal fun HistoryDetailSheetContent(
                 )
                 DetailRow(
                     stringResource(R.string.meta_duration),
-                    if (isImage) notApplicable else UiFormatters.formatDuration(entity.durationMs, unknown)
+                    if (isImage) notApplicable else UiFormatters.formatDurationPrecise(entity.durationMs, unknown)
                 )
                 DetailRow(stringResource(R.string.meta_size), UiFormatters.formatFileSize(entity.fileSizeBytes, unknown))
                 DetailRow(stringResource(R.string.detail_time), formatTimestamp(entity.completedAtEpochMs))
@@ -810,6 +818,8 @@ private fun localizeStageLabel(stage: String): String = when (stage.uppercase())
     "ASSET_DOWNLOAD", "DOWNLOAD" -> stringResource(R.string.stage_asset_download)
     "ASSET_INSPECT" -> stringResource(R.string.stage_asset_inspect)
     "CAPABILITY_QUERY" -> stringResource(R.string.stage_capability_query)
+    "CANVAS_UNSUPPORTED" -> stringResource(R.string.stage_canvas_unsupported)
+    "ENCODER_PREFLIGHT" -> stringResource(R.string.stage_encoder_preflight)
     "STORAGE_CHECK" -> stringResource(R.string.stage_storage_check)
     "AUDIO_PREPARE" -> stringResource(R.string.stage_audio_prepare)
     "ENCODER_CREATE", "ENCODER_CONFIGURE", "ENCODER_START" -> stringResource(R.string.stage_encoder_configure)
@@ -825,6 +835,7 @@ private fun localizeStageLabel(stage: String): String = when (stage.uppercase())
 @Composable
 private fun localizeStageHint(stage: String): String = when (stage.uppercase()) {
     "ASSET_DOWNLOAD", "DOWNLOAD" -> stringResource(R.string.stage_hint_download)
+    "CANVAS_UNSUPPORTED", "ENCODER_PREFLIGHT" -> stringResource(R.string.stage_hint_canvas_unsupported)
     "CAPABILITY_QUERY", "ENCODER_CREATE", "ENCODER_CONFIGURE", "ENCODER_START", "EGL_SURFACE_INIT", "FRAME_RENDER_ENCODE" ->
         stringResource(R.string.stage_hint_encoder)
     "STORAGE_CHECK" -> stringResource(R.string.stage_hint_storage)

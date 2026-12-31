@@ -57,17 +57,39 @@ enum class SlideshowBitrateMode {
 }
 
 @Serializable
+enum class SlideshowCanvasFitMode {
+    PRESERVE_ORIGINAL_PIXELS,
+    FIT_CANVAS,
+    FILL_CANVAS_CROP
+}
+
+@Serializable
 data class SlideshowComposeOptions(
     val secondsPerPhoto: Double = 3.0,
     val musicPolicy: MusicLengthPolicy = MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP,
     val fps: Int = 30,
     val resolutionPreset: SlideshowResolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+    val canvasFitMode: SlideshowCanvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
     val canvasOrientation: SlideshowCanvasOrientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
     val videoCodec: SlideshowVideoCodecPreference = SlideshowVideoCodecPreference.HEVC,
     val bitrateMode: SlideshowBitrateMode = SlideshowBitrateMode.AUTO_HIGH,
     val manualBitrateMbps: Int? = null,
+    val allowDownscaleFallback: Boolean = false,
+    val approvedFallbackCanvasWidth: Int? = null,
+    val approvedFallbackCanvasHeight: Int? = null,
     val maxShortEdge: Int = 2160
 )
+
+/**
+ * Unified duration rounding rule across filenames, UI duration display, history records, and detail sheets.
+ * Rounds half-up to nearest integer second (minimum 1s for any positive duration > 0ms).
+ */
+object DurationRounding {
+    fun msToDisplaySeconds(durationMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        return ((durationMs + 500L) / 1000L).coerceAtLeast(1L)
+    }
+}
 
 @Serializable
 enum class AuthContext {
@@ -177,6 +199,8 @@ data class DeclaredMediaMetadata(
     val container: String? = null,
     val fileSizeBytes: Long? = null,
     val durationMs: Long? = null,
+    val videoTrackDurationMs: Long? = null,
+    val audioTrackDurationMs: Long? = null,
     val audioSampleRateHz: Int? = null,
     val audioChannels: Int? = null
 )
@@ -202,6 +226,8 @@ data class ProbedMediaMetadata(
     val container: String? = null,
     val fileSizeBytes: Long? = null,
     val durationMs: Long? = null,
+    val videoTrackDurationMs: Long? = null,
+    val audioTrackDurationMs: Long? = null,
     val audioSampleRateHz: Int? = null,
     val audioChannels: Int? = null,
     val hasVideoTrack: Boolean = false,

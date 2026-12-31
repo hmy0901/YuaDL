@@ -17,12 +17,16 @@ import com.hmy0901.yuadl.core.downloader.DownloadPhase
 import com.hmy0901.yuadl.core.downloader.DownloadResult
 import com.hmy0901.yuadl.core.downloader.FilenameFormatter
 import com.hmy0901.yuadl.core.downloader.ImageDownloadResult
+import com.hmy0901.yuadl.core.media.EncoderConstraint
 import com.hmy0901.yuadl.core.media.ImageHeaderParser
 import com.hmy0901.yuadl.core.media.MediaInspector
+import com.hmy0901.yuadl.core.media.PhotoDimension
+import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.DeclaredMediaMetadata
 import com.hmy0901.yuadl.core.model.DiagnosticsSanitizer
 import com.hmy0901.yuadl.core.model.DownloadStatus
+import com.hmy0901.yuadl.core.model.DurationRounding
 import com.hmy0901.yuadl.core.model.ImageVariant
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
@@ -33,6 +37,7 @@ import com.hmy0901.yuadl.core.model.StreamDeliveryType
 import com.hmy0901.yuadl.core.model.WatermarkStatus
 import com.hmy0901.yuadl.media.AndroidSlideshowComposer
 import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
+import com.hmy0901.yuadl.media.RealEncoderProbeResult
 import com.hmy0901.yuadl.media.SlideshowComposeResult
 import com.hmy0901.yuadl.media.StorageExporter
 import com.hmy0901.yuadl.settings.AppSettings
@@ -190,6 +195,34 @@ class DownloadOrchestrator(
 
     fun queryDeviceEncoderCapabilities(): DeviceEncoderCapabilities =
         slideshowComposer.queryDeviceCapabilities()
+
+    fun buildSlideshowPreviewPlan(
+        photoDimensions: List<PhotoDimension>,
+        options: SlideshowComposeOptions,
+        audioDurationMs: Long?,
+        deviceCaps: DeviceEncoderCapabilities?,
+        rejectedRealProbeSize: Triple<Int, Int, String>? = null
+    ): SlideshowPlan = slideshowComposer.buildPreviewPlan(
+        photoDimensions = photoDimensions,
+        options = options,
+        audioDurationMs = audioDurationMs,
+        deviceCaps = deviceCaps,
+        rejectedRealProbeSize = rejectedRealProbeSize
+    )
+
+    suspend fun probeSlideshowEncoderConfigureStart(
+        constraint: EncoderConstraint,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int
+    ): RealEncoderProbeResult = slideshowComposer.probeRealEncoderConfigureStart(
+        constraint = constraint,
+        width = width,
+        height = height,
+        fps = fps,
+        bitrateBps = bitrateBps
+    )
 
     suspend fun existsExportedMedia(contentUri: String?, filePath: String?): Boolean =
         storageExporter.existsExportedMedia(contentUri, filePath)
@@ -439,7 +472,12 @@ class DownloadOrchestrator(
         val sortedPhotos = photos.sortedBy { it.index }
         require(sortedPhotos.isNotEmpty()) { "At least one photo is required" }
 
-        val formatKey = "synth_${sortedPhotos.size}p_${options.resolutionPreset.name}_${options.videoCodec.name}_${options.fps}fps_${(options.secondsPerPhoto * 10).roundToInt()}_${options.musicPolicy.name}"
+        val fallbackTag = if (options.allowDownscaleFallback) {
+            "fb_${options.approvedFallbackCanvasWidth ?: 0}x${options.approvedFallbackCanvasHeight ?: 0}"
+        } else {
+            "nofb"
+        }
+        val formatKey = "synth_${sortedPhotos.size}p_${options.resolutionPreset.name}_${options.canvasFitMode.name}_${options.canvasOrientation.name}_${options.videoCodec.name}_${options.fps}fps_${(options.secondsPerPhoto * 10).roundToInt()}_${options.musicPolicy.name}_$fallbackTag"
         val activeDup = taskDao.findActiveDuplicate(item.platform.name, item.id, formatKey)
         if (activeDup != null) {
             return EnqueueOutcome.DuplicateInQueue(activeDup.taskId)
@@ -474,7 +512,12 @@ class DownloadOrchestrator(
             options = options
         )
 
-        val estDurationSec = (photoSpecs.size * options.secondsPerPhoto).roundToInt().coerceAtLeast(1)
+        val estDurationMs = when {
+            options.musicPolicy == MusicLengthPolicy.MATCH_MUSIC_DURATION && (audio?.durationMs ?: 0L) > 0L ->
+                audio!!.durationMs!!
+            else -> (photoSpecs.size * options.secondsPerPhoto * 1000.0).toLong().coerceAtLeast(1000L)
+        }
+        val estDurationSec = DurationRounding.msToDisplaySeconds(estDurationMs).coerceAtLeast(1L).toInt()
         val fileName = FilenameFormatter.formatSlideshowFilename(item, photoSpecs.size, estDurationSec)
         val taskId = UUID.randomUUID().toString()
         val stagingFile = File(tempDir, "${taskId}_$fileName")
@@ -1079,6 +1122,7 @@ class DownloadOrchestrator(
                             errorStage = null,
                             verifiedAudioCodec = meta.audioCodec.name,
                             verifiedBitrateBps = meta.audioBitrateBps ?: meta.totalBitrateBps,
+                            verifiedDurationMs = meta.durationMs,
                             updatedAtEpochMs = now
                         )
                     )
@@ -1162,7 +1206,7 @@ class DownloadOrchestrator(
 
         val workDir = File(tempDir, "synth_${task.taskId}").apply { mkdirs() }
         val manifestFile = File(workDir, "manifest.json")
-        val optionsSig = "${payload.options.resolutionPreset}_${payload.options.canvasOrientation}_${payload.options.videoCodec}_${payload.options.fps}_${payload.options.bitrateMode}_${payload.options.manualBitrateMbps}"
+        val optionsSig = "${payload.options.resolutionPreset}_${payload.options.canvasFitMode}_${payload.options.canvasOrientation}_${payload.options.videoCodec}_${payload.options.fps}_${payload.options.bitrateMode}_${payload.options.manualBitrateMbps}_${payload.options.allowDownscaleFallback}_${payload.options.approvedFallbackCanvasWidth}x${payload.options.approvedFallbackCanvasHeight}"
         var manifest = loadStagingManifest(manifestFile)
             ?.takeIf { it.taskId == task.taskId }
             ?: SlideshowStagingManifest(taskId = task.taskId, optionsSignature = optionsSig)
@@ -1353,6 +1397,26 @@ class DownloadOrchestrator(
                         composeResult.diagnosticReport, null, null, workDir.absolutePath, now
                     )
                 }
+                is SlideshowComposeResult.CanvasUnsupported -> {
+                    val reqW = composeResult.blockInfo.requestedCanvasWidth
+                    val reqH = composeResult.blockInfo.requestedCanvasHeight
+                    val topCand = composeResult.blockInfo.candidates.firstOrNull()
+                    val candHint = if (topCand != null) {
+                        "${topCand.canvasWidth}x${topCand.canvasHeight} (${(topCand.minPixelRetentionRatio * 100.0).roundToInt()}%)"
+                    } else {
+                        "-"
+                    }
+                    val msg = locStr(R.string.slideshow_error_canvas_unsupported, "${reqW}x${reqH}", candHint)
+                    val fullDiag = buildString {
+                        appendLine(composeResult.diagnosticReport)
+                        appendLine("stagingReusedPhotos=$reusedPhotoCount/${payload.photos.size}")
+                        appendLine("stagingPreserved=true")
+                    }
+                    taskDao.updateFailureWithDiagnostics(
+                        task.taskId, DownloadStatus.FAILED.name, msg, "CANVAS_UNSUPPORTED",
+                        DiagnosticsSanitizer.sanitize(fullDiag), null, null, workDir.absolutePath, now
+                    )
+                }
                 is SlideshowComposeResult.Failed -> {
                     val msg = locStr(R.string.slideshow_error_failed, composeResult.reason)
                     val fullDiag = buildString {
@@ -1366,7 +1430,7 @@ class DownloadOrchestrator(
                     )
                 }
                 is SlideshowComposeResult.Success -> {
-                    // Phase 3 (93..99%): Strict post-encode container & track integrity verification
+                    // Phase 3 (93..99%): Strict post-encode container, duration & track integrity verification
                     taskDao.updateProgress(task.taskId, DownloadStatus.VERIFYING.name, 95L, 100L, 0L, null, now)
                     val verified = mediaInspector.inspectLocalFile(composeResult.outputFile)
                     if (!verified.isIntegrityValid) {
@@ -1383,13 +1447,38 @@ class DownloadOrchestrator(
                         return
                     }
 
-                    // Export verified MP4 to MediaStore/SAF
-                    val exported = storageExporter.exportVideo(composeResult.outputFile, task.targetFileName, settings)
+                    // Authoritative post-mux measured duration & dimensions -> generate final filename BEFORE export!
+                    val actualDurationMs = verified.durationMs ?: composeResult.plan.totalDurationMs
+                    val actualWidth = verified.width ?: composeResult.plan.canvasWidth
+                    val actualHeight = verified.height ?: composeResult.plan.canvasHeight
+                    val actualDisplaySec = DurationRounding.msToDisplaySeconds(actualDurationMs)
+                    val finalDesiredName = FilenameFormatter.formatSlideshowFilenameFromActual(
+                        platformName = task.platform,
+                        authorName = task.authorName,
+                        title = task.title,
+                        itemId = task.itemId,
+                        photoCount = payload.photos.size,
+                        actualDurationMs = actualDurationMs,
+                        canvasWidth = actualWidth,
+                        canvasHeight = actualHeight
+                    )
+
+                    // Export verified MP4 to MediaStore/SAF without overwriting existing files
+                    val exported = storageExporter.exportVideo(composeResult.outputFile, finalDesiredName, settings)
                     val finalSize = composeResult.outputFile.length()
                     composeResult.outputFile.delete()
                     preserveStagingOnExit = false // Success! Safe to clean staging directory
 
                     val notes = buildList {
+                        if (composeResult.plan.usedApprovedDownscaleFallback) {
+                            add(
+                                locStr(
+                                    R.string.slideshow_notice_approved_downscale,
+                                    "${composeResult.plan.requestedCanvasWidth}x${composeResult.plan.requestedCanvasHeight}",
+                                    "${actualWidth}x${actualHeight}"
+                                )
+                            )
+                        }
                         if (fallbackCount > 0) add(locStr(R.string.slideshow_notice_photo_fallback, fallbackCount))
                         if (composeResult.audioTranscoded) add(locStr(R.string.slideshow_notice_audio_transcoded))
                         audioFallbackNote?.let { add(it) }
@@ -1399,7 +1488,16 @@ class DownloadOrchestrator(
                         buildString {
                             appendLine(composeResult.diagnosticReport)
                             appendLine("stagingReusedPhotos=$reusedPhotoCount/${payload.photos.size}")
-                            appendLine("verifiedOutput=${verified.width}x${verified.height} fps=${verified.fps} v=${verified.videoCodec} a=${verified.audioCodec} br=${verified.totalBitrateBps} size=$finalSize")
+                            appendLine("exportedFileName=${exported.finalFileName}")
+                            appendLine(
+                                "verifiedOutput=${actualWidth}x${actualHeight} fps=${verified.fps} " +
+                                    "v=${verified.videoCodec} a=${verified.audioCodec} br=${verified.totalBitrateBps} " +
+                                    "size=$finalSize durationMs=$actualDurationMs displaySec=${actualDisplaySec}s " +
+                                    "videoTrackDurMs=${verified.videoTrackDurationMs} audioTrackDurMs=${verified.audioTrackDurationMs} " +
+                                    "emittedFrames=${composeResult.emittedVideoFrames} muxedVideoSamples=${composeResult.muxedVideoSamples} " +
+                                    "lastVideoPtsUs=${composeResult.lastVideoPtsUs} lastAudioPtsUs=${composeResult.lastAudioPtsUs} " +
+                                    "maxTilesPerPhoto=${composeResult.maxTilesPerPhoto}"
+                            )
                         }
                     )
 
@@ -1417,9 +1515,9 @@ class DownloadOrchestrator(
                         contentUri = exported.contentUri,
                         filePath = exported.filePath,
                         fileSizeBytes = finalSize,
-                        durationMs = verified.durationMs ?: composeResult.plan.totalDurationMs,
-                        width = verified.width ?: composeResult.plan.canvasWidth,
-                        height = verified.height ?: composeResult.plan.canvasHeight,
+                        durationMs = actualDurationMs,
+                        width = actualWidth,
+                        height = actualHeight,
                         fps = verified.fps ?: composeResult.plan.fps.toDouble(),
                         videoCodec = verified.videoCodec.name,
                         audioCodec = verified.audioCodec.name,
@@ -1441,8 +1539,9 @@ class DownloadOrchestrator(
                     taskDao.upsert(
                         task.copy(
                             status = DownloadStatus.COMPLETED.name,
-                            downloadedBytes = 100L,
-                            totalBytes = 100L,
+                            targetFileName = exported.finalFileName,
+                            downloadedBytes = finalSize,
+                            totalBytes = finalSize,
                             speedBytesPerSec = 0L,
                             etaSeconds = 0L,
                             outputUriOrPath = exported.contentUri ?: exported.filePath,
@@ -1450,12 +1549,13 @@ class DownloadOrchestrator(
                             errorStage = null,
                             diagnosticReport = successDiag,
                             stagingDirPath = null,
-                            verifiedWidth = verified.width ?: composeResult.plan.canvasWidth,
-                            verifiedHeight = verified.height ?: composeResult.plan.canvasHeight,
+                            verifiedWidth = actualWidth,
+                            verifiedHeight = actualHeight,
                             verifiedFps = verified.fps ?: composeResult.plan.fps.toDouble(),
                             verifiedVideoCodec = verified.videoCodec.name,
                             verifiedAudioCodec = verified.audioCodec.name,
                             verifiedBitrateBps = verified.videoBitrateBps ?: verified.totalBitrateBps,
+                            verifiedDurationMs = actualDurationMs,
                             fallbackNotice = notes,
                             updatedAtEpochMs = System.currentTimeMillis()
                         )
@@ -1614,6 +1714,7 @@ class DownloadOrchestrator(
                             verifiedVideoCodec = meta.videoCodec.name,
                             verifiedAudioCodec = meta.audioCodec.name,
                             verifiedBitrateBps = meta.videoBitrateBps ?: meta.totalBitrateBps,
+                            verifiedDurationMs = meta.durationMs,
                             updatedAtEpochMs = now
                         )
                     )

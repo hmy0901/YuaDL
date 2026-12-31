@@ -1,6 +1,7 @@
 package com.hmy0901.yuadl.core.downloader
 
 import com.hmy0901.yuadl.core.model.AudioAsset
+import com.hmy0901.yuadl.core.model.DurationRounding
 import com.hmy0901.yuadl.core.model.MediaFormat
 import com.hmy0901.yuadl.core.model.MediaItem
 import com.hmy0901.yuadl.core.model.PhotoAsset
@@ -92,16 +93,80 @@ object FilenameFormatter {
         photoCount: Int,
         durationSeconds: Int,
         maxBaseLength: Int = 96
+    ): String = formatSlideshowFilenameParts(
+        platformName = item.platform.name,
+        authorName = item.authorName,
+        title = item.title,
+        itemId = item.id,
+        photoCount = photoCount,
+        durationSeconds = durationSeconds.coerceAtLeast(1),
+        canvasWidth = null,
+        canvasHeight = null,
+        maxBaseLength = maxBaseLength
+    )
+
+    /**
+     * Generates the authoritative post-mux slideshow filename from verified measured duration
+     * (using unified DurationRounding.msToDisplaySeconds) and optional verified canvas dimensions,
+     * guaranteeing the trailing `slideshow_<N>p_<S>s` suffix is NEVER truncated away.
+     */
+    fun formatSlideshowFilenameFromActual(
+        platformName: String,
+        authorName: String,
+        title: String,
+        itemId: String,
+        photoCount: Int,
+        actualDurationMs: Long,
+        canvasWidth: Int? = null,
+        canvasHeight: Int? = null,
+        maxBaseLength: Int = 112
     ): String {
-        val platformStr = item.platform.name.lowercase()
-        val author = sanitizePart(item.authorName.ifBlank { "unknown" }, 20)
-        val title = sanitizePart(item.title.ifBlank { item.id }, 32)
-        val idTag = sanitizePart(item.id, 20).ifBlank { "post" }
-        val base = listOf(platformStr, author, title, idTag, "slideshow_${photoCount}p_${durationSeconds}s")
+        val sec = DurationRounding.msToDisplaySeconds(actualDurationMs).coerceAtLeast(1L).toInt()
+        return formatSlideshowFilenameParts(
+            platformName = platformName,
+            authorName = authorName,
+            title = title,
+            itemId = itemId,
+            photoCount = photoCount,
+            durationSeconds = sec,
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight,
+            maxBaseLength = maxBaseLength
+        )
+    }
+
+    private fun formatSlideshowFilenameParts(
+        platformName: String,
+        authorName: String,
+        title: String,
+        itemId: String,
+        photoCount: Int,
+        durationSeconds: Int,
+        canvasWidth: Int?,
+        canvasHeight: Int?,
+        maxBaseLength: Int
+    ): String {
+        val platformStr = sanitizePart(platformName.lowercase(), 16).ifBlank { "media" }
+        val author = sanitizePart(authorName.ifBlank { "unknown" }, 18)
+        val idTag = sanitizePart(itemId, 20).ifBlank { "post" }
+        val canvasPart = if (canvasWidth != null && canvasHeight != null && canvasWidth > 0 && canvasHeight > 0) {
+            "_${canvasWidth}x${canvasHeight}"
+        } else {
+            ""
+        }
+        val suffix = "slideshow_${photoCount}p_${durationSeconds}s$canvasPart"
+        val prefixBudget = (maxBaseLength - suffix.length - 1).coerceAtLeast(16)
+        val fixedMetaLen = platformStr.length + author.length + idTag.length + 3
+        val titleBudget = (prefixBudget - fixedMetaLen).coerceIn(8, 32)
+        val titlePart = sanitizePart(title.ifBlank { itemId }, titleBudget)
+
+        val prefix = listOf(platformStr, author, titlePart, idTag)
             .filter { it.isNotBlank() }
             .joinToString("_")
-        val cleaned = sanitizePart(base, maxBaseLength).ifBlank { "${platformStr}_${idTag}_slideshow" }
-        return "$cleaned.mp4"
+            .let { sanitizePart(it, prefixBudget) }
+            .ifBlank { "${platformStr}_${idTag}" }
+
+        return "${prefix}_${suffix}.mp4"
     }
 
     fun sanitizePart(raw: String, maxLen: Int): String {

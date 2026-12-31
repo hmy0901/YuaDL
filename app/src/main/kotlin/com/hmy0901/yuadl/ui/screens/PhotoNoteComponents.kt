@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,8 +73,10 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.hmy0901.yuadl.R
+import com.hmy0901.yuadl.core.media.EncoderConstraint
 import com.hmy0901.yuadl.core.media.PhotoDimension
-import com.hmy0901.yuadl.core.media.SlideshowPlanCalculator
+import com.hmy0901.yuadl.core.media.SizeUnsupportedReason
+import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.AuthContext
 import com.hmy0901.yuadl.core.model.ImageVariant
@@ -83,13 +86,16 @@ import com.hmy0901.yuadl.core.model.MusicLengthPolicy
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.SlideshowBitrateMode
+import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.SlideshowResolutionPreset
 import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
+import com.hmy0901.yuadl.media.RealEncoderProbeResult
 import com.hmy0901.yuadl.ui.components.UiFormatters
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -661,18 +667,29 @@ internal fun PhotoLightboxDialog(
     }
 }
 
+private sealed class LiveEncoderProbeUiState {
+    data object Idle : LiveEncoderProbeUiState()
+    data object Checking : LiveEncoderProbeUiState()
+    data class Verified(val result: RealEncoderProbeResult) : LiveEncoderProbeUiState()
+    data class Rejected(val result: RealEncoderProbeResult) : LiveEncoderProbeUiState()
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SlideshowComposerSheetContent(
     item: MediaItem,
     photos: List<PhotoAsset>,
+    selectedPhotoVariantIds: Map<String, String>,
     encoderCapabilities: DeviceEncoderCapabilities?,
+    onBuildPreviewPlan: (List<PhotoDimension>, SlideshowComposeOptions, Long?, Triple<Int, Int, String>?) -> SlideshowPlan,
+    onProbeRealEncoder: suspend (EncoderConstraint, Int, Int, Int, Int) -> RealEncoderProbeResult,
     onStartCompose: (SlideshowComposeOptions) -> Unit,
     onDismiss: () -> Unit
 ) {
     val unknown = stringResource(R.string.meta_unknown)
     val hevcAvailable = encoderCapabilities?.supportsHevc ?: true
     var resolutionPreset by remember { mutableStateOf(SlideshowResolutionPreset.ORIGINAL_MAX) }
+    var canvasFitMode by remember { mutableStateOf(SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) }
     var orientation by remember { mutableStateOf(SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) }
     var videoCodec by remember(hevcAvailable) {
         mutableStateOf(if (hevcAvailable) SlideshowVideoCodecPreference.HEVC else SlideshowVideoCodecPreference.H264)
@@ -687,38 +704,90 @@ internal fun SlideshowComposerSheetContent(
             if (hasMusic) MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP else MusicLengthPolicy.NO_AUDIO
         )
     }
+    var allowDownscaleFallback by remember { mutableStateOf(false) }
+    var approvedFallbackSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var rejectedRealProbeSize by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
+    var probeUiState by remember { mutableStateOf<LiveEncoderProbeUiState>(LiveEncoderProbeUiState.Idle) }
+
+    fun resetApprovalAndProbe() {
+        allowDownscaleFallback = false
+        approvedFallbackSize = null
+        rejectedRealProbeSize = null
+    }
 
     val activeConstraint = remember(encoderCapabilities, videoCodec) {
         encoderCapabilities?.pickFor(videoCodec)
     }
     val maxSliderMbps = remember(activeConstraint) {
-        val hwMax = ((activeConstraint?.maxBitrateBps ?: 100_000_000) / 1_000_000).coerceIn(10, 100)
-        hwMax
+        ((activeConstraint?.maxBitrateBps ?: 100_000_000) / 1_000_000).coerceIn(10, 150)
+    }
+
+    val photoDims = remember(photos, selectedPhotoVariantIds) {
+        photos.map { p ->
+            val v = selectedPhotoVariantIds[p.id]?.let { vid -> p.variants.firstOrNull { it.id == vid } } ?: p.bestVariant
+            val w = (v?.width ?: p.effectiveWidth ?: 1080).coerceAtLeast(1)
+            val h = (v?.height ?: p.effectiveHeight ?: 1440).coerceAtLeast(1)
+            PhotoDimension(w, h)
+        }
     }
 
     val currentOptions = remember(
-        resolutionPreset, orientation, videoCodec, fps, bitrateMode, manualMbps, secondsPerPhoto, musicPolicy
+        resolutionPreset, canvasFitMode, orientation, videoCodec, fps, bitrateMode, manualMbps,
+        secondsPerPhoto, musicPolicy, allowDownscaleFallback, approvedFallbackSize, maxSliderMbps
     ) {
         SlideshowComposeOptions(
             secondsPerPhoto = secondsPerPhoto,
             fps = fps,
             musicPolicy = musicPolicy,
             resolutionPreset = resolutionPreset,
+            canvasFitMode = canvasFitMode,
             canvasOrientation = orientation,
             videoCodec = videoCodec,
             bitrateMode = bitrateMode,
-            manualBitrateMbps = manualMbps.coerceIn(5, maxSliderMbps)
+            manualBitrateMbps = manualMbps.coerceIn(5, maxSliderMbps),
+            allowDownscaleFallback = allowDownscaleFallback,
+            approvedFallbackCanvasWidth = approvedFallbackSize?.first,
+            approvedFallbackCanvasHeight = approvedFallbackSize?.second
         )
     }
 
-    val previewPlan = remember(photos, currentOptions, item.audioTrack?.durationMs, activeConstraint) {
-        val dims = photos.map { PhotoDimension(it.effectiveWidth ?: 1080, it.effectiveHeight ?: 1440) }
-        SlideshowPlanCalculator.buildPlan(
-            photoDimensions = dims,
-            options = currentOptions,
-            audioDurationMs = item.audioTrack?.durationMs,
-            encoderConstraint = activeConstraint
+    val previewPlan = remember(photoDims, currentOptions, item.audioTrack?.durationMs, encoderCapabilities, rejectedRealProbeSize) {
+        onBuildPreviewPlan(photoDims, currentOptions, item.audioTrack?.durationMs, rejectedRealProbeSize)
+    }
+
+    // Real-time async MediaCodec configure/start validation for the currently planned canvas
+    LaunchedEffect(
+        activeConstraint?.codecName,
+        previewPlan.canvasWidth,
+        previewPlan.canvasHeight,
+        previewPlan.fps,
+        previewPlan.videoBitrateBps,
+        previewPlan.isBlockedByHardware
+    ) {
+        val constraint = activeConstraint
+        if (constraint == null || previewPlan.isBlockedByHardware) {
+            probeUiState = LiveEncoderProbeUiState.Idle
+            return@LaunchedEffect
+        }
+        probeUiState = LiveEncoderProbeUiState.Checking
+        val probe = onProbeRealEncoder(
+            constraint,
+            previewPlan.canvasWidth,
+            previewPlan.canvasHeight,
+            previewPlan.fps,
+            previewPlan.videoBitrateBps
         )
+        if (probe.supported) {
+            probeUiState = LiveEncoderProbeUiState.Verified(probe)
+        } else {
+            probeUiState = LiveEncoderProbeUiState.Rejected(probe)
+            // Feed rejection back into planner so candidate flow activates without silent downgrade!
+            if (rejectedRealProbeSize?.first != probe.width || rejectedRealProbeSize?.second != probe.height) {
+                allowDownscaleFallback = false
+                approvedFallbackSize = null
+                rejectedRealProbeSize = Triple(probe.width, probe.height, "${probe.stage}: ${probe.detail}")
+            }
+        }
     }
 
     Column(
@@ -763,7 +832,7 @@ internal fun SlideshowComposerSheetContent(
             fontWeight = FontWeight.Medium
         )
 
-        // 1. Output Resolution Preset
+        // 1. Output Resolution Preset (mutually consistent with Canvas Fit Mode!)
         Text(stringResource(R.string.slideshow_resolution_label), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             listOf(
@@ -775,13 +844,69 @@ internal fun SlideshowComposerSheetContent(
             ).forEach { (preset, label) ->
                 FilterChip(
                     selected = resolutionPreset == preset,
-                    onClick = { resolutionPreset = preset },
+                    onClick = {
+                        resolutionPreset = preset
+                        canvasFitMode = if (preset == SlideshowResolutionPreset.ORIGINAL_MAX) {
+                            SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+                        } else if (canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) {
+                            SlideshowCanvasFitMode.FIT_CANVAS
+                        } else {
+                            canvasFitMode
+                        }
+                        resetApprovalAndProbe()
+                    },
                     label = { Text(label) }
                 )
             }
         }
+        if (resolutionPreset != SlideshowResolutionPreset.ORIGINAL_MAX) {
+            Text(
+                text = stringResource(R.string.slideshow_fixed_preset_rule_note),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
-        // 2. Canvas Aspect / Orientation
+        // 2. Canvas Fit Mode (1:1 Original Pixel Preservation vs Fit vs Explicit Fill-Crop)
+        Text(stringResource(R.string.slideshow_fit_mode_label), style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterChip(
+                selected = canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+                onClick = {
+                    resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+                    resetApprovalAndProbe()
+                },
+                label = { Text(stringResource(R.string.slideshow_fit_preserve_original)) }
+            )
+            FilterChip(
+                selected = canvasFitMode == SlideshowCanvasFitMode.FIT_CANVAS,
+                onClick = {
+                    canvasFitMode = SlideshowCanvasFitMode.FIT_CANVAS
+                    resetApprovalAndProbe()
+                },
+                label = { Text(stringResource(R.string.slideshow_fit_canvas)) }
+            )
+            FilterChip(
+                selected = canvasFitMode == SlideshowCanvasFitMode.FILL_CANVAS_CROP,
+                onClick = {
+                    canvasFitMode = SlideshowCanvasFitMode.FILL_CANVAS_CROP
+                    resetApprovalAndProbe()
+                },
+                label = { Text(stringResource(R.string.slideshow_fit_fill_crop)) }
+            )
+        }
+        Text(
+            text = when (canvasFitMode) {
+                SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS -> stringResource(R.string.slideshow_fit_preserve_desc)
+                SlideshowCanvasFitMode.FIT_CANVAS -> stringResource(R.string.slideshow_fit_canvas_desc)
+                SlideshowCanvasFitMode.FILL_CANVAS_CROP -> stringResource(R.string.slideshow_fit_fill_crop_desc)
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // 3. Canvas Aspect / Orientation
         Text(stringResource(R.string.slideshow_orientation_label), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             listOf(
@@ -794,24 +919,44 @@ internal fun SlideshowComposerSheetContent(
             ).forEach { (orient, label) ->
                 FilterChip(
                     selected = orientation == orient,
-                    onClick = { orientation = orient },
+                    onClick = {
+                        orientation = orient
+                        resetApprovalAndProbe()
+                    },
                     label = { Text(label) }
                 )
             }
         }
+        if (orientation == SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS &&
+            canvasFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+        ) {
+            Text(
+                text = stringResource(R.string.slideshow_auto_aspect_1to1_note),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
-        // 3. Video Codec (Hardware Capability Queried)
+        // 4. Video Codec (Hardware Capability Queried)
         Text(stringResource(R.string.slideshow_codec_label), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = videoCodec == SlideshowVideoCodecPreference.HEVC,
-                onClick = { if (hevcAvailable) videoCodec = SlideshowVideoCodecPreference.HEVC },
+                onClick = {
+                    if (hevcAvailable) {
+                        videoCodec = SlideshowVideoCodecPreference.HEVC
+                        resetApprovalAndProbe()
+                    }
+                },
                 enabled = hevcAvailable,
                 label = { Text("HEVC (H.265)") }
             )
             FilterChip(
                 selected = videoCodec == SlideshowVideoCodecPreference.H264,
-                onClick = { videoCodec = SlideshowVideoCodecPreference.H264 },
+                onClick = {
+                    videoCodec = SlideshowVideoCodecPreference.H264
+                    resetApprovalAndProbe()
+                },
                 label = { Text("H.264 (AVC)") }
             )
         }
@@ -823,19 +968,22 @@ internal fun SlideshowComposerSheetContent(
             )
         }
 
-        // 4. Frame Rate (FPS)
+        // 5. Frame Rate (FPS)
         Text(stringResource(R.string.slideshow_fps_label), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(24, 30, 60).forEach { f ->
                 FilterChip(
                     selected = fps == f,
-                    onClick = { fps = f },
+                    onClick = {
+                        fps = f
+                        resetApprovalAndProbe()
+                    },
                     label = { Text("$f FPS") }
                 )
             }
         }
 
-        // 5. Bitrate (Auto High vs Manual 5..100 Mbps clamped to hardware)
+        // 6. Bitrate (Auto High vs Manual clamped to hardware)
         Text(stringResource(R.string.slideshow_bitrate_label), style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
@@ -857,7 +1005,7 @@ internal fun SlideshowComposerSheetContent(
             )
         }
 
-        // 6. Seconds per photo
+        // 7. Seconds per photo
         if (musicPolicy != MusicLengthPolicy.MATCH_MUSIC_DURATION) {
             Text(
                 text = stringResource(R.string.slideshow_duration_label),
@@ -875,7 +1023,7 @@ internal fun SlideshowComposerSheetContent(
             }
         }
 
-        // 7. Music length policy
+        // 8. Music length policy
         if (hasMusic) {
             Text(
                 text = stringResource(R.string.slideshow_music_policy_label),
@@ -899,7 +1047,7 @@ internal fun SlideshowComposerSheetContent(
             }
         }
 
-        // Live validated hardware preview summary
+        // Live validated hardware preview summary (planned canvas, max source, rendered range, scale/crop, encoder, duration, bitrate & size)
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
             shape = RoundedCornerShape(10.dp),
@@ -924,17 +1072,104 @@ internal fun SlideshowComposerSheetContent(
                 )
                 Text(
                     text = stringResource(
+                        R.string.slideshow_preview_max_source,
+                        previewPlan.maxSourceWidth,
+                        previewPlan.maxSourceHeight
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val renderedText = if (previewPlan.minRenderedWidth == previewPlan.maxRenderedWidth &&
+                    previewPlan.minRenderedHeight == previewPlan.maxRenderedHeight
+                ) {
+                    stringResource(
+                        R.string.slideshow_preview_rendered_single,
+                        previewPlan.minRenderedWidth,
+                        previewPlan.minRenderedHeight
+                    )
+                } else {
+                    stringResource(
+                        R.string.slideshow_preview_rendered_range,
+                        previewPlan.minRenderedWidth,
+                        previewPlan.minRenderedHeight,
+                        previewPlan.maxRenderedWidth,
+                        previewPlan.maxRenderedHeight
+                    )
+                }
+                Text(
+                    text = renderedText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val scaleText = when {
+                    previewPlan.allExact1To1 -> stringResource(R.string.slideshow_preview_scale_1to1)
+                    previewPlan.anyCropped -> stringResource(
+                        R.string.slideshow_preview_scale_cropped,
+                        fmtPercent(previewPlan.minEffectiveScale),
+                        fmtPercent(previewPlan.minPixelRetentionRatio)
+                    )
+                    else -> stringResource(
+                        R.string.slideshow_preview_scale_scaled,
+                        fmtPercent(previewPlan.minEffectiveScale),
+                        fmtPercent(previewPlan.maxEffectiveScale),
+                        fmtPercent(previewPlan.minPixelRetentionRatio)
+                    )
+                }
+                Text(
+                    text = scaleText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (previewPlan.allExact1To1) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (previewPlan.allExact1To1) FontWeight.Medium else FontWeight.Normal
+                )
+                val hwTag = when {
+                    activeConstraint == null -> ""
+                    activeConstraint.isHardwareAccelerated -> " (${stringResource(R.string.slideshow_encoder_hw_tag)})"
+                    else -> " (${stringResource(R.string.slideshow_encoder_sw_tag)})"
+                }
+                Text(
+                    text = stringResource(
                         R.string.slideshow_preview_encoder,
-                        activeConstraint?.codecName ?: codecDisplay,
+                        "${activeConstraint?.codecName ?: codecDisplay}$hwTag",
                         UiFormatters.formatFileSize(previewPlan.estimatedFileSizeBytes, unknown)
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                val glLimits = encoderCapabilities?.glLimits
+                if (glLimits != null && glLimits.probed) {
+                    Text(
+                        text = stringResource(
+                            R.string.slideshow_preview_gl_limits,
+                            glLimits.maxTextureSize,
+                            glLimits.maxViewportWidth,
+                            glLimits.maxViewportHeight
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                when (val ps = probeUiState) {
+                    is LiveEncoderProbeUiState.Checking -> Text(
+                        text = stringResource(R.string.slideshow_preview_probe_checking),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    is LiveEncoderProbeUiState.Verified -> Text(
+                        text = stringResource(R.string.slideshow_preview_probe_passed),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    is LiveEncoderProbeUiState.Rejected -> Text(
+                        text = stringResource(R.string.slideshow_preview_probe_rejected, ps.result.detail),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    LiveEncoderProbeUiState.Idle -> Unit
+                }
                 Text(
                     text = stringResource(
                         R.string.slideshow_estimated_duration,
-                        UiFormatters.formatDuration(previewPlan.totalDurationMs, unknown)
+                        UiFormatters.formatDurationPrecise(previewPlan.totalDurationMs, unknown)
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -942,8 +1177,167 @@ internal fun SlideshowComposerSheetContent(
             }
         }
 
-        // Explicit non-silent hardware adjustment warnings
-        if (previewPlan.adjustments.isNotEmpty()) {
+        // Approved downscale consent banner (when user explicitly selected a fallback candidate)
+        if (previewPlan.usedApprovedDownscaleFallback) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.slideshow_approved_downscale_banner,
+                            "${previewPlan.requestedCanvasWidth}x${previewPlan.requestedCanvasHeight}",
+                            "${previewPlan.canvasWidth}x${previewPlan.canvasHeight}",
+                            fmtPercent(previewPlan.minEffectiveScale),
+                            fmtPercent(previewPlan.minPixelRetentionRatio)
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    TextButton(onClick = { resetApprovalAndProbe() }) {
+                        Text(stringResource(R.string.slideshow_revoke_downscale_approval))
+                    }
+                }
+            }
+        }
+
+        // Non-silent hardware unsupported block + alternatives + capability-checked downscale candidates
+        val block = previewPlan.blockInfo
+        if (previewPlan.isBlockedByHardware && block != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Default.Warning, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = stringResource(R.string.slideshow_block_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text(
+                        text = stringResource(
+                            R.string.slideshow_block_requested_size,
+                            "${block.requestedCanvasWidth}x${block.requestedCanvasHeight}",
+                            localizeUnsupportedReason(block.reason)
+                        ),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (block.detail.isNotBlank()) {
+                        Text(
+                            text = block.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    // 1:1 preserving alternatives (Auto aspect / lower FPS / other codec)
+                    if (block.autoAspectCanvasIfSupported != null ||
+                        block.suggestedLowerFps != null ||
+                        block.suggestedOtherCodec != null
+                    ) {
+                        Text(
+                            text = stringResource(R.string.slideshow_block_keep_1to1_suggestions),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            block.autoAspectCanvasIfSupported?.let { (aw, ah) ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        orientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS
+                                        resetApprovalAndProbe()
+                                    }
+                                ) {
+                                    Text(stringResource(R.string.slideshow_block_switch_auto_aspect, aw, ah))
+                                }
+                            }
+                            block.suggestedLowerFps?.let { lowerFps ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        fps = lowerFps
+                                        resetApprovalAndProbe()
+                                    }
+                                ) {
+                                    Text(stringResource(R.string.slideshow_block_switch_fps, lowerFps))
+                                }
+                            }
+                            block.suggestedOtherCodec?.let { altCodec ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        videoCodec = altCodec
+                                        resetApprovalAndProbe()
+                                    }
+                                ) {
+                                    val cName = if (altCodec == SlideshowVideoCodecPreference.HEVC) "HEVC" else "H.264"
+                                    Text(stringResource(R.string.slideshow_block_switch_codec, cName))
+                                }
+                            }
+                        }
+                    }
+
+                    // Explicit-consent downscale candidates
+                    if (block.candidates.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.slideshow_block_candidates_title),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        block.candidates.forEach { cand ->
+                            OutlinedButton(
+                                onClick = {
+                                    allowDownscaleFallback = true
+                                    approvedFallbackSize = cand.canvasWidth to cand.canvasHeight
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.slideshow_block_candidate_item,
+                                        cand.canvasWidth,
+                                        cand.canvasHeight,
+                                        fmtPercent(cand.minEffectiveScale),
+                                        fmtPercent(cand.minPixelRetentionRatio),
+                                        UiFormatters.formatFileSize(cand.estimatedFileSizeBytes, unknown)
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                        Text(
+                            text = stringResource(R.string.slideshow_block_candidate_disclaimer),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.slideshow_block_no_candidates),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+
+        // Explicit non-silent adjustment notices (non-blocking)
+        val nonBlockAdjustments = previewPlan.adjustments.filter {
+            it.code != com.hmy0901.yuadl.core.media.PlanAdjustmentCode.CANVAS_BLOCKED_HARDWARE_UNSUPPORTED &&
+                it.code != com.hmy0901.yuadl.core.media.PlanAdjustmentCode.USER_APPROVED_DOWNSCALE_FALLBACK
+        }
+        if (nonBlockAdjustments.isNotEmpty()) {
             Surface(
                 color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
                 shape = RoundedCornerShape(8.dp),
@@ -961,7 +1355,7 @@ internal fun SlideshowComposerSheetContent(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    previewPlan.adjustments.forEach { adj ->
+                    nonBlockAdjustments.forEach { adj ->
                         Text(
                             text = "• ${adj.requested} → ${adj.actual} (${adj.code.name})",
                             style = MaterialTheme.typography.labelSmall
@@ -985,6 +1379,7 @@ internal fun SlideshowComposerSheetContent(
             }
             Button(
                 onClick = { onStartCompose(currentOptions) },
+                enabled = !previewPlan.isBlockedByHardware && probeUiState !is LiveEncoderProbeUiState.Checking,
                 modifier = Modifier.weight(1.4f)
             ) {
                 Icon(Icons.Default.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -994,6 +1389,20 @@ internal fun SlideshowComposerSheetContent(
         }
     }
 }
+
+@Composable
+private fun localizeUnsupportedReason(reason: SizeUnsupportedReason): String = when (reason) {
+    SizeUnsupportedReason.EXCEEDS_WIDTH_RANGE -> stringResource(R.string.slideshow_block_reason_width)
+    SizeUnsupportedReason.EXCEEDS_HEIGHT_RANGE -> stringResource(R.string.slideshow_block_reason_height)
+    SizeUnsupportedReason.ALIGNMENT_MISMATCH -> stringResource(R.string.slideshow_block_reason_alignment)
+    SizeUnsupportedReason.EXCEEDS_SIZE_OR_RATE_LIMIT -> stringResource(R.string.slideshow_block_reason_rate)
+    SizeUnsupportedReason.EXCEEDS_GL_VIEWPORT_LIMIT -> stringResource(R.string.slideshow_block_reason_gl)
+    SizeUnsupportedReason.DIMENSION_OVERFLOW -> stringResource(R.string.slideshow_block_reason_overflow)
+    SizeUnsupportedReason.CODEC_CONFIGURE_REJECTED -> stringResource(R.string.slideshow_block_reason_configure)
+    else -> stringResource(R.string.slideshow_block_reason_generic)
+}
+
+private fun fmtPercent(ratio: Double): String = String.format(Locale.US, "%.1f%%", ratio * 100.0)
 
 @Composable
 private fun NotePill(text: String, primary: Boolean) {

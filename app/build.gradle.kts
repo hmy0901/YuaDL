@@ -26,8 +26,8 @@ android {
         applicationId = "com.hmy0901.yuadl"
         minSdk = 31
         targetSdk = 36
-        versionCode = 10006
-        versionName = "0.1.0-beta.6"
+        versionCode = 10007
+        versionName = "0.1.0-beta.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
