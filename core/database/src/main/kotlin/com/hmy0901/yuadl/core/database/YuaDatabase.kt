@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [DownloadTaskEntity::class, HistoryEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class YuaDatabase : RoomDatabase() {
@@ -88,10 +88,36 @@ abstract class YuaDatabase : RoomDatabase() {
         }
 
         /**
+         * Non-destructive migration from v4 (Beta.7) to v5 (Beta.8):
+         * adds motion photo pairing & output metadata, companion URI/filename on history,
+         * staged progress stage label, and transfer telemetry summary while preserving 100%
+         * of Beta.1–Beta.7 download queue & history rows.
+         */
+        val MIGRATION_4_5_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE download_tasks ADD COLUMN pairId TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN motionType TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN motionOutputMode TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN motionVideoUrl TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN motionBackupUrlsJson TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN telemetrySummary TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN progressStage TEXT",
+            "ALTER TABLE download_history ADD COLUMN pairId TEXT",
+            "ALTER TABLE download_history ADD COLUMN motionType TEXT",
+            "ALTER TABLE download_history ADD COLUMN companionUri TEXT",
+            "ALTER TABLE download_history ADD COLUMN companionFileName TEXT"
+        )
+
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                MIGRATION_4_5_STATEMENTS.forEach { sql -> db.execSQL(sql) }
+            }
+        }
+
+        /**
          * Explicit migrations array. Never enable fallbackToDestructiveMigration() in production
          * so in-app updates ALWAYS preserve user download queue and history.
          */
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         @Volatile
         private var instance: YuaDatabase? = null

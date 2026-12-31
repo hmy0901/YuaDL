@@ -58,9 +58,22 @@ enum class SlideshowBitrateMode {
 
 @Serializable
 enum class SlideshowCanvasFitMode {
+    PRESERVE_QUALITY_UNIFIED_DISPLAY,
     PRESERVE_ORIGINAL_PIXELS,
     FIT_CANVAS,
     FILL_CANVAS_CROP
+}
+
+@Serializable
+enum class MotionSlideshowPolicy {
+    LOOP_OR_TRIM_TO_SLIDE_DURATION,
+    USE_STILL_FRAME_ONLY
+}
+
+@Serializable
+enum class MotionAudioPolicy {
+    MUTE_MOTION_KEEP_BGM,
+    KEEP_MOTION_AUDIO_WHEN_NO_BGM
 }
 
 @Serializable
@@ -69,7 +82,7 @@ data class SlideshowComposeOptions(
     val musicPolicy: MusicLengthPolicy = MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP,
     val fps: Int = 30,
     val resolutionPreset: SlideshowResolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
-    val canvasFitMode: SlideshowCanvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+    val canvasFitMode: SlideshowCanvasFitMode = SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY,
     val canvasOrientation: SlideshowCanvasOrientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
     val videoCodec: SlideshowVideoCodecPreference = SlideshowVideoCodecPreference.HEVC,
     val bitrateMode: SlideshowBitrateMode = SlideshowBitrateMode.AUTO_HIGH,
@@ -77,7 +90,9 @@ data class SlideshowComposeOptions(
     val allowDownscaleFallback: Boolean = false,
     val approvedFallbackCanvasWidth: Int? = null,
     val approvedFallbackCanvasHeight: Int? = null,
-    val maxShortEdge: Int = 2160
+    val maxShortEdge: Int = 2160,
+    val motionPolicy: MotionSlideshowPolicy = MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION,
+    val motionAudioPolicy: MotionAudioPolicy = MotionAudioPolicy.MUTE_MOTION_KEEP_BGM
 )
 
 /**
@@ -119,6 +134,8 @@ enum class StreamDeliveryType {
     HLS_M3U8,
     IMAGE_ASSET,
     AUDIO_ASSET,
+    MOTION_PHOTO_PAIR,
+    MOTION_PHOTO_SINGLE,
     LOCAL_SLIDESHOW_SYNTH,
     UNKNOWN
 }
@@ -446,7 +463,65 @@ enum class ExtractionNoticeCode {
     PARTIAL_MOOV_PROBED,
     PHOTO_POST_NO_PLATFORM_VIDEO,
     DOUYIN_PARTIAL_ORIGINAL_IMAGES,
-    MIXED_MEDIA_POST_DETECTED
+    MIXED_MEDIA_POST_DETECTED,
+    MOTION_PHOTOS_DETECTED,
+    MOTION_PHOTO_SOURCE_UNAVAILABLE
+}
+
+@Serializable
+enum class MotionAssetType {
+    STATIC_IMAGE,
+    ANIMATED_GIF,
+    ANIMATED_WEBP,
+    ANIMATED_APNG,
+    ANIMATED_HEIF,
+    LIVE_PHOTO_PAIR,
+    SINGLE_FILE_MOTION_PHOTO,
+    MOTION_UNAVAILABLE
+}
+
+@Serializable
+enum class MotionDownloadMode {
+    COMPLETE_MOTION_PHOTO,
+    STATIC_IMAGE_ONLY,
+    MOTION_VIDEO_ONLY,
+    ORIGINAL_ANIMATED_FILE
+}
+
+@Serializable
+enum class MotionPhotoOutputMode {
+    PAIRED_STILL_AND_VIDEO,
+    EXPERIMENTAL_SINGLE_FILE_MOTION_PHOTO
+}
+
+@Serializable
+data class MotionVideoVariant(
+    val id: String,
+    val label: String,
+    val url: String,
+    val backupUrls: List<String> = emptyList(),
+    val videoUri: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val resolutionSource: ValueSource = ValueSource.DECLARED,
+    val fps: Double? = null,
+    val durationMs: Long? = null,
+    val videoCodec: VideoCodec = VideoCodec.UNKNOWN,
+    val videoBitDepth: Int? = null,
+    val bitrateBps: Long? = null,
+    val fileSizeBytes: Long? = null,
+    val hasAudio: Boolean? = null,
+    val container: String = "mp4",
+    val mimeType: String = "video/mp4",
+    val isMasterSource: Boolean = false,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val sourceNote: String? = null
+) {
+    val resolutionText: String?
+        get() = if (width != null && height != null && width > 0 && height > 0) "${width}x${height}" else null
+
+    val isDirectUrlSafeToCopy: Boolean
+        get() = SafeDirectUrlPolicy.evaluate(url, httpHeaders).isSafe
 }
 
 @Serializable
@@ -491,15 +566,42 @@ data class PhotoAsset(
     val isAnimatedGif: Boolean = false,
     val livePhotoVideoUrl: String? = null,
     val livePhotoHeaders: Map<String, String> = emptyMap(),
-    val variants: List<ImageVariant> = emptyList()
+    val variants: List<ImageVariant> = emptyList(),
+    val itemId: String? = null,
+    val pairId: String? = null,
+    val motionType: MotionAssetType = when {
+        isAnimatedGif -> MotionAssetType.ANIMATED_GIF
+        !livePhotoVideoUrl.isNullOrBlank() -> MotionAssetType.LIVE_PHOTO_PAIR
+        else -> MotionAssetType.STATIC_IMAGE
+    },
+    val clipType: Int? = null,
+    val motionVariants: List<MotionVideoVariant> = emptyList(),
+    val motionUnavailableReason: String? = null,
+    val animationFrameCount: Int? = null,
+    val animationDurationMs: Long? = null,
+    val animationLoopCount: Int? = null
 ) {
     val bestVariant: ImageVariant? get() = variants.firstOrNull()
+    val bestMotionVariant: MotionVideoVariant? get() = motionVariants.firstOrNull()
     val effectiveWidth: Int? get() = bestVariant?.width ?: width
     val effectiveHeight: Int? get() = bestVariant?.height ?: height
     val effectiveFormat: String? get() = bestVariant?.format
     val effectiveMimeType: String? get() = bestVariant?.mimeType
     val effectiveSizeBytes: Long? get() = bestVariant?.fileSizeBytes
     val previewUrl: String? get() = thumbnailUrl ?: bestVariant?.url
+    val effectiveMotionVideoUrl: String? get() = bestMotionVariant?.url ?: livePhotoVideoUrl
+    val hasMotionVideo: Boolean get() = !effectiveMotionVideoUrl.isNullOrBlank()
+    val isSingleAnimatedImage: Boolean
+        get() = motionType == MotionAssetType.ANIMATED_GIF ||
+            motionType == MotionAssetType.ANIMATED_WEBP ||
+            motionType == MotionAssetType.ANIMATED_APNG ||
+            motionType == MotionAssetType.ANIMATED_HEIF ||
+            motionType == MotionAssetType.SINGLE_FILE_MOTION_PHOTO ||
+            isAnimatedGif
+    val isMotionAsset: Boolean
+        get() = motionType != MotionAssetType.STATIC_IMAGE && motionType != MotionAssetType.MOTION_UNAVAILABLE
+    val isMotionUnavailable: Boolean
+        get() = motionType == MotionAssetType.MOTION_UNAVAILABLE
 }
 
 @Serializable
@@ -556,6 +658,12 @@ data class MediaItem(
 
     val photoCount: Int
         get() = photos.size
+
+    val motionPhotoCount: Int
+        get() = photos.count { it.isMotionAsset }
+
+    val motionUnavailableCount: Int
+        get() = photos.count { it.isMotionUnavailable }
 }
 
 @Serializable
@@ -585,14 +693,67 @@ enum class CodecPreference {
 @Serializable
 enum class DownloadStatus {
     QUEUED,
+    RESOLVING,
+    PROBING,
     DOWNLOADING,
     PAUSED,
     MUXING,
+    PACKAGING,
     COMPOSING,
     VERIFYING,
+    SAVING,
     COMPLETED,
     FAILED,
     CANCELLED
+}
+
+@Serializable
+data class TransferStageTiming(
+    val stage: String,
+    val durationMs: Long,
+    val bytes: Long = 0L,
+    val detail: String? = null
+)
+
+@Serializable
+data class TransferTelemetrySummary(
+    val totalWallMs: Long = 0L,
+    val networkTransferMs: Long = 0L,
+    val dnsMs: Long = 0L,
+    val connectMs: Long = 0L,
+    val tlsMs: Long = 0L,
+    val ttfbMs: Long = 0L,
+    val retryWaitMs: Long = 0L,
+    val verifyMs: Long = 0L,
+    val packageOrComposeMs: Long = 0L,
+    val saveExportMs: Long = 0L,
+    val bytesTransferred: Long = 0L,
+    val effectiveThroughputBytesPerSec: Long = 0L,
+    val requestCount: Int = 0,
+    val retryCount: Int = 0,
+    val cacheHitCount: Int = 0,
+    val segmentCount: Int = 1,
+    val protocol: String = "",
+    val httpStatuses: Map<Int, Int> = emptyMap(),
+    val errorCategory: String? = null,
+    val stages: List<TransferStageTiming> = emptyList()
+) {
+    fun toSanitizedDiagnosticBlock(): String = DiagnosticsSanitizer.sanitize(
+        buildString {
+            appendLine("--- Transfer Telemetry (Monotonic Clock) ---")
+            appendLine("totalWallMs=$totalWallMs bytes=$bytesTransferred throughputBps=$effectiveThroughputBytesPerSec reqs=$requestCount retries=$retryCount cacheHits=$cacheHitCount segments=$segmentCount proto=$protocol")
+            appendLine("phaseMs: dns=$dnsMs connect=$connectMs tls=$tlsMs ttfb=$ttfbMs netTransfer=$networkTransferMs retryWait=$retryWaitMs verify=$verifyMs packageCompose=$packageOrComposeMs saveExport=$saveExportMs")
+            if (httpStatuses.isNotEmpty()) {
+                appendLine("httpStatuses=${httpStatuses.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }}")
+            }
+            if (!errorCategory.isNullOrBlank()) {
+                appendLine("errorCategory=$errorCategory")
+            }
+            if (stages.isNotEmpty()) {
+                appendLine("stages=${stages.joinToString("; ") { "${it.stage}:${it.durationMs}ms" + (if (it.bytes > 0) "(${it.bytes}B)" else "") }}")
+            }
+        }
+    )
 }
 
 @Serializable

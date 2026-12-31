@@ -39,6 +39,8 @@ import androidx.compose.ui.unit.dp
 import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.R
 import com.hmy0901.yuadl.core.model.CodecPreference
+import com.hmy0901.yuadl.core.model.MotionDownloadMode
+import com.hmy0901.yuadl.core.model.MotionPhotoOutputMode
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
@@ -67,6 +69,9 @@ fun SettingsScreen(
     onPickSafDirectory: () -> Unit,
     onFilenameTemplateChange: (String) -> Unit,
     onConcurrentChange: (Int) -> Unit,
+    onSegmentedDownloadChange: (Boolean) -> Unit,
+    onMotionDownloadModeChange: (MotionDownloadMode) -> Unit,
+    onMotionOutputModeChange: (MotionPhotoOutputMode) -> Unit,
     onWifiOnlyChange: (Boolean) -> Unit,
     onClearStagingCache: () -> Unit,
     onSignInPlatform: (Platform) -> Unit,
@@ -202,9 +207,59 @@ fun SettingsScreen(
                 Slider(
                     value = settings.maxConcurrentDownloads.toFloat(),
                     onValueChange = { onConcurrentChange(it.roundToInt()) },
-                    valueRange = 1f..6f,
-                    steps = 4
+                    valueRange = 1f..8f,
+                    steps = 6
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(stringResource(R.string.settings_segmented_download), style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = stringResource(R.string.settings_segmented_download_desc),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = settings.enableSegmentedDownload, onCheckedChange = onSegmentedDownloadChange)
+                }
+                HorizontalDivider()
+                Text(stringResource(R.string.motion_download_mode_label), style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(
+                        MotionDownloadMode.COMPLETE_MOTION_PHOTO to R.string.motion_mode_complete,
+                        MotionDownloadMode.STATIC_IMAGE_ONLY to R.string.motion_mode_static_only,
+                        MotionDownloadMode.MOTION_VIDEO_ONLY to R.string.motion_mode_video_only,
+                        MotionDownloadMode.ORIGINAL_ANIMATED_FILE to R.string.motion_mode_original_animated
+                    ).forEach { (mode, resId) ->
+                        FilterChip(
+                            selected = settings.motionDownloadMode == mode,
+                            onClick = { onMotionDownloadModeChange(mode) },
+                            label = { Text(stringResource(resId)) }
+                        )
+                    }
+                }
+                Text(stringResource(R.string.motion_output_mode_label), style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FilterChip(
+                        selected = settings.motionPhotoOutputMode == MotionPhotoOutputMode.PAIRED_STILL_AND_VIDEO,
+                        onClick = { onMotionOutputModeChange(MotionPhotoOutputMode.PAIRED_STILL_AND_VIDEO) },
+                        label = { Text(stringResource(R.string.motion_output_paired)) }
+                    )
+                    FilterChip(
+                        selected = settings.motionPhotoOutputMode == MotionPhotoOutputMode.EXPERIMENTAL_SINGLE_FILE_MOTION_PHOTO,
+                        onClick = { onMotionOutputModeChange(MotionPhotoOutputMode.EXPERIMENTAL_SINGLE_FILE_MOTION_PHOTO) },
+                        label = { Text(stringResource(R.string.motion_output_single_experimental)) }
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.motion_output_experimental_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                HorizontalDivider()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

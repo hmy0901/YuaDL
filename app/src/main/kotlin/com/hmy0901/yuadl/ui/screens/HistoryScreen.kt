@@ -72,6 +72,7 @@ fun HistoryScreen(
     items: List<HistoryEntity>,
     onQueryChange: (String) -> Unit,
     onPlay: (HistoryEntity) -> Unit,
+    onOpenCompanionVideo: (String) -> Unit = {},
     onShare: (HistoryEntity) -> Unit,
     onOpenOriginalUrl: (String) -> Unit,
     onReparseAndDownload: (String) -> Unit,
@@ -207,6 +208,7 @@ fun HistoryScreen(
             HistoryDetailSheetContent(
                 entity = detailEntity,
                 onOpenMedia = onPlay,
+                onOpenCompanionVideo = onOpenCompanionVideo,
                 onShareMedia = onShare,
                 onOpenOriginalUrl = onOpenOriginalUrl,
                 onReparseAndDownload = { url ->
@@ -292,6 +294,7 @@ private fun HistoryItemCard(
     val context = LocalContext.current
     val unknown = stringResource(R.string.meta_unknown)
     val mediaType = entity.mediaType.uppercase()
+    val isMotionPhoto = mediaType == DownloadOrchestrator.MEDIA_TYPE_MOTION_PHOTO
     val isImage = mediaType == DownloadOrchestrator.MEDIA_TYPE_IMAGE
     val isAudio = mediaType == DownloadOrchestrator.MEDIA_TYPE_AUDIO
     val isSynth = entity.isLocallySynthesized || mediaType == DownloadOrchestrator.MEDIA_TYPE_SYNTH_VIDEO
@@ -349,20 +352,21 @@ private fun HistoryItemCard(
                     ) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             val typePill = when {
+                                isMotionPhoto -> stringResource(R.string.media_type_motion_photo)
                                 isImage -> stringResource(R.string.media_type_image)
                                 isAudio -> stringResource(R.string.media_type_audio)
                                 isSynth -> stringResource(R.string.media_type_synth_video)
                                 else -> stringResource(R.string.media_type_video)
                             }
                             Surface(
-                                color = if (isSynth) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+                                color = if (isSynth || isMotionPhoto) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Text(
                                     text = typePill,
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (isSynth) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
+                                    color = if (isSynth || isMotionPhoto) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
                                 )
                             }
                         }

@@ -12,8 +12,10 @@ plugins {
 subprojects {
     tasks.withType<Test>().configureEach {
         systemProperty("yuadl.liveTests", System.getProperty("yuadl.liveTests") ?: "false")
+        systemProperty("yuadl.perfBench", System.getProperty("yuadl.perfBench") ?: "false")
         testLogging {
-            showStandardStreams = System.getProperty("yuadl.liveTests") == "true"
+            showStandardStreams = System.getProperty("yuadl.liveTests") == "true" ||
+                System.getProperty("yuadl.perfBench") == "true"
         }
     }
 }

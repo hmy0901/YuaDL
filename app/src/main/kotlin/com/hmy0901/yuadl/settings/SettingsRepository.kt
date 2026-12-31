@@ -11,8 +11,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.hmy0901.yuadl.core.downloader.FilenameFormatter
 import com.hmy0901.yuadl.core.model.CodecPreference
+import com.hmy0901.yuadl.core.model.MotionDownloadMode
+import com.hmy0901.yuadl.core.model.MotionPhotoOutputMode
 import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -60,7 +63,11 @@ data class AppSettings(
     val storageMode: StorageLocationMode = StorageLocationMode.MEDIA_STORE,
     val safTreeUri: String? = null,
     val filenameTemplate: String = FilenameFormatter.DEFAULT_TEMPLATE,
-    val maxConcurrentDownloads: Int = 3,
+    val maxConcurrentDownloads: Int = 4,
+    val enableSegmentedDownload: Boolean = true,
+    val motionDownloadMode: MotionDownloadMode = MotionDownloadMode.COMPLETE_MOTION_PHOTO,
+    val motionPhotoOutputMode: MotionPhotoOutputMode = MotionPhotoOutputMode.PAIRED_STILL_AND_VIDEO,
+    val preferredSlideshowFitMode: SlideshowCanvasFitMode? = null,
     val wifiOnlyDownloads: Boolean = false,
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -68,7 +75,14 @@ data class AppSettings(
     val updateChannel: UpdateChannel = UpdateChannel.BETA,
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheckEpochMs: Long = 0L
-)
+) {
+    /**
+     * Resolves the effective slideshow fit mode: defaults to PRESERVE_QUALITY_UNIFIED_DISPLAY
+     * when unset, while strictly honoring any previously saved user choice on upgrade.
+     */
+    val effectiveSlideshowFitMode: SlideshowCanvasFitMode
+        get() = preferredSlideshowFitMode ?: SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY
+}
 
 class SettingsRepository(private val context: Context) {
     private object Keys {
@@ -79,6 +93,10 @@ class SettingsRepository(private val context: Context) {
         val SAF_URI = stringPreferencesKey("saf_tree_uri")
         val FILENAME_TEMPLATE = stringPreferencesKey("filename_template")
         val MAX_CONCURRENT = intPreferencesKey("max_concurrent")
+        val ENABLE_SEGMENTED = booleanPreferencesKey("enable_segmented_download")
+        val MOTION_DOWNLOAD_MODE = stringPreferencesKey("motion_download_mode")
+        val MOTION_OUTPUT_MODE = stringPreferencesKey("motion_output_mode")
+        val SLIDESHOW_FIT_MODE = stringPreferencesKey("slideshow_fit_mode")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val LANGUAGE = stringPreferencesKey("app_language")
         val THEME = stringPreferencesKey("theme_mode")
@@ -89,6 +107,9 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { p ->
+        val savedFitMode = p[Keys.SLIDESHOW_FIT_MODE]?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { SlideshowCanvasFitMode.valueOf(raw) }.getOrNull()
+        }
         AppSettings(
             selectionStrategy = enumOrDefault(p[Keys.STRATEGY], SelectionStrategy.HIGHEST_OVERALL),
             qualityPreference = enumOrDefault(p[Keys.QUALITY], QualityPreference.BEST),
@@ -96,7 +117,11 @@ class SettingsRepository(private val context: Context) {
             storageMode = enumOrDefault(p[Keys.STORAGE_MODE], StorageLocationMode.MEDIA_STORE),
             safTreeUri = p[Keys.SAF_URI],
             filenameTemplate = p[Keys.FILENAME_TEMPLATE]?.takeIf { it.isNotBlank() } ?: FilenameFormatter.DEFAULT_TEMPLATE,
-            maxConcurrentDownloads = (p[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 6),
+            maxConcurrentDownloads = (p[Keys.MAX_CONCURRENT] ?: 4).coerceIn(1, 8),
+            enableSegmentedDownload = p[Keys.ENABLE_SEGMENTED] ?: true,
+            motionDownloadMode = enumOrDefault(p[Keys.MOTION_DOWNLOAD_MODE], MotionDownloadMode.COMPLETE_MOTION_PHOTO),
+            motionPhotoOutputMode = enumOrDefault(p[Keys.MOTION_OUTPUT_MODE], MotionPhotoOutputMode.PAIRED_STILL_AND_VIDEO),
+            preferredSlideshowFitMode = savedFitMode,
             wifiOnlyDownloads = p[Keys.WIFI_ONLY] ?: false,
             appLanguage = enumOrDefault(p[Keys.LANGUAGE], AppLanguage.SYSTEM),
             themeMode = enumOrDefault(p[Keys.THEME], ThemeMode.SYSTEM),
@@ -139,7 +164,23 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setMaxConcurrentDownloads(count: Int) {
-        context.dataStore.edit { it[Keys.MAX_CONCURRENT] = count.coerceIn(1, 6) }
+        context.dataStore.edit { it[Keys.MAX_CONCURRENT] = count.coerceIn(1, 8) }
+    }
+
+    suspend fun setEnableSegmentedDownload(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ENABLE_SEGMENTED] = enabled }
+    }
+
+    suspend fun setMotionDownloadMode(mode: MotionDownloadMode) {
+        context.dataStore.edit { it[Keys.MOTION_DOWNLOAD_MODE] = mode.name }
+    }
+
+    suspend fun setMotionPhotoOutputMode(mode: MotionPhotoOutputMode) {
+        context.dataStore.edit { it[Keys.MOTION_OUTPUT_MODE] = mode.name }
+    }
+
+    suspend fun setPreferredSlideshowFitMode(mode: SlideshowCanvasFitMode) {
+        context.dataStore.edit { it[Keys.SLIDESHOW_FIT_MODE] = mode.name }
     }
 
     suspend fun setWifiOnlyDownloads(enabled: Boolean) {

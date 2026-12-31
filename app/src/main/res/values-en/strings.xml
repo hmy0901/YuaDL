@@ -423,4 +423,49 @@
     <string name="stage_canvas_unsupported">Original Canvas Hardware Capability Check</string>
     <string name="stage_encoder_preflight">MediaCodec configure/start Pre-flight</string>
     <string name="stage_hint_canvas_unsupported">Current encoder or FPS cannot encode the requested 1:1 canvas (verified photo cache preserved). Try Auto aspect, switch HEVC/H.264, lower FPS, or explicitly approve a candidate size.</string>
+
+    <!-- Beta.8: Motion/Live Photos (P0-A/P1), Unified Display Size (P0-B), High-Speed Staged Downloads & Telemetry (P0-C) -->
+    <string name="motion_photo_badge">Motion Photo</string>
+    <string name="motion_animated_badge">Animated</string>
+    <string name="motion_unavailable_badge">No Motion Stream</string>
+    <string name="motion_video_only_label">Motion Video</string>
+    <string name="motion_count_pill">%1$d Motion Photos</string>
+    <string name="motion_download_mode_label">Motion Photo Download Mode</string>
+    <string name="motion_mode_complete">Complete Motion Photo (Default)</string>
+    <string name="motion_mode_static_only">Static Photo Only</string>
+    <string name="motion_mode_video_only">Motion Video Only</string>
+    <string name="motion_mode_original_animated">Original Animated File</string>
+    <string name="motion_output_mode_label">Live Photo Output Format</string>
+    <string name="motion_output_paired">Paired Still + Motion MP4 (Recommended)</string>
+    <string name="motion_output_single_experimental">Single-File Motion Photo 1.0 (Experimental / Pending Real Device)</string>
+    <string name="motion_output_experimental_hint">Lossless Android Motion Photo 1.0 packaging; pending real Samsung Gallery verification on Galaxy S25 Ultra / Tab S9. Falls back to paired output if non-JPEG or unsupported.</string>
+    <string name="motion_single_file_experimental_notice">Packaged as single-file Motion Photo 1.0 (experimental, pending Samsung Gallery verification)</string>
+    <string name="motion_single_file_fallback_paired_notice">Source image is non-JPEG or exceeds limit; automatically exported as paired still + motion MP4</string>
+    <string name="motion_unavailable_fallback_notice">Platform did not expose a motion video stream for this slot; saved static image only</string>
+    <string name="motion_video_download_failed">Motion video download or verification failed: %1$s (not marked as motion success)</string>
+    <string name="motion_lightbox_play_live">Play Motion</string>
+    <string name="motion_lightbox_pause_live">Pause Motion</string>
+    <string name="motion_lightbox_playing_live">Playing original motion photo stream…</string>
+    <string name="notice_motion_photos_detected">Detected %1$s motion/live photo(s); complete motion content will be preserved by default.</string>
+    <string name="notice_motion_photo_unavailable">%1$s item(s) marked as motion lacked a downloadable stream; clearly labeled and static-only.</string>
+    <string name="media_type_motion_photo">Motion Photo</string>
+    <string name="detail_pair_companion">Companion Motion File</string>
+    <string name="action_open_companion_video">Play Companion Motion Video</string>
+    <string name="slideshow_fit_unified_display">Preserve Quality + Unified Size (Default)</string>
+    <string name="slideshow_fit_unified_desc">Computes canvas from the largest photo with 100% original resolution retained (no downscaling or cropping); smaller photos are isotropically upscaled via GPU Catmull-Rom bicubic to match same-aspect display size.</string>
+    <string name="slideshow_preview_scale_unified_upscaled">Scaling/Crop: Unified Display (smaller photos bicubic upscaled %1$s–%2$s, 100.0%% original resolution retained, no downscale/crop; interpolation does not invent new real detail)</string>
+    <string name="slideshow_motion_policy_label">Motion Photos in Slideshow</string>
+    <string name="slideshow_motion_policy_play">Play Motion (Default, loop/trim to slide duration)</string>
+    <string name="slideshow_motion_policy_static">Static First Frame Only</string>
+    <string name="slideshow_motion_audio_label">Motion Clip Audio Policy</string>
+    <string name="slideshow_motion_audio_mute">Mute Motion Audio, Keep BGM (Default)</string>
+    <string name="slideshow_motion_audio_keep_no_bgm">Keep Motion Audio When No BGM</string>
+    <string name="stage_motion_container_unsupported">Unsupported Animated Container</string>
+    <string name="status_resolving">Resolving</string>
+    <string name="status_probing">Probing</string>
+    <string name="status_packaging">Packaging</string>
+    <string name="status_saving">Saving</string>
+    <string name="settings_segmented_download">Safe Segmented Download for Large Files (2–4 segments when Range/ETag supported)</string>
+    <string name="settings_segmented_download_desc">Uses 2–4 bounded range segments on >=8 MB files only after verifying HTTP 206 + strong ETag/If-Range; seamlessly falls back to single stream otherwise without sacrificing quality.</string>
+    <string name="detail_telemetry_summary">Transfer Telemetry</string>
 </resources>

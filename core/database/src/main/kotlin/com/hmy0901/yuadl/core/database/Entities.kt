@@ -61,7 +61,14 @@ data class DownloadTaskEntity(
     val verifiedAudioCodec: String? = null,
     val verifiedBitrateBps: Long? = null,
     val verifiedDurationMs: Long? = null,
-    val fallbackNotice: String? = null
+    val fallbackNotice: String? = null,
+    val pairId: String? = null,
+    val motionType: String? = null,
+    val motionOutputMode: String? = null,
+    val motionVideoUrl: String? = null,
+    val motionBackupUrlsJson: String? = null,
+    val telemetrySummary: String? = null,
+    val progressStage: String? = null
 )
 
 @Entity(
@@ -103,5 +110,9 @@ data class HistoryEntity(
     val mimeType: String? = null,
     @ColumnInfo(defaultValue = "0") val isLocallySynthesized: Boolean = false,
     @ColumnInfo(defaultValue = "''") val description: String = "",
-    val diagnosticReport: String? = null
+    val diagnosticReport: String? = null,
+    val pairId: String? = null,
+    val motionType: String? = null,
+    val companionUri: String? = null,
+    val companionFileName: String? = null
 )

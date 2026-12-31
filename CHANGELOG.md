@@ -3,6 +3,42 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.8] - 2026-12-31 (`versionCode: 10008`)
+
+### Added & Fixed (P0-A — Douyin Live / Motion Photos: `7725308479224946662`)
+- **Root-Cause Fix for Douyin `/share/slides/<id>/` Live Photos**:
+  - Identified why Beta.7 missed Live Photo video tracks on `https://www.iesdouyin.com/share/slides/7725308479224946662/`: `/share/slides/` serves a client-side SPA shell and Beta.7 fell back to `/share/note/`, which strips `images[i].video`, `clip_type`, and `live_photo_type` while shrinking still photos.
+  - Added anonymous official `slidesinfo?aid=6383` endpoint extraction (`DouyinExtractor.fetchSlidesInfoDetail`) with unshrunk still URL filtering and `/aweme/v1/play/?video_id=<uri>&ratio=default&line=0` probing, verified live on `7725308479224946662` (`@en王翊恩工作室`): all **100 items (`66` Live Photos + `34` static)** extracted cleanly with **4K (`2160×3840`) 50fps HEVC Master MP4s** (`7.77 MB` on Slot #1, `18.01 MB` on Slot #2, `frameDiffMAE = 20.16`, audio present) vs 720p H.264 default `play_addr`.
+- **Real Container/Frame Header Inspection, In-App Playback & Download Modes**:
+  - Upgraded `ImageHeaderParser` with real magic/container/frame parsing for GIF (frame count/delays/loop, distinguishing 1-frame vs animated), APNG (`acTL`), WebP (`VP8X`/`ANIM`/`ANMF`), HEIF (`msf1`/`avis`), and single-file JPEG Motion Photo detection.
+  - Added pure-Kotlin `GifFrameDecoder` (GIF87a/89a multi-frame LZW decoder) and upgraded `PhotoLightboxDialog` to play Live Photo MP4 (`VideoView` with audio toggle) and animated GIF frames directly inside the app.
+  - Added 4 explicit motion download modes (`COMPLETE_MOTION_PHOTO` default, `STATIC_IMAGE_ONLY`, `MOTION_VIDEO_ONLY`, `ORIGINAL_ANIMATED_FILE`), reliable default **paired output** (still + companion MP4 linked via `pairId`), and opt-in **Lossless Android Motion Photo 1.0 single-file packager (`MotionPhotoPackager`, Experimental / Pending Real Device Samsung Gallery Verification)** preserving original EXIF verbatim and SHA-256 self-verifying the embedded MP4 (`mp4ShaExact = true` on all 4 tested live slots `#1/#2/#30/#100`), with automatic paired fallback and strict guard never reporting static-only fallback as motion success.
+
+### Added & Fixed (P0-B — Local Slideshow Unified Photo Display Size & Motion Photo Composition; Independent of `7725308479224946662`)
+- **Unified Visual Photo Size Mode (`PRESERVE_QUALITY_UNIFIED_DISPLAY`, New Unset Default)**:
+  - Preserved Beta.7 strict 1:1 (`PRESERVE_ORIGINAL_PIXELS`), `FIT_CANVAS`, and `FILL_CANVAS_CROP` while adding `PRESERVE_QUALITY_UNIFIED_DISPLAY` as the new unset default without overwriting any explicitly saved Beta.7 preference on upgrade.
+  - Uses the exact same full enclosing canvas (`Cw × Ch`, e.g., `3240×5760` in 9:16), never downscales (`scale >= 1.0`, `inSampleSize = 1`), never crops, upscales smaller photos uniformly via a GPU **16-tap Catmull-Rom bicubic shader** (`EglSurfaceRenderer`, 2px tile apron + texel-center UV clamp + software bicubic fallback) so same-aspect photos render at identical size, and honestly reports `100.0%` pixel retention (never `>100%`) plus upscaled count and scale range.
+- **Real Frame-by-Frame Motion Photos in Local Slideshow Composition (`AndroidSlideshowComposer`)**:
+  - Upgraded `AndroidSlideshowComposer` (`composeAssets`) to decode Live Photo MP4s frame-by-frame via `MediaCodec` → `SurfaceTexture` external OES shader and animated GIFs via `GifFrameDecoder` in exact original album order, looping/trimming to slide duration with exact rational PTS and `MotionAudioPolicy` (default `MUTE_MOTION_KEEP_BGM`).
+  - Unsupported animated containers (WebP/APNG/HEIF) explicitly fail with `MOTION_CONTAINER_UNSUPPORTED` rather than silently exporting static frame 0.
+
+### Added & Improved (P0-C — High-Speed Download Pipeline, Shared Cache, Staged Progress & Observability)
+- **Transport & Concurrency Upgrades**:
+  - Unified shared OkHttp `ConnectionPool(16, 5m)` & `Dispatcher(32/8)` with HTTP/2 multiplexing, tuned `10s/25s` timeouts, `HostHealthTracker` mirror-first failover, bounded gallery & slideshow pre-fetch concurrency (default `4`, configurable `1–8` in Settings), and adaptive `429`/`503` `Retry-After` + jitter backoff.
+  - Added **Safe Bounded 2–4 Segment Ranged Downloader** (`DownloadEngine`) using `probeRangeOrStreamDirect` (zero wasted request on HTTP 200 servers), strict HTTP 206 + `Content-Range` + strong `ETag`/`Last-Modified` + `If-Range` guards, `.segmeta.json` segment resume, and clean single-stream fallback.
+  - Added shared **`VerifiedAssetCache`** (atomic SHA-256 verification, 7-day TTL, 1.5 GiB LRU cap inside `cacheDir`) shared across gallery downloads, slideshow pre-fetch, and retries.
+  - Added monotonic-clock **`TransferTelemetrySummary`**, 400ms throttled Room progress writes, and staged UI progress (`RESOLVING` / `PROBING` / `DOWNLOADING` / `PACKAGING` / `SAVING`).
+- **Measured Real-Network Performance (3-Run Median, 100% SHA-256 Parity)**:
+  - **58-Photo + BGM (`7725127792552019593`, `28.08 MB`)**: Cold cache (`conc=4`) median **`4,521 ms` (`5.92 MiB/s`)** — **19.1× faster** than Beta.7 sequential slideshow fetch (`86,380 ms`) and **2.34× faster** than Beta.7 batch (`10,578 ms`); warm shared cache median **`185 ms` (`59/59` hits, `0` network requests — 467× faster)**.
+  - **Single-File 16.5 MiB Douyin HEVC (`6961737553342991651`, exact SHA-256 `3d3de669d118442a...`)**: Safe 3-segment median **`2,534 ms` (`6.52 MiB/s`)** — **1.92× faster** than same-window 1-stream (`4,857 ms`) and **1.61× faster** than Beta.7 baseline (`4,068 ms`).
+
+### Improved (P1 — Weibo Motion/GIF, Room v5 & 4-Locale Parity)
+- Upgraded `WeiboExtractor` (`video_hd` > `video` > `video_src` with backup failover URLs, original `.gif` preserved verbatim, honest `MOTION_UNAVAILABLE`), live-verified on Weibo GIF `RyiCHklim` (`5381747434848422`, `540×960`, `6.37 MB` `.gif`) and MockWebServer-verified for Weibo LivePhoto (real Weibo LivePhoto remains `Pending Real User Sample`).
+- Added non-destructive **Room migration `v4 → v5`** (`pairId`, `motionType`, `motionOutputMode`, `motionVideoUrl`, `motionBackupUrlsJson`, `telemetrySummary`, `progressStage`, `companionUri`, `companionFileName`; exported schema `5.json`; verified in real `sqlite3` across `v1→v5`, `v2→v5`, `v3→v5`, `v4→v5`), companion file cleanup on history deletion, and **433 keys × 4** 100% localization parity with zero Simplified Chinese leakage in `zh-TW`.
+- **Honest Verification Status (`Pending Real Device`)**: Real-device hardware `MediaCodec` (GPU bicubic unified slideshow, OES Live Photo slideshow decoding, super-4K) and Samsung Gallery single-file Motion Photo 1.0 compatibility remain **Pending Real Device (Galaxy S25 Ultra / Tab S9)**.
+
+---
+
 ## [0.1.0-beta.7] - 2026-12-31 (`versionCode: 10007`)
 
 ### Fixed & Upgraded (P0 — Original 1:1 Pixel Preservation, Extended Canvas & Hardware Pre-flight)

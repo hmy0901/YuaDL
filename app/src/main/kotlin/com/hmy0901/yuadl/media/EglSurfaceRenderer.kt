@@ -7,6 +7,7 @@ import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.view.Surface
@@ -19,16 +20,15 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
 /**
- * Minimal, zero-dependency EGL 1.4 + OpenGL ES 2.0 Surface renderer for MediaCodec video encoders.
+ * Lightweight zero-dependency EGL 1.4 + OpenGL ES 2.0 Surface renderer for MediaCodec video encoders.
  *
- * Beta.7 upgrades:
- * - Directly uploads each photo (automatically partitioned into <= GL_MAX_TEXTURE_SIZE tiles when
- *   photos exceed GPU texture limits) instead of allocating a giant full-canvas software Bitmap.
- * - Uses highp float fragment coordinates, pixel-exact NDC quad mapping, and GL_NEAREST for 1:1
- *   original pixel preservation (zero scaling blur, exact odd-dimension centering, pure black background),
- *   and GL_LINEAR only when explicitly scaling (FIT_CANVAS / FILL_CANVAS_CROP / approved downscale).
- * - Queries and enforces GL_MAX_TEXTURE_SIZE, GL_MAX_VIEWPORT_DIMS, and GL_MAX_RENDERBUFFER_SIZE so
- *   implicit viewport or texture clipping can NEVER silently degrade image quality.
+ * Beta.8 upgrades:
+ * - Preserves Beta.7 direct tiled GL_TEXTURE_2D 1:1 path (`GL_NEAREST`, highp UV, pixel-exact NDC, zero blur).
+ * - Adds a high-quality GPU Catmull-Rom 16-tap Bicubic fragment shader (`bicubicProgramId`) when upscaling
+ *   smaller photos in Unified Display mode (`PRESERVE_QUALITY_UNIFIED_DISPLAY`), with a 2-pixel source apron
+ *   for multi-tile uploads and strict texel-center UV clamping (zero tile seams, zero black-border bleeding).
+ * - Adds `GL_TEXTURE_EXTERNAL_OES` (`SurfaceTexture`) video frame rendering (`oesProgramId`) so decoded
+ *   Live Photo MP4 clips render directly onto the encoder surface with exact aspect/rect and zero CPU YUV copy.
  */
 internal class EglSurfaceRenderer(
     private val inputSurface: Surface,
@@ -37,26 +37,46 @@ internal class EglSurfaceRenderer(
 ) {
     private data class UploadedTile(
         val textureId: Int,
-        val vertexBuffer: FloatBuffer
+        val texWidth: Int,
+        val texHeight: Int,
+        val vertexBuffer: FloatBuffer,
+        val texCoordBuffer: FloatBuffer,
+        val uvClampMinX: Float,
+        val uvClampMinY: Float,
+        val uvClampMaxX: Float,
+        val uvClampMaxY: Float,
+        val useBicubic: Boolean
     )
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    // Standard 2D texture program (1:1 GL_NEAREST or downscale GL_LINEAR)
     private var programId: Int = 0
     private var posHandle: Int = -1
     private var texHandle: Int = -1
     private var samplerHandle: Int = -1
 
+    // High-quality GPU Catmull-Rom Bicubic program (upscaling smaller photos in Unified Display mode)
+    private var bicubicProgramId: Int = 0
+    private var bicubicPosHandle: Int = -1
+    private var bicubicTexHandle: Int = -1
+    private var bicubicSamplerHandle: Int = -1
+    private var bicubicTexSizeHandle: Int = -1
+    private var bicubicUvClampHandle: Int = -1
+
+    // External OES SurfaceTexture program (Live Photo MP4 decoded frames)
+    private var oesProgramId: Int = 0
+    private var oesPosHandle: Int = -1
+    private var oesTexHandle: Int = -1
+    private var oesSamplerHandle: Int = -1
+    private var oesTexMatrixHandle: Int = -1
+
     private val uploadedTiles = mutableListOf<UploadedTile>()
 
     var activeGlLimits: GlSurfaceLimits = GlSurfaceLimits()
         private set
-
-    private val texCoordBuffer: FloatBuffer = ByteBuffer.allocateDirect(TEX_COORDS.size * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply { put(TEX_COORDS); position(0) }
 
     fun init() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -89,23 +109,23 @@ internal class EglSurfaceRenderer(
             )
         }
 
-        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-        programId = GLES20.glCreateProgram()
-        GLES20.glAttachShader(programId, vShader)
-        GLES20.glAttachShader(programId, fShader)
-        GLES20.glLinkProgram(programId)
-        val linkStatus = IntArray(1)
-        GLES20.glGetProgramiv(programId, GLES20.GL_LINK_STATUS, linkStatus, 0)
-        GLES20.glDeleteShader(vShader)
-        GLES20.glDeleteShader(fShader)
-        require(linkStatus[0] == GLES20.GL_TRUE) {
-            "GLES20 program link failed: ${GLES20.glGetProgramInfoLog(programId)}"
-        }
-
+        programId = linkProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         posHandle = GLES20.glGetAttribLocation(programId, "aPosition")
         texHandle = GLES20.glGetAttribLocation(programId, "aTexCoord")
         samplerHandle = GLES20.glGetUniformLocation(programId, "uTexture")
+
+        bicubicProgramId = linkProgram(VERTEX_SHADER, BICUBIC_FRAGMENT_SHADER)
+        bicubicPosHandle = GLES20.glGetAttribLocation(bicubicProgramId, "aPosition")
+        bicubicTexHandle = GLES20.glGetAttribLocation(bicubicProgramId, "aTexCoord")
+        bicubicSamplerHandle = GLES20.glGetUniformLocation(bicubicProgramId, "uTexture")
+        bicubicTexSizeHandle = GLES20.glGetUniformLocation(bicubicProgramId, "uTexSize")
+        bicubicUvClampHandle = GLES20.glGetUniformLocation(bicubicProgramId, "uUvClamp")
+
+        oesProgramId = linkProgram(OES_VERTEX_SHADER, OES_FRAGMENT_SHADER)
+        oesPosHandle = GLES20.glGetAttribLocation(oesProgramId, "aPosition")
+        oesTexHandle = GLES20.glGetAttribLocation(oesProgramId, "aTexCoord")
+        oesSamplerHandle = GLES20.glGetUniformLocation(oesProgramId, "uTexture")
+        oesTexMatrixHandle = GLES20.glGetUniformLocation(oesProgramId, "uTexMatrix")
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -113,17 +133,26 @@ internal class EglSurfaceRenderer(
         GLES20.glViewport(0, 0, width, height)
     }
 
+    fun makeCurrent() {
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglSurface != EGL14.EGL_NO_SURFACE && eglContext != EGL14.EGL_NO_CONTEXT) {
+            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        }
+    }
+
     /**
      * Uploads [photoBitmap] directly into one or more GL_TEXTURE_2D tiles (each <= maxTextureSize)
      * positioned cleanly onto [destRect] inside the (width x height) canvas.
      *
-     * Returns the number of GL tiles created (1 for standard photos <= 4096px; >1 for ultra-large photos).
+     * - When [isExact1To1] is true: uses `GL_NEAREST` and standard shader (zero extra resampling!).
+     * - When [isScaledUp] is true: uses GPU 16-tap Catmull-Rom bicubic interpolation with 2px source
+     *   apron on multi-tile uploads and texel-center UV clamping (zero seams, zero border bleed!).
      */
     fun uploadPhotoForRect(
         photoBitmap: Bitmap,
         srcRect: SourceRect,
         destRect: DestRect,
-        isExact1To1: Boolean
+        isExact1To1: Boolean,
+        isScaledUp: Boolean = !isExact1To1 && (destRect.width > srcRect.width || destRect.height > srcRect.height)
     ): Int {
         clearUploadedTiles()
 
@@ -137,7 +166,9 @@ internal class EglSurfaceRenderer(
             "Empty clamped source rect for bitmap ${photoBitmap.width}x${photoBitmap.height}"
         }
 
-        val maxTileSize = minOf(activeGlLimits.maxTextureSize.coerceAtLeast(256), 4096)
+        val useBicubic = !isExact1To1 && isScaledUp
+        val apron = if (useBicubic) 2 else 0
+        val maxTileSize = (minOf(activeGlLimits.maxTextureSize.coerceAtLeast(256), 4096) - apron * 2).coerceAtLeast(64)
         val tiles = SlideshowPlanCalculator.partitionRenderTiles(
             srcRect = clampedSrc,
             destRect = destRect,
@@ -146,9 +177,8 @@ internal class EglSurfaceRenderer(
             maxTileSize = maxTileSize
         )
 
-        val filter = if (isExact1To1) GLES20.GL_NEAREST else GLES20.GL_LINEAR
+        val filter = if (isExact1To1 || useBicubic) GLES20.GL_NEAREST else GLES20.GL_LINEAR
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
-        // Drain any pre-existing GL error flags before upload
         while (GLES20.glGetError() != GLES20.GL_NO_ERROR) { /* clear */ }
 
         try {
@@ -164,21 +194,23 @@ internal class EglSurfaceRenderer(
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-                val fullBitmapDirect = tile.srcLeft == 0 &&
-                    tile.srcTop == 0 &&
-                    tile.srcWidth == photoBitmap.width &&
-                    tile.srcHeight == photoBitmap.height
+                // Expand source sub-bitmap by 2px apron within clampedSrc bounds when bicubic + tiled
+                val padLeft = (tile.srcLeft - apron).coerceAtLeast(clampedSrc.left)
+                val padTop = (tile.srcTop - apron).coerceAtLeast(clampedSrc.top)
+                val padRight = (tile.srcLeft + tile.srcWidth + apron).coerceAtMost(clampedSrc.right)
+                val padBottom = (tile.srcTop + tile.srcHeight + apron).coerceAtMost(clampedSrc.bottom)
+                val uploadW = padRight - padLeft
+                val uploadH = padBottom - padTop
+
+                val fullBitmapDirect = padLeft == 0 &&
+                    padTop == 0 &&
+                    uploadW == photoBitmap.width &&
+                    uploadH == photoBitmap.height
 
                 if (fullBitmapDirect) {
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, photoBitmap, 0)
                 } else {
-                    val sub = Bitmap.createBitmap(
-                        photoBitmap,
-                        tile.srcLeft,
-                        tile.srcTop,
-                        tile.srcWidth,
-                        tile.srcHeight
-                    )
+                    val sub = Bitmap.createBitmap(photoBitmap, padLeft, padTop, uploadW, uploadH)
                     try {
                         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, sub, 0)
                     } finally {
@@ -191,9 +223,27 @@ internal class EglSurfaceRenderer(
                     GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
                     throw IllegalStateException(
                         "GL texture upload failed (err=0x${Integer.toHexString(glErr)}) for tile " +
-                            "${tile.srcWidth}x${tile.srcHeight} (GL_MAX_TEXTURE_SIZE=${activeGlLimits.maxTextureSize})"
+                            "${uploadW}x${uploadH} (GL_MAX_TEXTURE_SIZE=${activeGlLimits.maxTextureSize})"
                     )
                 }
+
+                // UV sub-range inside the uploaded (possibly apron-padded) texture
+                val u0 = (tile.srcLeft - padLeft).toFloat() / uploadW.toFloat()
+                val u1 = (tile.srcLeft + tile.srcWidth - padLeft).toFloat() / uploadW.toFloat()
+                val v0 = (tile.srcTop - padTop).toFloat() / uploadH.toFloat()
+                val v1 = (tile.srcTop + tile.srcHeight - padTop).toFloat() / uploadH.toFloat()
+
+                // Flip Y so Android Bitmap (top-left origin) renders upright in OpenGL ES texture coordinates
+                val tCoords = floatArrayOf(
+                    u0, v1,
+                    u1, v1,
+                    u0, v0,
+                    u1, v0
+                )
+                val tBuf = ByteBuffer.allocateDirect(tCoords.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                    .apply { put(tCoords); position(0) }
 
                 val quadVerts = floatArrayOf(
                     tile.ndcLeft, tile.ndcBottom,
@@ -206,7 +256,22 @@ internal class EglSurfaceRenderer(
                     .asFloatBuffer()
                     .apply { put(quadVerts); position(0) }
 
-                uploadedTiles += UploadedTile(textureId = texId, vertexBuffer = vBuf)
+                // Strict texel-center clamp so bicubic 4x4 taps never sample outside valid image pixels
+                val halfTexelX = 0.5f / uploadW.toFloat()
+                val halfTexelY = 0.5f / uploadH.toFloat()
+
+                uploadedTiles += UploadedTile(
+                    textureId = texId,
+                    texWidth = uploadW,
+                    texHeight = uploadH,
+                    vertexBuffer = vBuf,
+                    texCoordBuffer = tBuf,
+                    uvClampMinX = halfTexelX,
+                    uvClampMinY = halfTexelY,
+                    uvClampMaxX = 1f - halfTexelX,
+                    uvClampMaxY = 1f - halfTexelY,
+                    useBicubic = useBicubic
+                )
             }
             return uploadedTiles.size
         } catch (e: Exception) {
@@ -229,21 +294,39 @@ internal class EglSurfaceRenderer(
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
         if (uploadedTiles.isNotEmpty()) {
-            GLES20.glUseProgram(programId)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glUniform1i(samplerHandle, 0)
-            GLES20.glEnableVertexAttribArray(posHandle)
-            GLES20.glEnableVertexAttribArray(texHandle)
-            GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
-
             for (tile in uploadedTiles) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tile.textureId)
-                GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, tile.vertexBuffer)
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                if (tile.useBicubic) {
+                    GLES20.glUseProgram(bicubicProgramId)
+                    GLES20.glUniform1i(bicubicSamplerHandle, 0)
+                    GLES20.glUniform2f(bicubicTexSizeHandle, tile.texWidth.toFloat(), tile.texHeight.toFloat())
+                    GLES20.glUniform4f(
+                        bicubicUvClampHandle,
+                        tile.uvClampMinX,
+                        tile.uvClampMinY,
+                        tile.uvClampMaxX,
+                        tile.uvClampMaxY
+                    )
+                    GLES20.glEnableVertexAttribArray(bicubicPosHandle)
+                    GLES20.glEnableVertexAttribArray(bicubicTexHandle)
+                    GLES20.glVertexAttribPointer(bicubicPosHandle, 2, GLES20.GL_FLOAT, false, 0, tile.vertexBuffer)
+                    GLES20.glVertexAttribPointer(bicubicTexHandle, 2, GLES20.GL_FLOAT, false, 0, tile.texCoordBuffer)
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    GLES20.glDisableVertexAttribArray(bicubicPosHandle)
+                    GLES20.glDisableVertexAttribArray(bicubicTexHandle)
+                } else {
+                    GLES20.glUseProgram(programId)
+                    GLES20.glUniform1i(samplerHandle, 0)
+                    GLES20.glEnableVertexAttribArray(posHandle)
+                    GLES20.glEnableVertexAttribArray(texHandle)
+                    GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, tile.vertexBuffer)
+                    GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, tile.texCoordBuffer)
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    GLES20.glDisableVertexAttribArray(posHandle)
+                    GLES20.glDisableVertexAttribArray(texHandle)
+                }
             }
-
-            GLES20.glDisableVertexAttribArray(posHandle)
-            GLES20.glDisableVertexAttribArray(texHandle)
         }
 
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsUs * 1000L)
@@ -252,14 +335,105 @@ internal class EglSurfaceRenderer(
         }
     }
 
+    /**
+     * Creates an external OES texture ID for use with a [android.graphics.SurfaceTexture] backing
+     * a MediaCodec Live Photo video decoder.
+     */
+    fun createExternalOesTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val texId = ids[0]
+        require(texId != 0) { "glGenTextures for OES failed" }
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        return texId
+    }
+
+    fun deleteTexture(texId: Int) {
+        if (texId != 0) runCatching { GLES20.glDeleteTextures(1, intArrayOf(texId), 0) }
+    }
+
+    /**
+     * Renders a Live Photo hardware-decoded video frame from [oesTextureId] onto [destRect] inside
+     * the pure-black (width x height) encoder canvas, applying [srcRect] crop and [texMatrix].
+     */
+    fun renderExternalOesFrame(
+        oesTextureId: Int,
+        texMatrix: FloatArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        srcRect: SourceRect,
+        destRect: DestRect,
+        ptsUs: Long
+    ) {
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        val ndcL = ((2.0 * destRect.left.toDouble() / width.toDouble()) - 1.0).toFloat()
+        val ndcR = ((2.0 * destRect.right.toDouble() / width.toDouble()) - 1.0).toFloat()
+        val ndcT = (1.0 - (2.0 * destRect.top.toDouble() / height.toDouble())).toFloat()
+        val ndcB = (1.0 - (2.0 * destRect.bottom.toDouble() / height.toDouble())).toFloat()
+
+        val quadVerts = floatArrayOf(
+            ndcL, ndcB,
+            ndcR, ndcB,
+            ndcL, ndcT,
+            ndcR, ndcT
+        )
+        val vBuf = ByteBuffer.allocateDirect(quadVerts.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply { put(quadVerts); position(0) }
+
+        val sw = srcWidth.coerceAtLeast(1).toFloat()
+        val sh = srcHeight.coerceAtLeast(1).toFloat()
+        val u0 = (srcRect.left.toFloat() / sw).coerceIn(0f, 1f)
+        val u1 = (srcRect.right.toFloat() / sw).coerceIn(0f, 1f)
+        // SurfaceTexture texMatrix already maps GL bottom-left (0,0) -> image bottom-left
+        val vBottom = (1f - (srcRect.bottom.toFloat() / sh)).coerceIn(0f, 1f)
+        val vTop = (1f - (srcRect.top.toFloat() / sh)).coerceIn(0f, 1f)
+        val tCoords = floatArrayOf(
+            u0, vBottom,
+            u1, vBottom,
+            u0, vTop,
+            u1, vTop
+        )
+        val tBuf = ByteBuffer.allocateDirect(tCoords.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply { put(tCoords); position(0) }
+
+        GLES20.glUseProgram(oesProgramId)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glUniform1i(oesSamplerHandle, 0)
+        GLES20.glUniformMatrix4fv(oesTexMatrixHandle, 1, false, texMatrix, 0)
+        GLES20.glEnableVertexAttribArray(oesPosHandle)
+        GLES20.glEnableVertexAttribArray(oesTexHandle)
+        GLES20.glVertexAttribPointer(oesPosHandle, 2, GLES20.GL_FLOAT, false, 0, vBuf)
+        GLES20.glVertexAttribPointer(oesTexHandle, 2, GLES20.GL_FLOAT, false, 0, tBuf)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(oesPosHandle)
+        GLES20.glDisableVertexAttribArray(oesTexHandle)
+
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsUs * 1000L)
+        require(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+            "eglSwapBuffers (OES) failed at ptsUs=$ptsUs (err=0x${Integer.toHexString(EGL14.eglGetError())})"
+        }
+    }
+
     fun release() {
         runCatching { clearUploadedTiles() }
-        runCatching {
-            if (programId != 0) {
-                GLES20.glDeleteProgram(programId)
-                programId = 0
-            }
+        listOf(programId, bicubicProgramId, oesProgramId).forEach { pid ->
+            if (pid != 0) runCatching { GLES20.glDeleteProgram(pid) }
         }
+        programId = 0
+        bicubicProgramId = 0
+        oesProgramId = 0
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             runCatching {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -271,6 +445,23 @@ internal class EglSurfaceRenderer(
         eglSurface = EGL14.EGL_NO_SURFACE
         eglContext = EGL14.EGL_NO_CONTEXT
         eglDisplay = EGL14.EGL_NO_DISPLAY
+    }
+
+    private fun linkProgram(vertSrc: String, fragSrc: String): Int {
+        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, vertSrc)
+        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragSrc)
+        val pid = GLES20.glCreateProgram()
+        GLES20.glAttachShader(pid, vShader)
+        GLES20.glAttachShader(pid, fShader)
+        GLES20.glLinkProgram(pid)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(pid, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        GLES20.glDeleteShader(vShader)
+        GLES20.glDeleteShader(fShader)
+        require(linkStatus[0] == GLES20.GL_TRUE) {
+            "GLES20 program link failed: ${GLES20.glGetProgramInfoLog(pid)}"
+        }
+        return pid
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -293,10 +484,6 @@ internal class EglSurfaceRenderer(
         @Volatile
         private var cachedGlLimits: GlSurfaceLimits? = null
 
-        /**
-         * Probes device GL_MAX_TEXTURE_SIZE, GL_MAX_VIEWPORT_DIMS, and GL_MAX_RENDERBUFFER_SIZE
-         * via a tiny 1x1 offscreen EGL Pbuffer surface (cached once per process).
-         */
         fun probeDeviceGlLimits(): GlSurfaceLimits {
             cachedGlLimits?.let { return it }
             val result = runCatching {
@@ -412,14 +599,6 @@ internal class EglSurfaceRenderer(
             return configs[0]!!
         }
 
-        // Flip Y so Android Bitmap (top-left origin) renders upright in OpenGL ES texture coordinates
-        private val TEX_COORDS = floatArrayOf(
-            0f, 1f,
-            1f, 1f,
-            0f, 0f,
-            1f, 0f
-        )
-
         private const val VERTEX_SHADER = """
             attribute highp vec4 aPosition;
             attribute highp vec2 aTexCoord;
@@ -438,6 +617,81 @@ internal class EglSurfaceRenderer(
             #endif
             varying vec2 vTexCoord;
             uniform sampler2D uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+
+        /**
+         * High-quality GPU Catmull-Rom 16-tap Bicubic Fragment Shader with strict texel-center
+         * UV clamping (eliminates black-border contamination and multi-tile edge seams).
+         */
+        private const val BICUBIC_FRAGMENT_SHADER = """
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            varying vec2 vTexCoord;
+            uniform sampler2D uTexture;
+            uniform vec2 uTexSize;
+            uniform vec4 uUvClamp;
+
+            vec4 catmullRomWeights(float f) {
+                float f2 = f * f;
+                float f3 = f2 * f;
+                return vec4(
+                    -0.5 * f3 + f2 - 0.5 * f,
+                     1.5 * f3 - 2.5 * f2 + 1.0,
+                    -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+                     0.5 * f3 - 0.5 * f2
+                );
+            }
+
+            void main() {
+                vec2 invSize = 1.0 / uTexSize;
+                vec2 coord = vTexCoord * uTexSize - 0.5;
+                vec2 base = floor(coord);
+                vec2 frac = coord - base;
+                vec4 wx = catmullRomWeights(frac.x);
+                vec4 wy = catmullRomWeights(frac.y);
+
+                vec4 sum = vec4(0.0);
+                for (int j = -1; j <= 2; j++) {
+                    float wj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+                    float py = clamp((base.y + float(j) + 0.5) * invSize.y, uUvClamp.y, uUvClamp.w);
+                    vec4 row = vec4(0.0);
+                    for (int i = -1; i <= 2; i++) {
+                        float wi = (i == -1) ? wx.x : ((i == 0) ? wx.y : ((i == 1) ? wx.z : wx.w));
+                        float px = clamp((base.x + float(i) + 0.5) * invSize.x, uUvClamp.x, uUvClamp.z);
+                        row += texture2D(uTexture, vec2(px, py)) * wi;
+                    }
+                    sum += row * wj;
+                }
+                gl_FragColor = vec4(clamp(sum.rgb, 0.0, 1.0), 1.0);
+            }
+        """
+
+        private const val OES_VERTEX_SHADER = """
+            attribute highp vec4 aPosition;
+            attribute highp vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying highp vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """
+
+        private const val OES_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uTexture;
             void main() {
                 gl_FragColor = texture2D(uTexture, vTexCoord);
             }

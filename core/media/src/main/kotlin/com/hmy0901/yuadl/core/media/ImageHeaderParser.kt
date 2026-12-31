@@ -1,6 +1,7 @@
 package com.hmy0901.yuadl.core.media
 
 import com.hmy0901.yuadl.core.model.AudioCodec
+import com.hmy0901.yuadl.core.model.MotionAssetType
 import com.hmy0901.yuadl.core.model.ProbedMediaMetadata
 import java.io.File
 import java.io.RandomAccessFile
@@ -8,18 +9,34 @@ import java.io.RandomAccessFile
 data class ProbedImageMetadata(
     val width: Int? = null,
     val height: Int? = null,
-    val format: String? = null, // "jpeg", "webp", "png", "gif"
+    val format: String? = null, // "jpeg", "webp", "png", "apng", "gif", "heic", "avif"
     val mimeType: String? = null,
     val fileSizeBytes: Long? = null,
     val isAnimated: Boolean = false,
     val isIntegrityValid: Boolean = false,
-    val integrityDetails: String? = null
-)
+    val integrityDetails: String? = null,
+    val frameCount: Int? = null,
+    val durationMs: Long? = null,
+    val loopCount: Int? = null,
+    val exifOrientation: Int = 1,
+    val isMotionPhoto: Boolean = false,
+    val embeddedVideoOffset: Long? = null,
+    val embeddedVideoLength: Long? = null
+) {
+    fun inferMotionAssetType(): MotionAssetType = when {
+        isMotionPhoto -> MotionAssetType.SINGLE_FILE_MOTION_PHOTO
+        format == "gif" && isAnimated -> MotionAssetType.ANIMATED_GIF
+        format == "webp" && isAnimated -> MotionAssetType.ANIMATED_WEBP
+        format == "apng" || (format == "png" && isAnimated) -> MotionAssetType.ANIMATED_APNG
+        (format == "heic" || format == "avif") && isAnimated -> MotionAssetType.ANIMATED_HEIF
+        else -> MotionAssetType.STATIC_IMAGE
+    }
+}
 
 /**
- * Pure Kotlin image and audio header parser (zero Android framework dependency).
- * Parses JPEG (SOF0..SOF15), WebP (VP8 / VP8L / VP8X), PNG (IHDR), and GIF (87a/89a)
- * dimensions + verifies file magic bytes so corrupt or HTML error bodies are rejected.
+ * Pure Kotlin image and audio header/container parser (zero Android framework dependency).
+ * Accurately distinguishes static vs animated GIF/APNG/WebP/HEIF/AVIF and single-file JPEG Motion Photos
+ * from real magic bytes, container boxes/chunks, and animation frame tables — never by extension alone.
  */
 object ImageHeaderParser {
 
@@ -37,34 +54,83 @@ object ImageHeaderParser {
         if (actualRead < 12) {
             return ProbedImageMetadata(fileSizeBytes = size, isIntegrityValid = false, integrityDetails = "Unable to read image header")
         }
-        val parsed = parseImageBytes(if (actualRead == header.size) header else header.copyOf(actualRead), totalFileSizeBytes = size)
+        val headerSlice = if (actualRead == header.size) header else header.copyOf(actualRead)
+        var parsed = parseImageBytes(headerSlice, totalFileSizeBytes = size, isCompleteBuffer = actualRead.toLong() == size)
         if (!parsed.isIntegrityValid) return parsed
 
-        // Verify structural trailer sanity for JPEG/PNG where full file is available
-        if (parsed.format == "png" && size >= 24L) {
-            val tail = readTail(file, 16)
-            val hasIend = indexOfAscii(tail, "IEND") >= 0
-            if (!hasIend) {
-                return parsed.copy(isIntegrityValid = false, integrityDetails = "PNG missing IEND trailer (truncated)")
-            }
-        } else if (parsed.format == "jpeg" && size >= 16L) {
-            // Valid JPEGs end with EOI 0xFF 0xD9 (possibly followed by trailing zero padding)
-            val tail = readTail(file, 32)
-            var foundEoi = false
-            for (i in 0 until tail.size - 1) {
-                if ((tail[i].toInt() and 0xFF) == 0xFF && (tail[i + 1].toInt() and 0xFF) == 0xD9) {
-                    foundEoi = true
-                    break
+        // Full-file structural checks and accurate multi-frame / Motion Photo inspection
+        when (parsed.format) {
+            "png", "apng" -> if (size >= 24L) {
+                val tail = readTail(file, 32)
+                if (indexOfAscii(tail, "IEND") < 0) {
+                    return parsed.copy(isIntegrityValid = false, integrityDetails = "PNG missing IEND trailer (truncated)")
                 }
             }
-            if (!foundEoi) {
-                return parsed.copy(isIntegrityValid = false, integrityDetails = "JPEG missing EOI marker (truncated)")
+            "jpeg" -> if (size >= 16L) {
+                // Check if single-file Motion Photo (MP4 appended after JPEG EOI!)
+                val mpInfo = MotionPhotoPackager.inspectMotionPhoto(file)
+                if (mpInfo.isValidMotionPhoto) {
+                    parsed = parsed.copy(
+                        isAnimated = true,
+                        isMotionPhoto = true,
+                        embeddedVideoOffset = mpInfo.videoOffset,
+                        embeddedVideoLength = mpInfo.videoLength,
+                        durationMs = mpInfo.embeddedVideoMetadata?.durationMs ?: parsed.durationMs,
+                        integrityDetails = "Valid Motion Photo JPEG+MP4 (${parsed.width ?: 0}x${parsed.height ?: 0}, video=${mpInfo.videoLength}B)"
+                    )
+                } else {
+                    // Normal JPEG: must end with EOI 0xFF 0xD9 (possibly followed by trailing zero padding)
+                    val tail = readTail(file, 32)
+                    var foundEoi = false
+                    for (i in 0 until tail.size - 1) {
+                        if ((tail[i].toInt() and 0xFF) == 0xFF && (tail[i + 1].toInt() and 0xFF) == 0xD9) {
+                            foundEoi = true
+                            break
+                        }
+                    }
+                    if (!foundEoi) {
+                        return parsed.copy(isIntegrityValid = false, integrityDetails = "JPEG missing EOI marker (truncated)")
+                    }
+                }
+            }
+            "gif" -> {
+                // Parse full GIF blocks to get exact frameCount, durationMs, and loopCount (up to 32 MiB safe bound)
+                if (size <= 32L * 1024L * 1024L) {
+                    val gifStats = parseGifFileStats(file)
+                    if (gifStats != null) {
+                        parsed = parsed.copy(
+                            isAnimated = gifStats.frameCount > 1,
+                            frameCount = gifStats.frameCount,
+                            durationMs = gifStats.durationMs.takeIf { it > 0L },
+                            loopCount = gifStats.loopCount,
+                            integrityDetails = "Valid GIF (${parsed.width}x${parsed.height}, ${gifStats.frameCount}f)"
+                        )
+                    }
+                }
+            }
+            "webp" -> {
+                if (parsed.isAnimated && size <= 32L * 1024L * 1024L) {
+                    val webpStats = parseAnimatedWebpFileStats(file)
+                    if (webpStats != null) {
+                        parsed = parsed.copy(
+                            isAnimated = webpStats.frameCount > 1,
+                            frameCount = webpStats.frameCount,
+                            durationMs = webpStats.durationMs.takeIf { it > 0L },
+                            loopCount = webpStats.loopCount,
+                            integrityDetails = "Valid Animated WebP (${parsed.width}x${parsed.height}, ${webpStats.frameCount}f)"
+                        )
+                    }
+                }
             }
         }
         return parsed
     }
 
-    fun parseImageBytes(bytes: ByteArray, totalFileSizeBytes: Long? = bytes.size.toLong()): ProbedImageMetadata {
+    fun parseImageBytes(
+        bytes: ByteArray,
+        totalFileSizeBytes: Long? = bytes.size.toLong(),
+        isCompleteBuffer: Boolean = totalFileSizeBytes == null || totalFileSizeBytes == bytes.size.toLong()
+    ): ProbedImageMetadata {
         if (bytes.size < 12) {
             return ProbedImageMetadata(fileSizeBytes = totalFileSizeBytes, isIntegrityValid = false, integrityDetails = "Buffer too short")
         }
@@ -72,22 +138,12 @@ object ImageHeaderParser {
             return ProbedImageMetadata(fileSizeBytes = totalFileSizeBytes, isIntegrityValid = false, integrityDetails = "Response is HTML/JSON text, not an image")
         }
 
-        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        // PNG / APNG: 89 50 4E 47 0D 0A 1A 0A
         if (bytes.size >= 24 &&
             u8(bytes, 0) == 0x89 && u8(bytes, 1) == 0x50 && u8(bytes, 2) == 0x4E && u8(bytes, 3) == 0x47 &&
             u8(bytes, 4) == 0x0D && u8(bytes, 5) == 0x0A && u8(bytes, 6) == 0x1A && u8(bytes, 7) == 0x0A
         ) {
-            val w = u32be(bytes, 16)
-            val h = u32be(bytes, 20)
-            return ProbedImageMetadata(
-                width = w.takeIf { it > 0 },
-                height = h.takeIf { it > 0 },
-                format = "png",
-                mimeType = "image/png",
-                fileSizeBytes = totalFileSizeBytes,
-                isIntegrityValid = w > 0 && h > 0,
-                integrityDetails = if (w > 0 && h > 0) "Valid PNG (${w}x${h})" else "Invalid PNG dimensions"
-            )
+            return parsePngOrApng(bytes, totalFileSizeBytes)
         }
 
         // GIF: GIF87a / GIF89a
@@ -98,13 +154,22 @@ object ImageHeaderParser {
         ) {
             val w = u16le(bytes, 6)
             val h = u16le(bytes, 8)
+            val stats = parseGifBytesStats(bytes)
+            val animated = when {
+                stats.frameCount > 1 -> true
+                isCompleteBuffer && stats.frameCount == 1 -> false
+                else -> true // Partial header probe of GIF defaults to animated until full file proves 1-frame
+            }
             return ProbedImageMetadata(
                 width = w.takeIf { it > 0 },
                 height = h.takeIf { it > 0 },
                 format = "gif",
                 mimeType = "image/gif",
                 fileSizeBytes = totalFileSizeBytes,
-                isAnimated = true,
+                isAnimated = animated,
+                frameCount = stats.frameCount.takeIf { it > 0 && (isCompleteBuffer || it > 1) },
+                durationMs = stats.durationMs.takeIf { it > 0L && isCompleteBuffer },
+                loopCount = stats.loopCount,
                 isIntegrityValid = w > 0 && h > 0,
                 integrityDetails = if (w > 0 && h > 0) "Valid GIF (${w}x${h})" else "Invalid GIF dimensions"
             )
@@ -122,17 +187,27 @@ object ImageHeaderParser {
             return parseJpeg(bytes, totalFileSizeBytes)
         }
 
-        // HEIC/HEIF/AVIF (ISO BMFF `ftyp` with heic/heix/mif1/avif)
+        // HEIC/HEIF/AVIF (ISO BMFF `ftyp` with heic/heix/mif1/msf1/hevc/avif/avis)
         if (bytes.size >= 12 && asciiMatches(bytes, 4, "ftyp")) {
-            val brand = String(bytes, 8, 4, Charsets.ISO_8859_1).lowercase()
-            if (brand in setOf("heic", "heix", "hevc", "mif1", "msf1", "avif", "avis")) {
-                val isAvif = brand.startsWith("avi")
+            val ftypSize = u32be(bytes, 0).coerceAtMost(bytes.size)
+            val majorBrand = String(bytes, 8, 4, Charsets.ISO_8859_1).lowercase()
+            val compatBrands = mutableSetOf(majorBrand)
+            var p = 16
+            while (p + 4 <= ftypSize) {
+                compatBrands += String(bytes, p, 4, Charsets.ISO_8859_1).lowercase()
+                p += 4
+            }
+            val imageBrands = setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis")
+            if (compatBrands.any { it in imageBrands }) {
+                val isAvif = "avif" in compatBrands || "avis" in compatBrands
+                val isAnimatedSeq = "msf1" in compatBrands || "avis" in compatBrands || "hevc" in compatBrands || "hevx" in compatBrands
                 return ProbedImageMetadata(
                     format = if (isAvif) "avif" else "heic",
                     mimeType = if (isAvif) "image/avif" else "image/heic",
                     fileSizeBytes = totalFileSizeBytes,
+                    isAnimated = isAnimatedSeq,
                     isIntegrityValid = true,
-                    integrityDetails = "Valid ISO BMFF image ($brand)"
+                    integrityDetails = "Valid ISO BMFF ${if (isAnimatedSeq) "animated " else ""}image ($majorBrand)"
                 )
             }
         }
@@ -144,11 +219,172 @@ object ImageHeaderParser {
         )
     }
 
+    private fun parsePngOrApng(bytes: ByteArray, totalSize: Long?): ProbedImageMetadata {
+        val w = u32be(bytes, 16)
+        val h = u32be(bytes, 20)
+        var isApng = false
+        var frameCount: Int? = null
+        var loopCount: Int? = null
+        var durationMs = 0L
+
+        var pos = 8
+        while (pos + 12 <= bytes.size) {
+            val chunkLen = u32be(bytes, pos)
+            if (chunkLen < 0 || pos + 12L + chunkLen.toLong() > bytes.size.toLong()) break
+            val type = String(bytes, pos + 4, 4, Charsets.ISO_8859_1)
+            val dataStart = pos + 8
+            when (type) {
+                "acTL" -> if (chunkLen >= 8) {
+                    val frames = u32be(bytes, dataStart)
+                    val plays = u32be(bytes, dataStart + 4)
+                    if (frames > 1) {
+                        isApng = true
+                        frameCount = frames
+                        loopCount = plays
+                    }
+                }
+                "fcTL" -> if (chunkLen >= 26) {
+                    val delayNum = u16be(bytes, dataStart + 20)
+                    val delayDen = u16be(bytes, dataStart + 22).let { if (it == 0) 100 else it }
+                    durationMs += ((delayNum * 1000L) / delayDen).coerceAtLeast(10L)
+                }
+                "IEND" -> break
+            }
+            pos += 12 + chunkLen
+        }
+
+        return ProbedImageMetadata(
+            width = w.takeIf { it > 0 },
+            height = h.takeIf { it > 0 },
+            format = if (isApng) "apng" else "png",
+            mimeType = if (isApng) "image/apng" else "image/png",
+            fileSizeBytes = totalSize,
+            isAnimated = isApng,
+            frameCount = frameCount,
+            durationMs = durationMs.takeIf { it > 0L },
+            loopCount = loopCount,
+            isIntegrityValid = w > 0 && h > 0,
+            integrityDetails = if (w > 0 && h > 0) {
+                if (isApng) "Valid APNG (${w}x${h}, ${frameCount}f)" else "Valid PNG (${w}x${h})"
+            } else {
+                "Invalid PNG dimensions"
+            }
+        )
+    }
+
+    private data class AnimationStats(
+        val frameCount: Int,
+        val durationMs: Long,
+        val loopCount: Int?
+    )
+
+    private fun parseGifFileStats(file: File): AnimationStats? = runCatching {
+        parseGifBytesStats(file.readBytes())
+    }.getOrNull()
+
+    private fun parseGifBytesStats(bytes: ByteArray): AnimationStats {
+        if (bytes.size < 14) return AnimationStats(0, 0L, null)
+        var pos = 10
+        val packed = u8(bytes, pos)
+        pos += 3 // packed, bgColor, aspect
+        if ((packed and 0x80) != 0) {
+            val gctSize = 3 * (1 shl ((packed and 0x07) + 1))
+            pos += gctSize
+        }
+
+        var frames = 0
+        var totalDelayMs = 0L
+        var pendingDelayMs = 100L
+        var loopCount: Int? = null
+
+        while (pos < bytes.size) {
+            when (val introducer = u8(bytes, pos++)) {
+                0x3B -> break // Trailer
+                0x21 -> { // Extension
+                    if (pos >= bytes.size) break
+                    val label = u8(bytes, pos++)
+                    if (label == 0xF9 && pos + 5 <= bytes.size) {
+                        val blockSize = u8(bytes, pos)
+                        if (blockSize == 4 && pos + 5 <= bytes.size) {
+                            val delayCs = u16le(bytes, pos + 2)
+                            pendingDelayMs = (if (delayCs <= 1) 100L else delayCs * 10L)
+                        }
+                    } else if (label == 0xFF && pos + 12 <= bytes.size) {
+                        val appSize = u8(bytes, pos)
+                        if (appSize == 11 && pos + 12 <= bytes.size) {
+                            val appId = String(bytes, pos + 1, 11, Charsets.ISO_8859_1)
+                            val subPos = pos + 1 + appSize
+                            if ((appId == "NETSCAPE2.0" || appId == "ANIMEXTS1.0") &&
+                                subPos + 4 <= bytes.size && u8(bytes, subPos) >= 3 && u8(bytes, subPos + 1) == 1
+                            ) {
+                                loopCount = u16le(bytes, subPos + 2)
+                            }
+                        }
+                    }
+                    // Skip extension sub-blocks
+                    while (pos < bytes.size) {
+                        val subLen = u8(bytes, pos++)
+                        if (subLen == 0) break
+                        pos += subLen
+                    }
+                }
+                0x2C -> { // Image Descriptor
+                    if (pos + 9 > bytes.size) break
+                    frames++
+                    totalDelayMs += pendingDelayMs
+                    pendingDelayMs = 100L
+                    val imgPacked = u8(bytes, pos + 8)
+                    pos += 9
+                    if ((imgPacked and 0x80) != 0) {
+                        val lctSize = 3 * (1 shl ((imgPacked and 0x07) + 1))
+                        pos += lctSize
+                    }
+                    if (pos >= bytes.size) break
+                    pos++ // LZW minimum code size
+                    while (pos < bytes.size) {
+                        val subLen = u8(bytes, pos++)
+                        if (subLen == 0) break
+                        pos += subLen
+                    }
+                }
+                else -> break
+            }
+        }
+        return AnimationStats(frames, totalDelayMs, loopCount)
+    }
+
+    private fun parseAnimatedWebpFileStats(file: File): AnimationStats? = runCatching {
+        parseAnimatedWebpStats(file.readBytes())
+    }.getOrNull()
+
+    private fun parseAnimatedWebpStats(bytes: ByteArray): AnimationStats {
+        var pos = 12
+        var frames = 0
+        var durationMs = 0L
+        var loopCount: Int? = null
+        while (pos + 8 <= bytes.size) {
+            val tag = String(bytes, pos, 4, Charsets.ISO_8859_1)
+            val chunkSize = u32le(bytes, pos + 4)
+            if (chunkSize < 0) break
+            val dataStart = pos + 8
+            if (tag == "ANIM" && dataStart + 6 <= bytes.size) {
+                loopCount = u16le(bytes, dataStart + 4)
+            } else if (tag == "ANMF" && dataStart + 16 <= bytes.size) {
+                frames++
+                val dur = u8(bytes, dataStart + 12) or (u8(bytes, dataStart + 13) shl 8) or (u8(bytes, dataStart + 14) shl 16)
+                durationMs += dur.toLong().coerceAtLeast(10L)
+            }
+            val padded = chunkSize + (chunkSize and 1)
+            if (dataStart.toLong() + padded.toLong() > bytes.size.toLong()) break
+            pos = dataStart + padded
+        }
+        return AnimationStats(frames, durationMs, loopCount)
+    }
+
     private fun parseWebp(bytes: ByteArray, totalSize: Long?): ProbedImageMetadata {
         val chunk = String(bytes, 12, 4, Charsets.ISO_8859_1)
         return when (chunk) {
             "VP8 " -> {
-                // Lossy WebP bitstream: frame header starts at offset 20, sync code 9D 01 2A at 23..25
                 if (bytes.size >= 30 && u8(bytes, 23) == 0x9D && u8(bytes, 24) == 0x01 && u8(bytes, 25) == 0x2A) {
                     val w = u16le(bytes, 26) and 0x3FFF
                     val h = u16le(bytes, 28) and 0x3FFF
@@ -166,7 +402,6 @@ object ImageHeaderParser {
                 }
             }
             "VP8L" -> {
-                // Lossless WebP: signature 0x2F at offset 20, 14-bit width-1 and 14-bit height-1 in bits 0..27 at offset 21..24
                 if (bytes.size >= 25 && u8(bytes, 20) == 0x2F) {
                     val b0 = u8(bytes, 21)
                     val b1 = u8(bytes, 22)
@@ -188,12 +423,12 @@ object ImageHeaderParser {
                 }
             }
             "VP8X" -> {
-                // Extended WebP: flags at 20, canvas width-1 (24-bit LE) at 24..26, height-1 (24-bit LE) at 27..29
                 if (bytes.size >= 30) {
                     val flags = u8(bytes, 20)
                     val animated = (flags and 0x02) != 0
                     val w = 1 + (u8(bytes, 24) or (u8(bytes, 25) shl 8) or (u8(bytes, 26) shl 16))
                     val h = 1 + (u8(bytes, 27) or (u8(bytes, 28) shl 8) or (u8(bytes, 29) shl 16))
+                    val stats = if (animated) parseAnimatedWebpStats(bytes) else null
                     ProbedImageMetadata(
                         width = w,
                         height = h,
@@ -201,8 +436,11 @@ object ImageHeaderParser {
                         mimeType = "image/webp",
                         fileSizeBytes = totalSize,
                         isAnimated = animated,
+                        frameCount = stats?.frameCount?.takeIf { it > 0 },
+                        durationMs = stats?.durationMs?.takeIf { it > 0L },
+                        loopCount = stats?.loopCount,
                         isIntegrityValid = w > 0 && h > 0,
-                        integrityDetails = "Valid WebP VP8X (${w}x${h})"
+                        integrityDetails = "Valid WebP VP8X (${w}x${h}${if (animated) ", animated" else ""})"
                     )
                 } else {
                     ProbedImageMetadata(format = "webp", mimeType = "image/webp", fileSizeBytes = totalSize, isIntegrityValid = true, integrityDetails = "WebP VP8X")
@@ -217,6 +455,8 @@ object ImageHeaderParser {
         var width: Int? = null
         var height: Int? = null
         var exifOrientation = 1
+        var xmpMotionLength: Long? = null
+        var hasMotionPhotoXmp = false
 
         while (offset + 4 <= bytes.size) {
             if (u8(bytes, offset) != 0xFF) {
@@ -227,18 +467,25 @@ object ImageHeaderParser {
             if (offset >= bytes.size) break
             val marker = u8(bytes, offset++)
             if (marker == 0xD8 || marker == 0x01 || (marker in 0xD0..0xD7)) continue
-            if (marker == 0xD9 || marker == 0xDA) break // EOI or SOS (scan data follows)
+            if (marker == 0xD9 || marker == 0xDA) break
 
             if (offset + 2 > bytes.size) break
             val segLen = u16be(bytes, offset)
             if (segLen < 2) break
 
-            // APP1 EXIF orientation check
-            if (marker == 0xE1 && offset + segLen <= bytes.size && segLen > 14 && asciiMatches(bytes, offset + 2, "Exif")) {
-                parseExifOrientation(bytes, offset + 8, offset + segLen)?.let { exifOrientation = it }
+            if (marker == 0xE1 && offset + segLen <= bytes.size) {
+                if (segLen > 14 && asciiMatches(bytes, offset + 2, "Exif")) {
+                    parseExifOrientation(bytes, offset + 8, offset + segLen)?.let { exifOrientation = it }
+                } else if (segLen > 32 && asciiMatches(bytes, offset + 2, "http://ns.adobe.com/xap/1.0/")) {
+                    val xmpStr = String(bytes, offset + 2 + 29, (segLen - 2 - 29).coerceAtLeast(0), Charsets.UTF_8)
+                    val xmpLen = MotionPhotoPackager.parseMotionPhotoLengthFromXmp(xmpStr)
+                    if (xmpLen != null && xmpLen > 0L) {
+                        hasMotionPhotoXmp = true
+                        xmpMotionLength = xmpLen
+                    }
+                }
             }
 
-            // SOF markers (Baseline, Extended, Progressive, Lossless, etc.)
             if (marker in setOf(0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)) {
                 if (offset + 7 <= bytes.size) {
                     height = u16be(bytes, offset + 3)
@@ -249,12 +496,15 @@ object ImageHeaderParser {
             offset += segLen
         }
 
-        // Apply EXIF 90/270-degree orientation swap to match rendered display dimensions
         val (displayW, displayH) = if (exifOrientation in setOf(5, 6, 7, 8) && width != null && height != null) {
             height to width
         } else {
             width to height
         }
+
+        val embeddedOffset = if (hasMotionPhotoXmp && totalSize != null && xmpMotionLength != null && xmpMotionLength < totalSize) {
+            totalSize - xmpMotionLength
+        } else null
 
         return ProbedImageMetadata(
             width = displayW?.takeIf { it > 0 },
@@ -262,6 +512,11 @@ object ImageHeaderParser {
             format = "jpeg",
             mimeType = "image/jpeg",
             fileSizeBytes = totalSize,
+            isAnimated = hasMotionPhotoXmp,
+            exifOrientation = exifOrientation,
+            isMotionPhoto = hasMotionPhotoXmp,
+            embeddedVideoOffset = embeddedOffset,
+            embeddedVideoLength = xmpMotionLength,
             isIntegrityValid = true,
             integrityDetails = if (displayW != null && displayH != null) "Valid JPEG (${displayW}x${displayH})" else "Valid JPEG header"
         )
@@ -304,7 +559,6 @@ object ImageHeaderParser {
             return ProbedMediaMetadata(fileSizeBytes = size, isIntegrityValid = false, integrityDetails = "Response is HTML/JSON text, not audio")
         }
 
-        // ISO BMFF / M4A / MP4 audio
         if (header.size >= 12 && asciiMatches(header, 4, "ftyp")) {
             val mp4 = Mp4HeaderParser.parseLocalFile(file)
             return mp4.copy(
@@ -314,7 +568,6 @@ object ImageHeaderParser {
             )
         }
 
-        // MP3: ID3 tag or MPEG audio frame sync (FF Ex / FF Fx)
         val isId3 = header.size >= 10 && asciiMatches(header, 0, "ID3")
         val isMpegSync = header.size >= 4 && u8(header, 0) == 0xFF && (u8(header, 1) and 0xE0) == 0xE0
         if (isId3 || isMpegSync) {
@@ -329,7 +582,6 @@ object ImageHeaderParser {
             )
         }
 
-        // OGG / Opus
         if (header.size >= 4 && asciiMatches(header, 0, "OggS")) {
             return ProbedMediaMetadata(
                 audioCodec = AudioCodec.OPUS,
@@ -342,7 +594,6 @@ object ImageHeaderParser {
             )
         }
 
-        // FLAC
         if (header.size >= 4 && asciiMatches(header, 0, "fLaC")) {
             return ProbedMediaMetadata(
                 audioCodec = AudioCodec.FLAC,
@@ -403,6 +654,7 @@ object ImageHeaderParser {
         return when {
             f == "jpeg" || f == "jpg" || m.contains("jpeg") -> "jpg"
             f == "webp" || m.contains("webp") -> "webp"
+            f == "apng" || m.contains("apng") -> "png"
             f == "png" || m.contains("png") -> "png"
             f == "gif" || m.contains("gif") -> "gif"
             f == "heic" || m.contains("heic") -> "heic"
@@ -412,9 +664,11 @@ object ImageHeaderParser {
             f == "aac" || m.contains("audio/aac") -> "aac"
             f == "ogg" || m.contains("audio/ogg") -> "ogg"
             f == "flac" || m.contains("audio/flac") -> "flac"
+            f == "mp4" || m.contains("video/mp4") -> "mp4"
+            f == "mov" || m.contains("quicktime") -> "mov"
             else -> {
                 val pathExt = fallbackUrl?.substringBefore('?')?.substringAfterLast('.', "")?.lowercase()
-                if (pathExt in setOf("jpg", "jpeg", "webp", "png", "gif", "heic", "avif", "m4a", "mp3", "aac", "ogg")) {
+                if (pathExt in setOf("jpg", "jpeg", "webp", "png", "gif", "heic", "avif", "m4a", "mp3", "aac", "ogg", "mp4", "mov")) {
                     if (pathExt == "jpeg") "jpg" else pathExt!!
                 } else {
                     "jpg"
@@ -427,6 +681,7 @@ object ImageHeaderParser {
         "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"
         "png" -> "image/png"
+        "apng" -> "image/apng"
         "gif" -> "image/gif"
         "heic" -> "image/heic"
         "avif" -> "image/avif"
@@ -482,11 +737,9 @@ object ImageHeaderParser {
     private fun u16le(b: ByteArray, i: Int): Int = u8(b, i) or (u8(b, i + 1) shl 8)
     private fun u32be(b: ByteArray, i: Int): Int =
         (u8(b, i) shl 24) or (u8(b, i + 1) shl 16) or (u8(b, i + 2) shl 8) or u8(b, i + 3)
+    private fun u32le(b: ByteArray, i: Int): Int =
+        u8(b, i) or (u8(b, i + 1) shl 8) or (u8(b, i + 2) shl 16) or (u8(b, i + 3) shl 24)
 
     private fun readU16(b: ByteArray, i: Int, le: Boolean): Int = if (le) u16le(b, i) else u16be(b, i)
-    private fun readU32(b: ByteArray, i: Int, le: Boolean): Int = if (le) {
-        u8(b, i) or (u8(b, i + 1) shl 8) or (u8(b, i + 2) shl 16) or (u8(b, i + 3) shl 24)
-    } else {
-        u32be(b, i)
-    }
+    private fun readU32(b: ByteArray, i: Int, le: Boolean): Int = if (le) u32le(b, i) else u32be(b, i)
 }

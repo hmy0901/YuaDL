@@ -527,4 +527,161 @@ class DouyinExtractorTest {
         assertEquals("m4a", audio.container)
         println("[LIVE DOUYIN PHOTO-NOTE B5] id=${item.id} author=${item.authorName} photos=${item.photos.size} p0=${p0.width}x${p0.height}(${p0.format},${p0.resolutionSource}) audio=${audio.title}(${audio.audioCodec},${audio.durationMs}ms,${audio.fileSizeBytes}B)")
     }
+
+    @Test
+    fun extractsSlidesInfoMixedLivePhotosStaticAndUnavailableWithMasterVariant() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        val baseUrl = server.url("").toString().trimEnd('/')
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/web/api/v2/aweme/slidesinfo/") && path.contains("aid=6383") -> {
+                        val json = """
+                            {
+                              "status_code": 0,
+                              "aweme_details": [
+                                {
+                                  "aweme_id": "7725308479224946662",
+                                  "aweme_type": 68,
+                                  "desc": "2026年的最后一页🧩",
+                                  "create_time": 1798640000,
+                                  "author": {"nickname": "en王翊恩", "uid": "999"},
+                                  "music": {
+                                    "mid": "m1",
+                                    "title": "BGM Track",
+                                    "author": "Singer",
+                                    "duration": 30,
+                                    "play_url": {"url_list": ["$baseUrl/bgm.m4a"]}
+                                  },
+                                  "images": [
+                                    {
+                                      "uri": "tos-cn-i-0813c000-ce/live1",
+                                      "width": 2160,
+                                      "height": 3840,
+                                      "clip_type": 5,
+                                      "live_photo_type": 1,
+                                      "url_list": [
+                                        "$baseUrl/live1~tplv-dy-shrink.webp",
+                                        "$baseUrl/live1~tplv-dy-aweme-images:q75.jpeg"
+                                      ],
+                                      "video": {
+                                        "duration": 2210,
+                                        "width": 720,
+                                        "height": 1280,
+                                        "play_addr": {
+                                          "uri": "v_live_slot_1",
+                                          "width": 720,
+                                          "height": 1280,
+                                          "url_list": ["$baseUrl/fallback_720p.mp4"]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "uri": "tos-cn-i-0813c000-ce/static2",
+                                      "width": 2160,
+                                      "height": 3840,
+                                      "clip_type": 2,
+                                      "live_photo_type": 0,
+                                      "url_list": ["$baseUrl/static2.jpeg"]
+                                    },
+                                    {
+                                      "uri": "tos-cn-i-0813c000-ce/unavail3",
+                                      "width": 1080,
+                                      "height": 1440,
+                                      "clip_type": 5,
+                                      "live_photo_type": 1,
+                                      "url_list": ["$baseUrl/unavail3.jpeg"]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                        """.trimIndent()
+                        MockResponse().setResponseCode(200).setBody(json)
+                    }
+                    path.contains("video_id=v_live_slot_1") && path.contains("ratio=default") -> {
+                        MockResponse().setResponseCode(302).addHeader("Location", "$baseUrl/video/tos/cn/tos-cn-v-0015c000-ce/master_live_4k.mp4")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val fakeInspector = object : MediaInspector {
+            override suspend fun probeRemoteMp4(url: String, headers: Map<String, String>, maxMoovFetchBytes: Long): ProbedMediaMetadata? {
+                return if (url.contains("master_live_4k")) {
+                    ProbedMediaMetadata(width = 2160, height = 3840, fps = 50.0, videoCodec = VideoCodec.HEVC, videoBitrateBps = 28_250_000L, durationMs = 2210L, fileSizeBytes = 7_774_068L, hasVideoTrack = true, isIntegrityValid = true)
+                } else null
+            }
+            override suspend fun probeRemoteImage(url: String, headers: Map<String, String>): ProbedImageMetadata? = null
+            override suspend fun probeRemoteAudio(url: String, headers: Map<String, String>): ProbedMediaMetadata? = null
+            override suspend fun inspectLocalFile(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
+            override suspend fun inspectLocalImage(file: File): ProbedImageMetadata = ProbedImageMetadata()
+            override suspend fun inspectLocalAudio(file: File): ProbedMediaMetadata = ProbedMediaMetadata()
+        }
+        try {
+            val extractor = DouyinExtractor(
+                mediaInspector = fakeInspector,
+                enableRemoteHeaderProbe = true,
+                webDetailBaseUrl = baseUrl,
+                sharePageBaseUrl = baseUrl,
+                fallbackSharePageBaseUrl = baseUrl,
+                playApiBaseUrl = baseUrl
+            )
+            val res = extractor.extract("https://www.iesdouyin.com/share/slides/7725308479224946662/")
+            assertTrue("Expected Success, got $res", res is ExtractionResult.Success)
+            val item = (res as ExtractionResult.Success).items.single()
+            assertEquals(3, item.photos.size)
+            assertEquals(1, item.motionPhotoCount)
+            assertEquals(1, item.motionUnavailableCount)
+
+            // Slot 0: Live Photo with unshrunk JPEG + probed 4K 50fps HEVC Master MP4!
+            val p0 = item.photos[0]
+            assertEquals(com.hmy0901.yuadl.core.model.MotionAssetType.LIVE_PHOTO_PAIR, p0.motionType)
+            assertFalse("Shrink URL must be filtered out when unshrunk URL exists", p0.bestVariant!!.url.contains("shrink"))
+            val m0 = p0.bestMotionVariant
+            assertNotNull("Expected probed master motion variant", m0)
+            assertEquals(2160, m0!!.width)
+            assertEquals(3840, m0.height)
+            assertEquals(VideoCodec.HEVC, m0.videoCodec)
+            assertEquals(50.0, m0.fps ?: 0.0, 0.1)
+            assertTrue(m0.isMasterSource)
+
+            // Slot 1: Normal Static Photo
+            assertEquals(com.hmy0901.yuadl.core.model.MotionAssetType.STATIC_IMAGE, item.photos[1].motionType)
+
+            // Slot 2: Marked Live without video stream -> MOTION_UNAVAILABLE (never faked!)
+            assertEquals(com.hmy0901.yuadl.core.model.MotionAssetType.MOTION_UNAVAILABLE, item.photos[2].motionType)
+            assertNotNull(item.photos[2].motionUnavailableReason)
+            assertTrue(item.notices.any { it.code == ExtractionNoticeCode.MOTION_PHOTOS_DETECTED })
+            assertTrue(item.notices.any { it.code == ExtractionNoticeCode.MOTION_PHOTO_SOURCE_UNAVAILABLE })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun liveDouyinSlidesMotionPhotoExtraction7725308479224946662() = runBlocking {
+        assumeTrue("Set -Dyuadl.liveTests=true to run live platform tests", System.getProperty("yuadl.liveTests") == "true")
+        val extractor = DouyinExtractor(enableRemoteHeaderProbe = true)
+        val res = extractor.extract("https://www.iesdouyin.com/share/slides/7725308479224946662/")
+        assertTrue("Expected Success for Douyin live photo slides 7725308479224946662, got $res", res is ExtractionResult.Success)
+        val item = (res as ExtractionResult.Success).items.single()
+        assertEquals("7725308479224946662", item.id)
+        assertEquals(MediaType.PHOTO_NOTE, item.mediaType)
+        assertEquals(100, item.photos.size)
+        val livePhotos = item.photos.filter { it.motionType == com.hmy0901.yuadl.core.model.MotionAssetType.LIVE_PHOTO_PAIR }
+        val staticPhotos = item.photos.filter { it.motionType == com.hmy0901.yuadl.core.model.MotionAssetType.STATIC_IMAGE }
+        assertTrue("Expected >= 60 live photos (actual 66), got ${livePhotos.size}", livePhotos.size >= 60)
+        assertTrue("Expected >= 30 static photos (actual 34), got ${staticPhotos.size}", staticPhotos.size >= 30)
+        val firstLive = livePhotos.first()
+        val bestMotion = firstLive.bestMotionVariant
+        assertNotNull("Expected best motion variant on slot #1", bestMotion)
+        assertTrue("Expected probed >= 2160px master on slot #1, got ${bestMotion!!.resolutionText}", (bestMotion.width ?: 0) >= 2160)
+        assertEquals(VideoCodec.HEVC, bestMotion.videoCodec)
+        assertTrue(item.notices.any { it.code == ExtractionNoticeCode.MOTION_PHOTOS_DETECTED })
+        assertNotNull("Expected BGM audio track", item.audioTrack)
+        println("[LIVE DOUYIN SLIDES MOTION B8] id=${item.id} author=${item.authorName} total=${item.photos.size} live=${livePhotos.size} static=${staticPhotos.size} slot1Still=${firstLive.bestVariant?.resolutionText} slot1Motion=${bestMotion.resolutionText} ${bestMotion.fps}fps ${bestMotion.videoCodec} master=${bestMotion.isMasterSource} size=${bestMotion.fileSizeBytes}")
+    }
 }
