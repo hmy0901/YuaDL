@@ -84,7 +84,11 @@ import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.ValueSource
 import com.hmy0901.yuadl.core.model.WatermarkStatus
+import com.hmy0901.yuadl.core.media.EncoderConstraint
+import com.hmy0901.yuadl.core.media.PhotoDimension
+import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
+import com.hmy0901.yuadl.media.RealEncoderProbeResult
 import com.hmy0901.yuadl.ui.HomeUiState
 import com.hmy0901.yuadl.ui.MainViewModel
 import com.hmy0901.yuadl.ui.components.UiFormatters
@@ -113,6 +117,8 @@ fun HomeScreen(
     onDownloadPhotos: (MediaItem, List<PhotoAsset>) -> Unit,
     onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
     onComposeSlideshow: (MediaItem, List<PhotoAsset>, AudioAsset?, SlideshowComposeOptions) -> Unit,
+    onBuildSlideshowPreviewPlan: (List<PhotoDimension>, SlideshowComposeOptions, Long?, Triple<Int, Int, String>?) -> SlideshowPlan,
+    onProbeSlideshowEncoder: suspend (EncoderConstraint, Int, Int, Int, Int) -> RealEncoderProbeResult,
     onConfirmDuplicateDownload: () -> Unit,
     onDismissDuplicate: () -> Unit
 ) {
@@ -309,7 +315,10 @@ fun HomeScreen(
             SlideshowComposerSheetContent(
                 item = latestItem,
                 photos = compPhotos,
+                selectedPhotoVariantIds = state.selectedPhotoVariantIds,
                 encoderCapabilities = encoderCapabilities,
+                onBuildPreviewPlan = onBuildSlideshowPreviewPlan,
+                onProbeRealEncoder = onProbeSlideshowEncoder,
                 onStartCompose = { opts ->
                     onComposeSlideshow(latestItem, compPhotos, latestItem.audioTrack, opts)
                     composerState = null

@@ -30,7 +30,11 @@ import com.hmy0901.yuadl.core.selector.MediaFormatSelector
 import com.hmy0901.yuadl.core.updater.ReleaseUpdateInfo
 import com.hmy0901.yuadl.core.updater.UpdateCheckResult
 import com.hmy0901.yuadl.core.updater.UpdateDownloadResult
+import com.hmy0901.yuadl.core.media.EncoderConstraint
+import com.hmy0901.yuadl.core.media.PhotoDimension
+import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
+import com.hmy0901.yuadl.media.RealEncoderProbeResult
 import com.hmy0901.yuadl.service.EnqueueOutcome
 import com.hmy0901.yuadl.service.RetryOutcome
 import com.hmy0901.yuadl.settings.AppLanguage
@@ -285,6 +289,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    fun buildSlideshowPreviewPlan(
+        photoDimensions: List<PhotoDimension>,
+        options: SlideshowComposeOptions,
+        audioDurationMs: Long?,
+        rejectedRealProbeSize: Triple<Int, Int, String>? = null
+    ): SlideshowPlan = container.downloadOrchestrator.buildSlideshowPreviewPlan(
+        photoDimensions = photoDimensions,
+        options = options,
+        audioDurationMs = audioDurationMs,
+        deviceCaps = _encoderCapabilities.value,
+        rejectedRealProbeSize = rejectedRealProbeSize
+    )
+
+    suspend fun probeSlideshowEncoderConfigureStart(
+        constraint: EncoderConstraint,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int
+    ): RealEncoderProbeResult = container.downloadOrchestrator.probeSlideshowEncoderConfigureStart(
+        constraint = constraint,
+        width = width,
+        height = height,
+        fps = fps,
+        bitrateBps = bitrateBps
+    )
 
     private fun buildPhotoVariantOverrides(photos: List<PhotoAsset>): Map<String, ImageVariant> {
         val selections = _homeState.value.selectedPhotoVariantIds

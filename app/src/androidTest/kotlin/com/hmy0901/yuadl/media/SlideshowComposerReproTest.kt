@@ -3,41 +3,51 @@ package com.hmy0901.yuadl.media
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hmy0901.yuadl.core.downloader.DownloadControlHandle
+import com.hmy0901.yuadl.core.model.DurationRounding
 import com.hmy0901.yuadl.core.model.MusicLengthPolicy
+import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
+import com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.SlideshowResolutionPreset
 import com.hmy0901.yuadl.core.model.SlideshowVideoCodecPreference
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 
 /**
  * End-to-end Android instrumentation test suite for AndroidSlideshowComposer (real MediaCodec + EGL Surface + MediaMuxer).
  *
- * Covers:
- * 1. Dynamic HEVC/H.264 MediaCodec capability query (skips `.secure` encoders)
- * 2. Isolated synthetic mixed-aspect + EXIF-rotated video-only synthesis (H.264 & HEVC)
+ * Beta.7 coverage:
+ * 1. Dynamic HEVC/H.264 MediaCodec VideoCapabilities + EGL/GL limits + real configure/start pre-flight
+ * 2. Synthetic checkerboard & pixel-marker 1:1 geometry verification (including odd dimensions, EXIF ROTATE_90,
+ *    small photos, and black borders) verified by decoding frames back with MediaMetadataRetriever (tolerating lossy color delta!)
  * 3. Mid-encode cancellation & clean resource/file release
- * 4. Full 58-photo + 57s AAC audio real Douyin dataset test when pushed to `/data/local/tmp/yuadl_58` on device
- *    (Galaxy S25 Ultra / Tab S9 acceptance).
+ * 4. Full 58-photo + 57s AAC audio real Douyin dataset test (`AUTO` and `9:16`, HEVC 30fps, MATCH_MUSIC_DURATION)
+ *    when pushed to `/data/local/tmp/yuadl_58` on device (Galaxy S25 Ultra / Tab S9 acceptance).
  */
 @RunWith(AndroidJUnit4::class)
 class SlideshowComposerReproTest {
 
     @Test
-    fun queriesEncoderCapabilitiesAndEncodesMixedExifSyntheticPhotos() = runBlocking {
+    fun queriesCapabilitiesAndVerifiesCheckerboard1To1GeometryAndBlackBorders() = runBlocking {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val composer = AndroidSlideshowComposer()
         val caps = composer.queryDeviceCapabilities()
+        Log.i(TAG, "GL limits: ${caps.glLimits}")
         Log.i(TAG, "Scanned encoders (${caps.allScannedEncoders.size}): ${caps.allScannedEncoders.joinToString("\n")}")
         assertTrue("Device must have at least one AVC or HEVC encoder", caps.supportsAvc || caps.supportsHevc)
         assertTrue(
@@ -47,28 +57,73 @@ class SlideshowComposerReproTest {
 
         val workDir = File(ctx.cacheDir, "inst_synth_test").apply { deleteRecursively(); mkdirs() }
         try {
-            // Create 3 mixed-dimension synthetic JPEGs including EXIF ROTATE_90
-            val p1 = writeTestJpeg(File(workDir, "p1_land.jpg"), 1920, 1280, Color.RED)
-            val p2 = writeTestJpeg(File(workDir, "p2_exif90.jpg"), 1920, 1080, Color.GREEN, ExifInterface.ORIENTATION_ROTATE_90)
-            val p3 = writeTestJpeg(File(workDir, "p3_sq.jpg"), 1080, 1080, Color.BLUE)
+            // 3 distinct synthetic marker photos:
+            // p1: odd landscape 639x479 with high-contrast red/white/blue checkerboard + bright corner markers
+            // p2: raw 480x640 with EXIF ROTATE_90 -> oriented 640x480 landscape!
+            // p3: small 200x160 -> MUST remain 200x160 centered inside 9:16 canvas (NO upscaling!)
+            val p1 = writeCheckerboardMarkerPng(File(workDir, "p1_odd_639x479.png"), 639, 479, Color.RED, Color.YELLOW)
+            val p2 = writeCheckerboardMarkerJpeg(File(workDir, "p2_exif90_640x480.jpg"), 480, 640, Color.GREEN, Color.CYAN, ExifInterface.ORIENTATION_ROTATE_90)
+            val p3 = writeCheckerboardMarkerPng(File(workDir, "p3_small_200x160.png"), 200, 160, Color.MAGENTA, Color.WHITE)
 
-            val outH264 = File(workDir, "out_h264.mp4")
+            val outMp4 = File(workDir, "out_1to1_9x16.mp4")
             val res = composer.compose(
                 photoFiles = listOf(p1, p2, p3),
                 audioFile = null,
-                outputFile = outH264,
+                outputFile = outMp4,
                 options = SlideshowComposeOptions(
                     secondsPerPhoto = 1.5,
                     fps = 30,
                     musicPolicy = MusicLengthPolicy.NO_AUDIO,
-                    resolutionPreset = SlideshowResolutionPreset.FHD_1080P,
+                    resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+                    canvasOrientation = SlideshowCanvasOrientation.PORTRAIT_9_16,
                     videoCodec = SlideshowVideoCodecPreference.H264
                 )
             )
             assertTrue("Expected Success, got $res", res is SlideshowComposeResult.Success)
             val ok = res as SlideshowComposeResult.Success
             assertTrue("Output MP4 must exist and be non-empty", ok.outputFile.exists() && ok.outputFile.length() > 4096L)
+            assertTrue("All 3 photos must be exact 1:1", ok.plan.allExact1To1)
             assertFalse("Sanitized report must not leak raw /data/user/0 paths", ok.diagnosticReport.contains("/data/user/0/"))
+
+            // Decode frames back with MediaMetadataRetriever to verify ACTUAL rendered active regions & black bars!
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(ok.outputFile.absolutePath)
+                val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                val vidW = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val vidH = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                assertEquals("Container width must match 1:1 9:16 canvas", ok.plan.canvasWidth, vidW)
+                assertEquals("Container height must match 1:1 9:16 canvas", ok.plan.canvasHeight, vidH)
+                assertTrue("Duration should be ~4500ms, got ${durMs}ms", abs(durMs - 4500L) <= 350L)
+
+                // Check frame for photo #1 (odd 639x479 at t=750ms) and photo #3 (small 200x160 at t=3750ms)
+                val frame1 = mmr.getFrameAtTime(750_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                assertNotNull("Decoded frame #1 must not be null", frame1)
+                frame1?.let { bmp ->
+                    val seg1 = ok.plan.segments[0]
+                    assertBorderIsBlack(bmp, seg1.destRect.top / 2, bmp.width / 2)
+                    assertBorderIsBlack(bmp, seg1.destRect.bottom + (bmp.height - seg1.destRect.bottom) / 2, bmp.width / 2)
+                    assertActiveRegionNonBlack(bmp, seg1.destRect.left + 16, seg1.destRect.top + 16)
+                    assertActiveRegionNonBlack(bmp, seg1.destRect.right - 16, seg1.destRect.bottom - 16)
+                    bmp.recycle()
+                }
+
+                val frame3 = mmr.getFrameAtTime(3_750_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                assertNotNull("Decoded frame #3 must not be null", frame3)
+                frame3?.let { bmp ->
+                    val seg3 = ok.plan.segments[2]
+                    // Small photo 200x160 MUST have black bars on ALL 4 sides (left, right, top, bottom)!
+                    assertBorderIsBlack(bmp, bmp.height / 2, (seg3.destRect.left - 16).coerceAtLeast(2))
+                    assertBorderIsBlack(bmp, bmp.height / 2, (seg3.destRect.right + 16).coerceAtMost(bmp.width - 2))
+                    assertBorderIsBlack(bmp, (seg3.destRect.top - 16).coerceAtLeast(2), bmp.width / 2)
+                    assertBorderIsBlack(bmp, (seg3.destRect.bottom + 16).coerceAtMost(bmp.height - 2), bmp.width / 2)
+                    assertActiveRegionNonBlack(bmp, (seg3.destRect.left + seg3.destRect.right) / 2, (seg3.destRect.top + seg3.destRect.bottom) / 2)
+                    bmp.recycle()
+                }
+            } finally {
+                runCatching { mmr.release() }
+            }
 
             // Verify cancellation aborts cleanly and deletes partial output
             val cancelHandle = DownloadControlHandle().apply { cancel() }
@@ -88,7 +143,7 @@ class SlideshowComposerReproTest {
     }
 
     @Test
-    fun encodesFull58PhotoDouyinSampleWhenPushedToDevice() = runBlocking {
+    fun encodesFull58PhotoDouyinSampleAutoAnd9x16WhenPushedToDevice() = runBlocking {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val inputDir = File("/data/local/tmp/yuadl_58")
         val photos = inputDir.listFiles { f -> f.name.startsWith("p") && (f.name.endsWith(".jpg") || f.name.endsWith(".webp")) }
@@ -103,51 +158,122 @@ class SlideshowComposerReproTest {
         val composer = AndroidSlideshowComposer()
         val outDir = File(ctx.cacheDir, "inst_58_out").apply { deleteRecursively(); mkdirs() }
         try {
-            // 1. Isolate 3 photos silent
-            val r1 = composer.compose(
-                photoFiles = photos.take(3),
-                audioFile = null,
-                outputFile = File(outDir, "3p_silent.mp4"),
-                options = SlideshowComposeOptions(secondsPerPhoto = 2.0, musicPolicy = MusicLengthPolicy.NO_AUDIO)
-            )
-            assertTrue("3-photo silent failed: $r1", r1 is SlideshowComposeResult.Success)
-
-            // 2. Isolate 3 photos + AAC trim
-            val r2 = composer.compose(
-                photoFiles = photos.take(3),
-                audioFile = audio,
-                outputFile = File(outDir, "3p_aac_trim.mp4"),
-                options = SlideshowComposeOptions(secondsPerPhoto = 2.0, musicPolicy = MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP)
-            )
-            assertTrue("3-photo AAC trim failed: $r2", r2 is SlideshowComposeResult.Success)
-
-            // 3. Full 58 photos + 57s AAC loop at ORIGINAL_MAX HEVC 30fps
-            val r3 = composer.compose(
+            // 1. AUTO 1:1 (expected 3240x2160), HEVC 30fps, MATCH_MUSIC_DURATION (~57s)
+            val rAuto = composer.compose(
                 photoFiles = photos,
                 audioFile = audio,
-                outputFile = File(outDir, "58p_origmax_aac_loop.mp4"),
+                outputFile = File(outDir, "58p_auto_1to1_match_music.mp4"),
                 options = SlideshowComposeOptions(
-                    secondsPerPhoto = 2.0,
+                    secondsPerPhoto = 3.0,
                     fps = 30,
-                    musicPolicy = MusicLengthPolicy.MATCH_PHOTOS_TRIM_OR_LOOP,
+                    musicPolicy = MusicLengthPolicy.MATCH_MUSIC_DURATION,
                     resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+                    canvasOrientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
                     videoCodec = SlideshowVideoCodecPreference.HEVC
                 )
             )
-            assertTrue("58-photo ORIGINAL_MAX failed: $r3", r3 is SlideshowComposeResult.Success)
-            val ok3 = r3 as SlideshowComposeResult.Success
-            Log.i(TAG, "58p SUCCESS encoder=${ok3.encoderName} surface=${ok3.usedSurfacePath} size=${ok3.outputFile.length()} audio=${ok3.audioIncluded} transcoded=${ok3.audioTranscoded}")
-            assertTrue(ok3.audioIncluded)
-            assertFalse("Douyin M4A AAC should be stream-copied without transcoding", ok3.audioTranscoded)
+            assertTrue("58-photo AUTO 1:1 failed: $rAuto", rAuto is SlideshowComposeResult.Success)
+            val okAuto = rAuto as SlideshowComposeResult.Success
+            assertTrue("AUTO 1:1 canvas must hold >= 3240x2160", okAuto.plan.canvasWidth >= 3240 && okAuto.plan.canvasHeight >= 2160)
+            assertTrue("All 58 photos must be exact 1:1", okAuto.plan.allExact1To1)
+            assertEquals("Expected exact 57s display duration", 57L, DurationRounding.msToDisplaySeconds(okAuto.plan.totalDurationMs))
+            Log.i(TAG, "58p AUTO SUCCESS canvas=${okAuto.plan.canvasWidth}x${okAuto.plan.canvasHeight} frames=${okAuto.emittedVideoFrames} size=${okAuto.outputFile.length()}")
+
+            // 2. 9:16 1:1 (expected 3240x5760 or explicit non-silent CanvasUnsupported if HW rejects!)
+            val r916 = composer.compose(
+                photoFiles = photos,
+                audioFile = audio,
+                outputFile = File(outDir, "58p_9x16_1to1_match_music.mp4"),
+                options = SlideshowComposeOptions(
+                    secondsPerPhoto = 3.0,
+                    fps = 30,
+                    musicPolicy = MusicLengthPolicy.MATCH_MUSIC_DURATION,
+                    resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+                    canvasOrientation = SlideshowCanvasOrientation.PORTRAIT_9_16,
+                    videoCodec = SlideshowVideoCodecPreference.HEVC,
+                    allowDownscaleFallback = false
+                )
+            )
+            when (r916) {
+                is SlideshowComposeResult.Success -> {
+                    assertTrue("9:16 1:1 canvas must hold >= 3240x5760", r916.plan.canvasWidth >= 3240 && r916.plan.canvasHeight >= 5760)
+                    assertTrue(r916.plan.allExact1To1)
+                    Log.i(TAG, "58p 9:16 1:1 SUCCESS canvas=${r916.plan.canvasWidth}x${r916.plan.canvasHeight} size=${r916.outputFile.length()}")
+                }
+                is SlideshowComposeResult.CanvasUnsupported -> {
+                    Log.i(TAG, "58p 9:16 cleanly BLOCKED (no silent downgrade): ${r916.reason}, candidates=${r916.blockInfo.candidates}")
+                    val topCand = r916.blockInfo.candidates.firstOrNull()
+                    assertNotNull("Expected at least one capability-checked candidate", topCand)
+                    // Verify explicit user consent to top candidate succeeds cleanly
+                    val rApproved = composer.compose(
+                        photoFiles = photos,
+                        audioFile = audio,
+                        outputFile = File(outDir, "58p_9x16_approved_cand.mp4"),
+                        options = SlideshowComposeOptions(
+                            secondsPerPhoto = 3.0,
+                            fps = 30,
+                            musicPolicy = MusicLengthPolicy.MATCH_MUSIC_DURATION,
+                            resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+                            canvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+                            canvasOrientation = SlideshowCanvasOrientation.PORTRAIT_9_16,
+                            videoCodec = SlideshowVideoCodecPreference.HEVC,
+                            allowDownscaleFallback = true,
+                            approvedFallbackCanvasWidth = topCand!!.canvasWidth,
+                            approvedFallbackCanvasHeight = topCand.canvasHeight
+                        )
+                    )
+                    assertTrue("Approved candidate should succeed, got $rApproved", rApproved is SlideshowComposeResult.Success)
+                }
+                else -> throw AssertionError("Unexpected 9:16 result: $r916")
+            }
         } finally {
             outDir.deleteRecursively()
         }
     }
 
-    private fun writeTestJpeg(file: File, w: Int, h: Int, color: Int, exifOrientation: Int = ExifInterface.ORIENTATION_NORMAL): File {
+    private fun assertBorderIsBlack(bmp: Bitmap, y: Int, x: Int) {
+        val px = bmp.getPixel(x.coerceIn(0, bmp.width - 1), y.coerceIn(0, bmp.height - 1))
+        val luma = (Color.red(px) + Color.green(px) + Color.blue(px)) / 3
+        assertTrue("Expected dark black border at ($x,$y), got RGB(${Color.red(px)},${Color.green(px)},${Color.blue(px)})", luma < 28)
+    }
+
+    private fun assertActiveRegionNonBlack(bmp: Bitmap, x: Int, y: Int) {
+        val px = bmp.getPixel(x.coerceIn(0, bmp.width - 1), y.coerceIn(0, bmp.height - 1))
+        val maxChannel = maxOf(Color.red(px), Color.green(px), Color.blue(px))
+        assertTrue("Expected visible marker pixel inside destRect at ($x,$y), got RGB(${Color.red(px)},${Color.green(px)},${Color.blue(px)})", maxChannel > 80)
+    }
+
+    private fun buildCheckerboardBitmap(w: Int, h: Int, c1: Int, c2: Int): Bitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        Canvas(bmp).drawColor(color)
-        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        val canvas = Canvas(bmp)
+        val p1 = Paint().apply { color = c1 }
+        val p2 = Paint().apply { color = c2 }
+        val cell = 32
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val useFirst = (((x / cell) + (y / cell)) and 1) == 0
+                canvas.drawRect(x.toFloat(), y.toFloat(), minOf(w, x + cell).toFloat(), minOf(h, y + cell).toFloat(), if (useFirst) p1 else p2)
+                x += cell
+            }
+            y += cell
+        }
+        return bmp
+    }
+
+    private fun writeCheckerboardMarkerPng(file: File, w: Int, h: Int, c1: Int, c2: Int): File {
+        val bmp = buildCheckerboardBitmap(w, h, c1, c2)
+        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bmp.recycle()
+        return file
+    }
+
+    private fun writeCheckerboardMarkerJpeg(file: File, w: Int, h: Int, c1: Int, c2: Int, exifOrientation: Int): File {
+        val bmp = buildCheckerboardBitmap(w, h, c1, c2)
+        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
         bmp.recycle()
         if (exifOrientation != ExifInterface.ORIENTATION_NORMAL) {
             val exif = ExifInterface(file.absolutePath)

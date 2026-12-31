@@ -1,8 +1,8 @@
-# YuaDL Quality Benchmark Report (`v0.1.0-beta.6`)
+# YuaDL Quality Benchmark Report (`v0.1.0-beta.7`)
 
 **Date**: 2026-12-31  
-**Version Tested**: `v0.1.0-beta.6` (`versionCode = 10006`, building on verified `v0.1.0-beta.2`–`beta.5` baselines)  
-**Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), YuaDL `MediaInspector` (`Mp4HeaderParser` & `ImageHeaderParser`)
+**Version Tested**: `v0.1.0-beta.7` (`versionCode = 10007`, building on verified `v0.1.0-beta.2`–`beta.6` baselines)  
+**Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), YuaDL `MediaInspector` (`Mp4HeaderParser` & `ImageHeaderParser`), `SlideshowPlanCalculator` + Tiled 1:1 Geometry Verifier
 
 ---
 
@@ -90,10 +90,18 @@
 | **Photo #44** | `images[].url_list` (No WM) | `1598×1002` | `1598×1002` | JPEG | `290,012 B` | **Pass (0 err)** | `c5b88f7162de2a59` |
 | **Background Audio** | `video.play_addr.uri` (`audio/mp4`) | `57s` | `57.00s` · `44.1 kHz` · `2ch` · `128 kbps` | AAC (M4A) | `923,517 B` | **Pass (0 err)** | `8cec577b0c93351e` |
 
-- **Beta.6 Full 58-Photo + 57.0s M4A Live Download & Host FFmpeg Verification (`7725127792552019593`)**:
-  - Downloaded and `FFprobe`-verified **all 58/58 photos** (`52` JPEG + `6` WebP via mirror failover, `26,295,776 B` / `25.08 MiB`, `28` distinct resolutions from `1598×1002` up to `3238×2160` & `3240×2160` on the first 5 `~q80` originals) + full `57.0s` M4A AAC audio (`923,517 B`, SHA-256 `8cec577b0c93351e`).
-  - Verified the full 58-photo `ORIGINAL_MAX` planner geometry (`median_ratio = 1.5745`, 16-aligned canvas **`3232×2048`**, zero cropping, no meaningless upscaling) via **Host FFmpeg (`libopenh264` SDR BT.709 30fps + lossless AAC stream-copy looped to `116.01s`)**: output `45,500,013 B` (`43.39 MiB`), `3232×2048`, `30/1 fps`, `bt709`, video `3,003 kbps`, audio `aac 44.1 kHz 2ch 128 kbps`, `116.007s` video & audio duration parity, **0 FFmpeg decode errors** (SHA-256 `2d17d41ebe315bc7`).
-  - **Honesty Disclaimer**: Host FFmpeg verification validates asset integrity, ordering, aspect-ratio letterboxing, and AAC loop timing ONLY — it **does NOT substitute** for real Android `MediaCodec` hardware encoding on Samsung Galaxy S25 Ultra / Tab S9, which remains **BLOCKED / Pending Real Device**.
+- **Beta.7 Full 58-Photo + 57.0s M4A Host FFmpeg Auxiliary Verification (`7725127792552019593`, `PRESERVE_ORIGINAL_PIXELS`, `MATCH_MUSIC_DURATION` @ 30fps)**:
+  - **Root-Cause Verification**: Real 58-photo dataset has `Wmax = 3240`, `Hmax = 2160` (`p01`–`p04`: `3238×2160`, `p05`: `3240×2160`, `p26`: `2564×1440`, `p44`: `1598×1002`, `p58`: `2292×1440`) and `bgm.m4a = 57,000 ms` (`923,517 B`, AAC 44.1 kHz 2ch).
+  - **AUTO 1:1 (`3240×2160`, `1,710` frames, 30fps, `MATCH_MUSIC_DURATION`, lossless AAC stream-copy)**:
+    - Output: `39,599,463 B`, exact canvas `3240×2160` (fixing Beta.6's `3240×2058` shrink!), container & audio duration `57,000 ms`, unified filename duration **`57s`**, **0 FFmpeg decode errors**.
+    - **All 58/58 photos verified in exact original order (`#1..#58`)** against source files (`max RGB MAE = 0.36/255`).
+    - Active 1:1 pixel bounding boxes verified with pure black borders: `p01` (`1,0..3239,2160` = `3238×2160`), `p05` (`0,0..3240,2160` = `3240×2160`), `p26` (`338,360..2902,1800` = `2564×1440`), `p44` (`821,579..2419,1581` = `1598×1002`), `p58` (`474,360..2766,1800` = `2292×1440`).
+  - **9:16 1:1 Extended Black Canvas (`3240×5760`, `1,710` frames, 30fps, `MATCH_MUSIC_DURATION`, lossless AAC stream-copy)**:
+    - Output: `119,722,561 B`, exact canvas **`3240×5760`** (fixing Beta.6's `1822×3240` shrink!), container & audio duration `57,000 ms`, unified filename duration **`57s`**, **0 FFmpeg decode errors**.
+    - Active 1:1 pixel bounding boxes verified with extended top/bottom black borders (proving `3240×2160` is NEVER shrunk to `1822×1215`!): `p01` (`1,1800..3239,3960` = `3238×2160`), `p05` (`0,1800..3240,3960` = `3240×2160`), `p26` (`338,2160..2902,3600` = `2564×1440`), `p44` (`821,2379..2419,3381` = `1598×1002`), `p58` (`474,2160..2766,3600` = `2292×1440`).
+  - **Synthetic Odd-Size Checkerboard Lossy 1:1 Geometry Verification (`639×479 → 9:16 = 648×1152`)**:
+    - Encoded odd-dimension checkerboard padded 1:1 at `(4,336..643,815)` on `648×1152` black canvas, decoded back to RGB24: verified pure-black margins on all 4 sides and intact alternating checkerboard cell contrast (`c00=(33,41,50)`, `c10=(245,242,59)`, `c01=(235,35,46)`).
+  - **Honesty Disclaimer**: Host FFmpeg/FFprobe verification is strictly auxiliary (validating planner math, 1:1 active regions, 58/58 ordering, and A/V duration parity) and **does NOT substitute** for real Android `MediaCodec` hardware encoding on Samsung Galaxy S25 Ultra / Tab S9, where super-4K (`3240×5760`) hardware acceptance remains **Pending Real Device**.
 
 ### 5.2 Weibo Multi-Photo (`Ryk8t5vwg`) & Mixed Photo+Video (`RxVVSwSvG`) Verification
 - **Empirical Finding**: Weibo's JSON `"original"` field is capped at `/orj1080/` (`1080px`), `"mw2000"` at `2000px`, while **`"largest"` (`/large/`) serves the true full-resolution original upload** (even when its JSON width/height hint is capped at `2048px`) and preserves animated `.gif` verbatim (`RyiCHklim`).
@@ -110,6 +118,6 @@
 
 ## 6. Pending Benchmarks (Not Yet Verified)
 
-1. **On-Device Android `MediaCodec` + EGL Surface Local Slideshow Synthesis (`v0.1.0-beta.6` P0 Acceptance)**: Real hardware HEVC/H.264 encoder verification across all 58 photos on **Samsung Galaxy S25 Ultra / Galaxy Tab S9** is **BLOCKED / Pending Real Device** (host lacks ADB device and `/dev/kvm` user ACL for Android 15 emulator).
+1. **On-Device Android `MediaCodec` + Direct Tiled EGL Surface Super-4K (`3240×5760`) & Auto (`3240×2160`) Slideshow Verification (`v0.1.0-beta.7` P0 Acceptance)**: Real hardware HEVC/H.264 capability query, real `configure/start` pre-flight, super-4K (`3240×5760`) encoding or non-silent candidate blocking, and post-mux `57s` filename verification on **Samsung Galaxy S25 Ultra / Galaxy Tab S9** remain **Pending Real Device** (host has no connected ADB device and `/dev/kvm` lacks user ACL for emulator launch). Do NOT assume `3240×5760` hardware encoding succeeds until verified on device!
 2. **HiViTool Same-Video Comparison (`@en王翊恩` 845 MB `超高清HD.mp4`)**: Pending user-supplied share URL and HiViTool output file.
 3. **Authenticated Douyin & Weibo Account-Gated Streams**: Live testing with user-owned signed-in sessions is pending real-device acceptance.

@@ -100,14 +100,15 @@ class StorageExporter(private val context: Context) {
     ): ExportedMediaLocation {
         val resolver = context.contentResolver
         val relativePath = "${Environment.DIRECTORY_PICTURES}/YuaDL"
+        val uniqueDesired = uniqueMediaStoreName(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, relativePath, desiredFileName)
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, desiredFileName)
+            put(MediaStore.Images.Media.DISPLAY_NAME, uniqueDesired)
             put(MediaStore.Images.Media.MIME_TYPE, mimeType)
             put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("Failed to create MediaStore image entry for $desiredFileName")
+            ?: throw IOException("Failed to create MediaStore image entry for $uniqueDesired")
         try {
             resolver.openOutputStream(itemUri)?.use { out ->
                 out.write(imageBytes)
@@ -117,10 +118,11 @@ class StorageExporter(private val context: Context) {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
             }
             resolver.update(itemUri, publishValues, null, null)
+            val actualName = queryMediaStoreDisplayName(itemUri) ?: uniqueDesired
             return ExportedMediaLocation(
                 contentUri = itemUri.toString(),
-                filePath = "$relativePath/$desiredFileName",
-                finalFileName = desiredFileName
+                filePath = "$relativePath/$actualName",
+                finalFileName = actualName
             )
         } catch (e: Exception) {
             runCatching { resolver.delete(itemUri, null, null) }
@@ -158,15 +160,16 @@ class StorageExporter(private val context: Context) {
         relativePath: String
     ): ExportedMediaLocation {
         val resolver = context.contentResolver
+        val uniqueDesired = uniqueMediaStoreName(collectionUri, relativePath, desiredFileName)
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, desiredFileName)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, uniqueDesired)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
 
         val itemUri = resolver.insert(collectionUri, values)
-            ?: throw IOException("Failed to create MediaStore entry for $desiredFileName")
+            ?: throw IOException("Failed to create MediaStore entry for $uniqueDesired")
 
         try {
             resolver.openOutputStream(itemUri)?.use { out ->
@@ -180,15 +183,56 @@ class StorageExporter(private val context: Context) {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
             resolver.update(itemUri, publishValues, null, null)
+            val actualName = queryMediaStoreDisplayName(itemUri) ?: uniqueDesired
             return ExportedMediaLocation(
                 contentUri = itemUri.toString(),
-                filePath = "$relativePath/$desiredFileName",
-                finalFileName = desiredFileName
+                filePath = "$relativePath/$actualName",
+                finalFileName = actualName
             )
         } catch (e: Exception) {
             runCatching { resolver.delete(itemUri, null, null) }
             throw e
         }
+    }
+
+    private fun uniqueMediaStoreName(collectionUri: Uri, relativePath: String, desiredFileName: String): String {
+        val dotIdx = desiredFileName.lastIndexOf('.')
+        val baseName = if (dotIdx > 0) desiredFileName.substring(0, dotIdx) else desiredFileName
+        val ext = if (dotIdx > 0) desiredFileName.substring(dotIdx + 1) else "bin"
+        val relWithSlash = if (relativePath.endsWith("/")) relativePath else "$relativePath/"
+        var candidate = desiredFileName
+        var counter = 1
+        while (counter < 999 && mediaStoreEntryExists(collectionUri, relWithSlash, candidate)) {
+            candidate = "${baseName}_($counter).$ext"
+            counter++
+        }
+        return candidate
+    }
+
+    private fun mediaStoreEntryExists(collectionUri: Uri, relativePathWithSlash: String, displayName: String): Boolean {
+        return runCatching {
+            context.contentResolver.query(
+                collectionUri,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)",
+                arrayOf(displayName, relativePathWithSlash, relativePathWithSlash.trimEnd('/')),
+                null
+            )?.use { cursor -> cursor.moveToFirst() } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun queryMediaStoreDisplayName(itemUri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                itemUri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        }.getOrNull()
     }
 
     private fun exportFileToSaf(

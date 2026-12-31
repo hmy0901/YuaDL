@@ -310,6 +310,8 @@ object Mp4HeaderParser {
             container = container,
             fileSizeBytes = totalFileSizeBytes,
             durationMs = durationMs,
+            videoTrackDurationMs = videoTrack?.let { computeDurationMs(it.mdhdDuration, it.mdhdTimescale) },
+            audioTrackDurationMs = audioTrack?.let { computeDurationMs(it.mdhdDuration, it.mdhdTimescale) },
             audioSampleRateHz = audioTrack?.audioSampleRateHz,
             audioChannels = audioTrack?.audioChannels,
             hasVideoTrack = videoTrack != null,

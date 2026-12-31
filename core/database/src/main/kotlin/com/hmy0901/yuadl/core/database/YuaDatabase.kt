@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [DownloadTaskEntity::class, HistoryEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class YuaDatabase : RoomDatabase() {
@@ -72,10 +72,26 @@ abstract class YuaDatabase : RoomDatabase() {
         }
 
         /**
+         * Non-destructive migration from v3 (Beta.6) to v4 (Beta.7):
+         * adds verifiedDurationMs on download_tasks so post-mux measured duration is persisted
+         * consistently across tasks, history, details, and filenames while preserving 100% of
+         * Beta.1–Beta.6 download queue & history rows.
+         */
+        val MIGRATION_3_4_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE download_tasks ADD COLUMN verifiedDurationMs INTEGER"
+        )
+
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                MIGRATION_3_4_STATEMENTS.forEach { sql -> db.execSQL(sql) }
+            }
+        }
+
+        /**
          * Explicit migrations array. Never enable fallbackToDestructiveMigration() in production
          * so in-app updates ALWAYS preserve user download queue and history.
          */
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 
         @Volatile
         private var instance: YuaDatabase? = null

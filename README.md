@@ -6,14 +6,17 @@
 
 ---
 
-## 核心特色（`v0.1.0-beta.6`）
+## 核心特色（`v0.1.0-beta.7`）
 
-- **本機合成影片重構、高畫質硬體能力查詢與無 Root 診斷報告（Beta.6 重點更新 — 實機 MediaCodec 驗收待 Galaxy S25 Ultra / Tab S9 驗證）**
-  - **EGL14/GLES2 Surface 主管線與硬體能力查詢**：重構 `AndroidSlideshowComposer` 與 `SlideshowPlanCalculator`，動態查詢裝置 `MediaCodecInfo.VideoCapabilities`（自動排除 `.secure`/DRM 編碼器並核對解析度／對齊／FPS／碼率上限），優先走 `COLOR_FormatSurface` + EGL14/GLES2（`EGLExt.eglPresentationTimeANDROID`）單通道視音訊封裝，並保留安全邊界檢查之 `ByteBuffer` 備援。
-  - **最高畫質設定與誠實預覽**：支援 **最高可用原圖尺寸（預設，不無意義放大）**、**4K**、**2K**、**1080p**、**720p**、6 種畫布比例（自動／9:16／3:4／16:9／3:2／1:1）、**HEVC (H.265) / H.264 (AVC)**、**24/30/60 FPS（預設 30）**、**自動高品質或手動碼率（5–100 Mbps，依硬體上限調整）**、預估檔案大小與硬體相容調整提醒（絕不靜默降級、絕不偽造 HDR/10-bit）。
-  - **驗證暫存素材保留與快取管理**：合成失敗後於內部暫存目錄保留已驗證 SHA-256 的圖片與音訊（`manifest.json`），重試可直接復用免重抓 58 張原圖；設定頁新增「清理暫存素材」入口並附 7 天 TTL／1.5 GB 上限自動維護（絕不動到已匯出相簿或 SAF 檔案）；介面僅於完成並通過輸出驗證後才顯示「本機合成（已編碼）」。
-  - **App 內可複製／匯出隱私遮蔽診斷報告**：無需 Root 或 ADB 即可複製或透過 SAF 匯出 `.txt` 診斷報告，以繁體中文標示失敗階段與建議操作、保留原始例外堆疊並自動遮蔽 Cookie／Token／PAT／簽章 URL 參數與私人路徑。
-  - **誠實狀態說明**：由於建置主機無 ADB 實機且 `/dev/kvm` 無模擬器存取權限，Android 真實 `MediaCodec` 合成流程標記為 **BLOCKED / Pending Real Device**，待於 Galaxy S25 Ultra / Tab S9 實機以本診斷候選 APK 完成 58 張實測後才宣稱 Bug 正式修復。
+- **原圖 1:1 像素保留、畫布延伸、硬體實測預檢與時長／檔名一致性修正（Beta.7 重點更新 — 實機超 4K MediaCodec 輸出待 Galaxy S25 Ultra / Tab S9 驗證）**
+  - **三種明確畫布適配模式與互斥規則**：新增 **保留原圖解析度（1:1 延伸黑底，最高可用原圖尺寸時預設）**、**適應輸出畫布（留黑邊不裁切）**、**填滿畫布（明確置中裁切）**。固定解析度（720p／1080p／2K／4K）與原圖 1:1 模式明確區隔，絕不同時承諾互斥的固定尺寸與原圖 1:1。
+  - **Long 防溢位精確比例畫布延伸**：讀取所有選定圖片套用 EXIF 後的真實解碼尺寸取得 `Wmax`、`Hmax`。指定約分比例 `a:b` 時以 `Long` 計算最小滿足 `k >= max(ceil(Wmax/a), ceil(Hmax/b))` 並向上對齊編碼器寬高對齊，輸出 `a*k × b*k`（例如 `3240×2160` 在 `9:16` 下為 **`3240×5760`**、`1920×1080` 在 `9:16` 下為 **`1926×3424`**，不再將長邊鎖定於 `3240` 或硬編碼 4K 上限）；自動比例採用最小對齊外接畫布（`ceil_align(Wmax) × ceil_align(Hmax)`），保留每張原圖（含小圖與奇數尺寸）精確 1:1 像素。
+  - **直接分塊 EGL/GLES2 1:1 渲染**：升級 `EglSurfaceRenderer` 與 `AndroidSlideshowComposer` 直接上傳原圖紋理（超過 `GL_MAX_TEXTURE_SIZE` 時自動分塊渲染，免除巨型全畫布軟體 Bitmap 記憶體佔用），採用 `highp` UV、像素對齊 NDC、`GL_NEAREST`（1:1 模式）與 `inSampleSize = 1`／`inScaled = false`／EXIF 無濾波精確像素旋轉；同時明確誠實揭露：原圖／原流直接下載維持零轉碼，本機合成影片仍屬有損視訊編碼。
+  - **動態 MediaCodec／EGL 能力查詢、`configure/start` 實測預檢與零靜默降級阻擋**：動態查詢 `VideoCapabilities`（寬高範圍、對齊、`isSizeSupported`、`areSizeAndRateSupported`、碼率範圍）及 `GL_MAX_TEXTURE_SIZE`／`GL_MAX_VIEWPORT_DIMS`，並以真實 `MediaCodec.configure` + `createInputSurface` + `start` 驗證。若裝置無法編碼要求的 1:1 畫布，絕不靜默降級或自動切換高耗能軟體編碼／FFmpeg，而是顯示不支援原因、要求尺寸、維持 1:1 的替代選項（自動比例／調整 FPS／切換編碼器）及經能力查詢的候選縮小尺寸（含最大圖縮放比例與像素保留率），須由使用者明確同意縮小。
+  - **幀級精準時長排程與封裝後實測檔名**：根除 Beta.6 `58 × 3.0s = 174s` 過時檔名與 `57000/58 = 982ms → 29 frames → 56.07s` 掉秒問題。改採累積整數幀分配（確保 58 張皆完整出現且順序正確、總幀數精準對應計畫／音樂時長）與有理數 PTS `(frameIndex * 1_000_000L) / fps`；封裝完成後以 `MediaExtractor` + `MediaMetadataRetriever` 實測時長並套用統一四捨五入規則（`DurationRounding.msToDisplaySeconds`）產生最終檔名（含防覆蓋與 MediaStore 實際檔名回讀）、歷史紀錄與詳情。
+  - **誠實狀態說明**：建置主機無連接 ADB 實機且 `/dev/kvm` 權限受限無法啟動模擬器，故真實 Android 硬體超 4K `MediaCodec` 輸出仍標示為 **Pending Real Device**，本版以正式簽章診斷候選版發布，待 Galaxy S25 Ultra / Tab S9 實機依 `TEST_REPORT.md` 步驟驗收。
+- **既有功能完整保留（Beta.1–Beta.6）**
+  - 保留驗證暫存素材快取與設定頁清理（7 天 TTL／1.5 GB 上限）、強化隱私遮蔽診斷報告（新增原圖尺寸／EXIF、要求與實際畫布、逐圖縮放／保留率、編碼器／GL 限制、`configure/start` 結果、實測時長與檔名）、Room 非破壞性遷移（`v1 → v2 → v3 → v4`）。
 - **下載與歷史詳情頁、完整原始文案與安全批次刪除（Beta.6 新增）**
   - **完整原始文案**：首頁解析卡片、下載詳情頁與歷史詳情頁皆支援展開／收合完整文案（含微博長文 `longText`）、原生 `SelectionContainer` 部分選取複製與一鍵「複製全文」，保留原始換行、Emoji、Hashtag、標點與原文語言。
   - **下載與歷史詳情頁**：點按任意卡片可檢視完整文案、作者、作品 ID、原作品連結、媒體類型、狀態、實測解析度／編碼／FPS／碼率／大小／時間／檔案位置與錯誤診斷（嚴格區分「不適用」與「未知」），支援開啟／分享現存媒體、開啟原作品、重新解析並下載（解決過期連結並自動補齊舊版紀錄缺失文案）、圖文批次明細與單張重試。

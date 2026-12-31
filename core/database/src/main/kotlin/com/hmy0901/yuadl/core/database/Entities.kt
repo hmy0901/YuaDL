@@ -60,6 +60,7 @@ data class DownloadTaskEntity(
     val verifiedVideoCodec: String? = null,
     val verifiedAudioCodec: String? = null,
     val verifiedBitrateBps: Long? = null,
+    val verifiedDurationMs: Long? = null,
     val fallbackNotice: String? = null
 )
 

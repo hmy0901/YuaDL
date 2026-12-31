@@ -1,5 +1,6 @@
 package com.hmy0901.yuadl.ui.components
 
+import com.hmy0901.yuadl.core.model.DurationRounding
 import java.util.Locale
 
 object UiFormatters {
@@ -27,12 +28,19 @@ object UiFormatters {
 
     fun formatDuration(ms: Long?, unknownLabel: String): String {
         if (ms == null || ms <= 0L) return unknownLabel
-        val totalSec = ms / 1000L
+        val totalSec = DurationRounding.msToDisplaySeconds(ms)
         val h = totalSec / 3600L
         val m = (totalSec % 3600L) / 60L
         val s = totalSec % 60L
         return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    fun formatDurationPrecise(ms: Long?, unknownLabel: String): String {
+        if (ms == null || ms <= 0L) return unknownLabel
+        val rounded = formatDuration(ms, unknownLabel)
+        val exactSec = String.format(Locale.US, "%.2fs", ms / 1000.0)
+        return "$rounded ($exactSec)"
     }
 
     fun formatFps(fps: Double?, unknownLabel: String): String {
