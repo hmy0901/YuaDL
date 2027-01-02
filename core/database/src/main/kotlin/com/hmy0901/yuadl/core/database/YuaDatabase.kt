@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [DownloadTaskEntity::class, HistoryEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 abstract class YuaDatabase : RoomDatabase() {
@@ -114,10 +114,31 @@ abstract class YuaDatabase : RoomDatabase() {
         }
 
         /**
+         * Non-destructive migration from v5 (Beta.8) to v6 (Beta.9):
+         * adds persistent background-recovery metadata (autoRetryCount, waitReason, nextRetryAtEpochMs,
+         * lastHttpStatus, expectedValidator, backgroundEventsJson) while preserving 100% of Beta.1–Beta.8
+         * download queue & history rows.
+         */
+        val MIGRATION_5_6_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE download_tasks ADD COLUMN autoRetryCount INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE download_tasks ADD COLUMN waitReason TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN nextRetryAtEpochMs INTEGER",
+            "ALTER TABLE download_tasks ADD COLUMN lastHttpStatus INTEGER",
+            "ALTER TABLE download_tasks ADD COLUMN expectedValidator TEXT",
+            "ALTER TABLE download_tasks ADD COLUMN backgroundEventsJson TEXT"
+        )
+
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                MIGRATION_5_6_STATEMENTS.forEach { sql -> db.execSQL(sql) }
+            }
+        }
+
+        /**
          * Explicit migrations array. Never enable fallbackToDestructiveMigration() in production
          * so in-app updates ALWAYS preserve user download queue and history.
          */
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
 
         @Volatile
         private var instance: YuaDatabase? = null

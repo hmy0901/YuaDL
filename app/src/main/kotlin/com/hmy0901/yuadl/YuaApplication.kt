@@ -15,8 +15,11 @@ import com.hmy0901.yuadl.media.AndroidLosslessMuxer
 import com.hmy0901.yuadl.media.AndroidMediaInspector
 import com.hmy0901.yuadl.media.AndroidSlideshowComposer
 import com.hmy0901.yuadl.media.StorageExporter
+import com.hmy0901.yuadl.core.model.ExtractionResult
+import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.service.DownloadForegroundService
 import com.hmy0901.yuadl.service.DownloadOrchestrator
+import com.hmy0901.yuadl.service.RefreshedTaskUrls
 import com.hmy0901.yuadl.settings.SettingsRepository
 import com.hmy0901.yuadl.updater.AndroidApkInstaller
 
@@ -70,7 +73,47 @@ class AppContainer(application: Application) {
         storageExporter = storageExporter,
         mediaInspector = mediaInspector,
         slideshowComposer = slideshowComposer,
-        verifiedAssetCache = verifiedAssetCache
+        verifiedAssetCache = verifiedAssetCache,
+        assetRefresher = { task ->
+            val url = task.canonicalUrl.ifBlank { task.sourceUrl }.trim()
+            if (url.isBlank()) return@DownloadOrchestrator null
+            val res = when (runCatching { Platform.valueOf(task.platform) }.getOrDefault(Platform.UNKNOWN)) {
+                Platform.DOUYIN -> douyinExtractor.extract(url)
+                Platform.WEIBO -> weiboExtractor.extract(url)
+                Platform.UNKNOWN -> return@DownloadOrchestrator null
+            }
+            val items = (res as? ExtractionResult.Success)?.items.orEmpty()
+            val matchedItem = items.firstOrNull { it.id == task.itemId } ?: items.firstOrNull() ?: return@DownloadOrchestrator null
+            when (task.mediaType) {
+                DownloadOrchestrator.MEDIA_TYPE_AUDIO -> {
+                    val audio = matchedItem.audioTrack ?: return@DownloadOrchestrator null
+                    RefreshedTaskUrls(videoUrl = audio.url, backupUrls = audio.backupUrls)
+                }
+                DownloadOrchestrator.MEDIA_TYPE_IMAGE,
+                DownloadOrchestrator.MEDIA_TYPE_MOTION_PHOTO -> {
+                    val slotIdx = ((task.batchIndex ?: 1) - 1).coerceAtLeast(0)
+                    val photo = matchedItem.photos.firstOrNull { it.pairId != null && it.pairId == task.pairId }
+                        ?: matchedItem.photos.firstOrNull { it.index == slotIdx }
+                        ?: matchedItem.photos.firstOrNull()
+                        ?: return@DownloadOrchestrator null
+                    val still = photo.bestVariant ?: return@DownloadOrchestrator null
+                    val motion = photo.bestMotionVariant
+                    RefreshedTaskUrls(
+                        videoUrl = still.url,
+                        backupUrls = still.backupUrls,
+                        motionVideoUrl = motion?.url ?: photo.effectiveMotionVideoUrl,
+                        motionBackupUrls = motion?.backupUrls.orEmpty()
+                    )
+                }
+                else -> {
+                    // Match exact formatId if present, else highest-quality matching stream for same itemId
+                    val fmt = matchedItem.formats.firstOrNull { it.id == task.formatId }
+                        ?: matchedItem.formats.firstOrNull()
+                        ?: return@DownloadOrchestrator null
+                    RefreshedTaskUrls(videoUrl = fmt.videoUrl, backupUrls = fmt.backupUrls)
+                }
+            }
+        }
     )
 
     val updateManager = UpdateManager(

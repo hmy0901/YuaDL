@@ -2,8 +2,11 @@ package com.hmy0901.yuadl.service
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.hmy0901.yuadl.BuildConfig
 import com.hmy0901.yuadl.R
@@ -108,10 +111,33 @@ data class HistoryDeleteReport(
 data class ActiveTransferSummary(
     val activeCount: Int = 0,
     val queuedCount: Int = 0,
+    val waitingNetworkCount: Int = 0,
+    val waitingSystemCount: Int = 0,
+    val hasComposingWork: Boolean = false,
+    val currentStage: String = "",
     val currentTitle: String = "",
     val progressPercent: Int = 0,
     val totalSpeedBytesPerSec: Long = 0L,
-    val minEtaSeconds: Long? = null
+    val minEtaSeconds: Long? = null,
+    val completedBatchItems: Int = 0,
+    val totalBatchItems: Int = 0
+)
+
+data class RefreshedTaskUrls(
+    val videoUrl: String,
+    val backupUrls: List<String> = emptyList(),
+    val motionVideoUrl: String? = null,
+    val motionBackupUrls: List<String> = emptyList()
+)
+
+private data class SlideshowFetchFailure(
+    val stage: String,
+    val message: String,
+    val detail: String,
+    val httpStatus: Int? = null,
+    val isRecoverable: Boolean = false,
+    val isUrlExpired: Boolean = false,
+    val retryAfterSec: Long? = null
 )
 
 @Serializable
@@ -171,14 +197,20 @@ class DownloadOrchestrator(
     private val storageExporter: StorageExporter,
     private val mediaInspector: MediaInspector,
     private val slideshowComposer: AndroidSlideshowComposer = AndroidSlideshowComposer(),
-    private val verifiedAssetCache: VerifiedAssetCache = VerifiedAssetCache(File(context.filesDir, "verified_asset_cache"))
+    private val verifiedAssetCache: VerifiedAssetCache = VerifiedAssetCache(File(context.filesDir, "verified_asset_cache")),
+    private val assetRefresher: (suspend (DownloadTaskEntity) -> RefreshedTaskUrls?)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
     private val activeHandles = ConcurrentHashMap<String, DownloadControlHandle>()
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val startingTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val systemDeferringTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val urlRefreshedThisAttempt = ConcurrentHashMap.newKeySet<String>()
     private val lastDbProgressWriteNs = ConcurrentHashMap<String, Long>()
     private val lastDbProgressState = ConcurrentHashMap<String, String>()
+    private val globalLifecycleLock = Any()
+    private val globalLifecycleEvents = ArrayDeque<BackgroundLifecycleEvent>()
     private val tempDir: File by lazy {
         File(context.filesDir, "download_staging").apply { mkdirs() }
     }
@@ -200,19 +232,170 @@ class DownloadOrchestrator(
             taskDao.observeAll().collect { list ->
                 val active = list.filter { it.status in IN_FLIGHT_STATUS_NAMES }
                 val queued = list.filter { it.status == DownloadStatus.QUEUED.name }
-                val firstActive = active.firstOrNull()
-                val pct = firstActive?.let { t ->
-                    val tot = t.totalBytes ?: 0L
-                    if (tot > 0L) ((t.downloadedBytes * 100L) / tot).toInt().coerceIn(0, 100) else 0
-                } ?: 0
+                val waitNet = list.count { it.status == DownloadStatus.WAITING_FOR_NETWORK.name }
+                val waitSys = list.count { it.status == DownloadStatus.WAITING_FOR_SYSTEM.name }
+                val hasComposing = active.any { it.status == DownloadStatus.COMPOSING.name }
+                val firstActive = active.firstOrNull() ?: queued.firstOrNull()
+                val activeBatchId = firstActive?.batchId
+                val batchPeers = if (!activeBatchId.isNullOrBlank()) list.filter { it.batchId == activeBatchId } else emptyList()
+                val batchCompleted = batchPeers.count { it.status == DownloadStatus.COMPLETED.name }
+                val batchTotal = batchPeers.size
+                val pct = if (batchTotal > 1) {
+                    ((batchCompleted * 100) / batchTotal).coerceIn(0, 100)
+                } else {
+                    firstActive?.let { t ->
+                        val tot = t.totalBytes ?: 0L
+                        if (tot > 0L) ((t.downloadedBytes * 100L) / tot).toInt().coerceIn(0, 100) else 0
+                    } ?: 0
+                }
+                val stageText = when (firstActive?.status) {
+                    DownloadStatus.RESOLVING.name -> locStr(R.string.status_resolving)
+                    DownloadStatus.PROBING.name -> locStr(R.string.status_probing)
+                    DownloadStatus.RECOVERING.name -> locStr(R.string.status_recovering)
+                    DownloadStatus.PACKAGING.name -> locStr(R.string.status_packaging)
+                    DownloadStatus.VERIFYING.name -> locStr(R.string.status_verifying)
+                    DownloadStatus.SAVING.name -> locStr(R.string.status_saving)
+                    else -> ""
+                }
                 _summary.value = ActiveTransferSummary(
                     activeCount = active.size,
                     queuedCount = queued.size,
-                    currentTitle = firstActive?.title.orEmpty(),
+                    waitingNetworkCount = waitNet,
+                    waitingSystemCount = waitSys,
+                    hasComposingWork = hasComposing,
+                    currentStage = stageText,
+                    currentTitle = firstActive?.batchLabel?.takeIf { batchTotal > 1 } ?: firstActive?.title.orEmpty(),
                     progressPercent = pct,
                     totalSpeedBytesPerSec = active.sumOf { it.speedBytesPerSec },
-                    minEtaSeconds = active.mapNotNull { it.etaSeconds }.minOrNull()
+                    minEtaSeconds = active.mapNotNull { it.etaSeconds }.minOrNull(),
+                    completedBatchItems = batchCompleted,
+                    totalBatchItems = batchTotal
                 )
+            }
+        }
+        registerConnectivityObserver()
+    }
+
+    private fun registerConnectivityObserver() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    recordGlobalLifecycleEvent("NET_AVAILABLE", "network_callback")
+                    resumeEligibleWaitingTasksAsync(trigger = "NET_AVAILABLE", allowForegroundOnlyWork = false)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        resumeEligibleWaitingTasksAsync(trigger = "NET_VALIDATED", allowForegroundOnlyWork = false)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    recordGlobalLifecycleEvent("NET_LOST", "network_callback")
+                }
+            })
+        }
+    }
+
+    fun recordGlobalLifecycleEvent(event: String, detail: String = "") {
+        val ev = BackgroundLifecycleEvent(
+            monotonicMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L),
+            wallEpochMs = System.currentTimeMillis(),
+            event = event,
+            detail = DiagnosticsSanitizer.sanitize(detail).take(180)
+        )
+        synchronized(globalLifecycleLock) {
+            globalLifecycleEvents.addLast(ev)
+            while (globalLifecycleEvents.size > 32) globalLifecycleEvents.removeFirst()
+        }
+    }
+
+    private fun formatGlobalEventsBlock(): String {
+        val snap = synchronized(globalLifecycleLock) { globalLifecycleEvents.toList() }
+        if (snap.isEmpty()) return ""
+        return buildString {
+            appendLine("--- Service & Background Process Events ---")
+            snap.takeLast(12).forEach { ev ->
+                appendLine("+${ev.monotonicMs}ms [${ev.event}] ${ev.detail}".trimEnd())
+            }
+        }
+    }
+
+    fun collectBackgroundHealthSnapshot(): BackgroundSystemSnapshot =
+        BackgroundHealthDiagnostics.collectSnapshot(context)
+
+    suspend fun hasInFlightOrQueuedWorkNow(): Boolean {
+        if (activeJobs.values.any { it.isActive } || startingTaskIds.isNotEmpty()) return true
+        return runCatching { taskDao.countInFlightOrQueued() > 0 }.getOrDefault(false)
+    }
+
+    fun onAppForegrounded() {
+        recordGlobalLifecycleEvent("APP_FOREGROUNDED", "MainActivity.onResume")
+        resumeEligibleWaitingTasksAsync(trigger = "APP_FOREGROUND", allowForegroundOnlyWork = true)
+    }
+
+    private fun resumeEligibleWaitingTasksAsync(trigger: String, allowForegroundOnlyWork: Boolean) {
+        scope.launch {
+            val settings = settingsRepository.settingsFlow.first()
+            val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
+            val now = System.currentTimeMillis()
+            val recoverable = taskDao.getAutoRecoverableTasks()
+            var startedAny = false
+            for (task in recoverable) {
+                if (activeJobs[task.taskId]?.isActive == true || task.taskId in startingTaskIds) continue
+                when (task.status) {
+                    DownloadStatus.WAITING_FOR_NETWORK.name -> {
+                        if (!snap.networkConnected) continue
+                        if (settings.wifiOnlyDownloads && !snap.networkUnmetered) continue
+                        if (!allowForegroundOnlyWork && (task.nextRetryAtEpochMs ?: 0L) > now) continue
+                        val updatedEvents = BackgroundHealthDiagnostics.appendEventJson(task.backgroundEventsJson, "AUTO_RESUME", "trigger=$trigger")
+                        taskDao.updateWaitState(
+                            taskId = task.taskId,
+                            status = DownloadStatus.RECOVERING.name,
+                            waitReason = null,
+                            errorMessage = null,
+                            autoRetryCount = task.autoRetryCount,
+                            nextRetryAtEpochMs = null,
+                            lastHttpStatus = task.lastHttpStatus,
+                            expectedValidator = task.expectedValidator,
+                            backgroundEventsJson = updatedEvents,
+                            diagnosticReport = task.diagnosticReport,
+                            updatedAt = now
+                        )
+                        startTask(task.taskId, isUserInitiatedForeground = allowForegroundOnlyWork)
+                        startedAny = true
+                    }
+                    DownloadStatus.WAITING_FOR_SYSTEM.name -> {
+                        if (task.waitReason == WAIT_REASON_BACKGROUND_CODEC && !allowForegroundOnlyWork && !snap.screenInteractive) {
+                            continue
+                        }
+                        if (!allowForegroundOnlyWork && (task.nextRetryAtEpochMs ?: 0L) > now) continue
+                        val updatedEvents = BackgroundHealthDiagnostics.appendEventJson(task.backgroundEventsJson, "AUTO_RESUME", "trigger=$trigger")
+                        taskDao.updateWaitState(
+                            taskId = task.taskId,
+                            status = DownloadStatus.RECOVERING.name,
+                            waitReason = null,
+                            errorMessage = null,
+                            autoRetryCount = task.autoRetryCount,
+                            nextRetryAtEpochMs = null,
+                            lastHttpStatus = task.lastHttpStatus,
+                            expectedValidator = task.expectedValidator,
+                            backgroundEventsJson = updatedEvents,
+                            diagnosticReport = task.diagnosticReport,
+                            updatedAt = now
+                        )
+                        startTask(task.taskId, isUserInitiatedForeground = allowForegroundOnlyWork)
+                        startedAny = true
+                    }
+                    else -> Unit
+                }
+            }
+            if (startedAny && allowForegroundOnlyWork) {
+                DownloadForegroundService.startOrUpdate(context)
             }
         }
     }
@@ -672,7 +855,7 @@ class DownloadOrchestrator(
         } else {
             "nofb"
         }
-        val formatKey = "synth_${sortedPhotos.size}p_${options.resolutionPreset.name}_${options.canvasFitMode.name}_${options.canvasOrientation.name}_${options.videoCodec.name}_${options.fps}fps_${(options.secondsPerPhoto * 10).roundToInt()}_${options.musicPolicy.name}_$fallbackTag"
+        val formatKey = "synth_${sortedPhotos.size}p_${options.resolutionPreset.name}_${options.canvasFitMode.name}_${options.canvasOrientation.name}_${options.autoAspectStrategy.name}_${options.videoCodec.name}_${options.fps}fps_${(options.secondsPerPhoto * 10).roundToInt()}_${options.musicPolicy.name}_$fallbackTag"
         val activeDup = taskDao.findActiveDuplicate(item.platform.name, item.id, formatKey)
         if (activeDup != null) {
             return EnqueueOutcome.DuplicateInQueue(activeDup.taskId)
@@ -780,22 +963,159 @@ class DownloadOrchestrator(
 
     fun recoverInterruptedTasksOnStartup() {
         scope.launch {
+            recordGlobalLifecycleEvent("PROCESS_STARTUP_RECOVERY", "YuaApplication.onCreate")
             runStartupStagingMaintenance()
-            val recoverable = taskDao.getRecoverableTasks()
+            val settings = settingsRepository.settingsFlow.first()
+            val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
+            // Strictly excludes user-paused (`PAUSED`) tasks!
+            val recoverable = taskDao.getAutoRecoverableTasks()
+            val now = System.currentTimeMillis()
+            var hasWaiting = false
             for (task in recoverable) {
-                if (task.status in IN_FLIGHT_STATUS_NAMES || task.status == DownloadStatus.QUEUED.name) {
-                    taskDao.updateStatusAndError(
-                        taskId = task.taskId,
-                        status = DownloadStatus.QUEUED.name,
-                        errorMessage = null,
-                        recVideo = task.recoverableVideoTempPath,
-                        recAudio = task.recoverableAudioTempPath,
-                        updatedAt = System.currentTimeMillis()
+                val updatedEvents = BackgroundHealthDiagnostics.appendEventJson(
+                    task.backgroundEventsJson,
+                    "PROCESS_RECOVERED",
+                    "prevStatus=${task.status} net=${snap.networkTransport}"
+                )
+                if (task.status == DownloadStatus.WAITING_FOR_NETWORK.name &&
+                    (!snap.networkConnected || (settings.wifiOnlyDownloads && !snap.networkUnmetered))
+                ) {
+                    taskDao.updateBackgroundEvents(task.taskId, updatedEvents, now)
+                    hasWaiting = true
+                    continue
+                }
+                if (task.status == DownloadStatus.WAITING_FOR_SYSTEM.name &&
+                    task.waitReason == WAIT_REASON_BACKGROUND_CODEC &&
+                    !snap.screenInteractive
+                ) {
+                    taskDao.updateBackgroundEvents(task.taskId, updatedEvents, now)
+                    hasWaiting = true
+                    continue
+                }
+                taskDao.updateWaitState(
+                    taskId = task.taskId,
+                    status = DownloadStatus.QUEUED.name,
+                    waitReason = null,
+                    errorMessage = null,
+                    autoRetryCount = task.autoRetryCount,
+                    nextRetryAtEpochMs = null,
+                    lastHttpStatus = task.lastHttpStatus,
+                    expectedValidator = task.expectedValidator,
+                    backgroundEventsJson = updatedEvents,
+                    diagnosticReport = task.diagnosticReport,
+                    updatedAt = now
+                )
+                startTask(task.taskId, isUserInitiatedForeground = false)
+            }
+            if (hasWaiting) {
+                DownloadRecoveryWorker.schedule(context, wifiOnly = settings.wifiOnlyDownloads, initialDelayMs = 5_000L)
+            }
+        }
+    }
+
+    /**
+     * Executed inside [DownloadRecoveryWorker] or [DownloadTransferJobService]: launches all eligible
+     * auto-recoverable tasks (strictly respecting user-paused tasks and single-owner deduplication),
+     * AWAITS their settlement, and returns true iff waiting tasks still remain to be rescheduled.
+     */
+    suspend fun runBackgroundRecoveryUntilSettled(trigger: String): Boolean {
+        val settings = settingsRepository.settingsFlow.first()
+        val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
+        val now = System.currentTimeMillis()
+        recordGlobalLifecycleEvent("RECOVERY_RUN_START", "trigger=$trigger ${snap.toSanitizedDiagnosticLine()}")
+
+        val candidates = taskDao.getAutoRecoverableTasks()
+        if (candidates.isEmpty()) return false
+
+        val launchedJobs = mutableListOf<Job>()
+        for (task in candidates) {
+            if (task.status == DownloadStatus.WAITING_FOR_SYSTEM.name &&
+                task.waitReason == WAIT_REASON_BACKGROUND_CODEC &&
+                !snap.screenInteractive
+            ) {
+                continue
+            }
+            if (settings.wifiOnlyDownloads && !snap.networkUnmetered) {
+                continue
+            }
+            if (!snap.networkConnected && task.status == DownloadStatus.WAITING_FOR_NETWORK.name) {
+                continue
+            }
+            val existingJob = activeJobs[task.taskId]
+            if (existingJob != null && existingJob.isActive) {
+                launchedJobs += existingJob
+                continue
+            }
+            val updatedEvents = BackgroundHealthDiagnostics.appendEventJson(
+                task.backgroundEventsJson,
+                "BG_RECOVERY_START",
+                "trigger=$trigger prev=${task.status}"
+            )
+            taskDao.updateWaitState(
+                taskId = task.taskId,
+                status = DownloadStatus.RECOVERING.name,
+                waitReason = null,
+                errorMessage = null,
+                autoRetryCount = task.autoRetryCount,
+                nextRetryAtEpochMs = null,
+                lastHttpStatus = task.lastHttpStatus,
+                expectedValidator = task.expectedValidator,
+                backgroundEventsJson = updatedEvents,
+                diagnosticReport = task.diagnosticReport,
+                updatedAt = now
+            )
+            startTask(task.taskId, isUserInitiatedForeground = false)?.let { launchedJobs += it }
+        }
+
+        // Wait for all currently active / launched tasks to finish or settle cleanly!
+        launchedJobs.forEach { job -> runCatching { job.join() } }
+        activeJobs.values.toList().forEach { job -> runCatching { job.join() } }
+
+        val remaining = taskDao.getAutoRecoverableTasks()
+        val hasRecoverableLeft = remaining.any {
+            it.status == DownloadStatus.WAITING_FOR_NETWORK.name ||
+                it.status == DownloadStatus.WAITING_FOR_SYSTEM.name ||
+                it.status == DownloadStatus.QUEUED.name
+        }
+        return hasRecoverableLeft
+    }
+
+    /**
+     * Called by [DownloadTransferJobService.onStopJob]: moves active tasks safely into
+     * `WAITING_FOR_SYSTEM` without deleting partial files and reports whether rescheduling is needed.
+     */
+    fun handleBackgroundJobStopped(stopReason: Int): Boolean {
+        recordGlobalLifecycleEvent("UIDT_JOB_STOPPED", "stopReason=$stopReason")
+        val ids = activeHandles.keys.toList()
+        if (ids.isEmpty()) return false
+        ids.forEach { id ->
+            systemDeferringTaskIds.add(id)
+            activeHandles[id]?.pause()
+        }
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val msg = locStr(R.string.download_wait_system_resume)
+            for (id in ids) {
+                val existing = taskDao.getById(id) ?: continue
+                if (existing.status in IN_FLIGHT_STATUS_NAMES || existing.status == DownloadStatus.QUEUED.name) {
+                    val events = BackgroundHealthDiagnostics.appendEventJson(existing.backgroundEventsJson, "JOB_STOPPED", "stopReason=$stopReason")
+                    taskDao.updateWaitState(
+                        taskId = id,
+                        status = DownloadStatus.WAITING_FOR_SYSTEM.name,
+                        waitReason = "JOB_STOPPED_$stopReason",
+                        errorMessage = msg,
+                        autoRetryCount = existing.autoRetryCount,
+                        nextRetryAtEpochMs = now + 10_000L,
+                        lastHttpStatus = existing.lastHttpStatus,
+                        expectedValidator = existing.expectedValidator,
+                        backgroundEventsJson = events,
+                        diagnosticReport = existing.diagnosticReport,
+                        updatedAt = now
                     )
-                    startTask(task.taskId)
                 }
             }
         }
+        return true
     }
 
     /**
@@ -883,12 +1203,35 @@ class DownloadOrchestrator(
         freed
     }
 
-    fun startTask(taskId: String) {
-        if (activeJobs[taskId]?.isActive == true) return
-        DownloadForegroundService.startOrUpdate(context)
+    fun startTask(taskId: String, isUserInitiatedForeground: Boolean = true): Job? {
+        activeJobs[taskId]?.takeIf { it.isActive }?.let { return it }
+        if (!startingTaskIds.add(taskId)) return activeJobs[taskId]
+
+        val fgsStarted = DownloadForegroundService.startOrUpdate(context)
+        if (!fgsStarted) {
+            recordGlobalLifecycleEvent("FGS_START_RESTRICTED", "taskId=$taskId userFg=$isUserInitiatedForeground")
+            scope.launch {
+                val settings = settingsRepository.settingsFlow.first()
+                DownloadRecoveryWorker.schedule(context, wifiOnly = settings.wifiOnlyDownloads, initialDelayMs = 2_000L)
+            }
+        } else if (isUserInitiatedForeground) {
+            scope.launch {
+                val settings = settingsRepository.settingsFlow.first()
+                val estBytes = taskDao.getById(taskId)?.totalBytes ?: (16L * 1024L * 1024L)
+                val scheduledUidt = DownloadTransferJobService.scheduleUserInitiatedIfSupported(
+                    context = context,
+                    estimatedBytes = estBytes,
+                    wifiOnly = settings.wifiOnlyDownloads
+                )
+                if (scheduledUidt) {
+                    recordGlobalLifecycleEvent("UIDT_JOB_SCHEDULED", "taskId=$taskId estBytes=$estBytes")
+                }
+            }
+        }
 
         val handle = DownloadControlHandle()
         activeHandles[taskId] = handle
+        systemDeferringTaskIds.remove(taskId)
 
         val job = scope.launch {
             try {
@@ -896,43 +1239,79 @@ class DownloadOrchestrator(
             } finally {
                 activeHandles.remove(taskId)
                 activeJobs.remove(taskId)
-                if (activeJobs.isEmpty()) {
-                    DownloadForegroundService.stopIfIdle(context)
-                }
+                startingTaskIds.remove(taskId)
+                systemDeferringTaskIds.remove(taskId)
+                urlRefreshedThisAttempt.remove(taskId)
+                cancelBackgroundAnchorsIfNoAutoRecoverableTasks()
             }
         }
         activeJobs[taskId] = job
+        return job
     }
 
     fun pauseTask(taskId: String) {
+        systemDeferringTaskIds.remove(taskId)
         activeHandles[taskId]?.pause()
         scope.launch {
             val existing = taskDao.getById(taskId) ?: return@launch
-            if (existing.status == DownloadStatus.QUEUED.name || existing.status == DownloadStatus.DOWNLOADING.name) {
-                taskDao.updateStatusAndError(
+            if (existing.status in IN_FLIGHT_STATUS_NAMES ||
+                existing.status == DownloadStatus.QUEUED.name ||
+                existing.status == DownloadStatus.WAITING_FOR_NETWORK.name ||
+                existing.status == DownloadStatus.WAITING_FOR_SYSTEM.name
+            ) {
+                val events = BackgroundHealthDiagnostics.appendEventJson(existing.backgroundEventsJson, "USER_PAUSED", "manual")
+                taskDao.updateWaitState(
                     taskId = taskId,
                     status = DownloadStatus.PAUSED.name,
+                    waitReason = WAIT_REASON_USER_PAUSED,
                     errorMessage = null,
-                    recVideo = existing.recoverableVideoTempPath,
-                    recAudio = existing.recoverableAudioTempPath,
+                    autoRetryCount = existing.autoRetryCount,
+                    nextRetryAtEpochMs = null,
+                    lastHttpStatus = existing.lastHttpStatus,
+                    expectedValidator = existing.expectedValidator,
+                    backgroundEventsJson = events,
+                    diagnosticReport = existing.diagnosticReport,
                     updatedAt = System.currentTimeMillis()
                 )
             }
+            cancelBackgroundAnchorsIfNoAutoRecoverableTasks()
+        }
+    }
+
+    fun pauseAllActiveByUser() {
+        scope.launch {
+            val targets = taskDao.getAutoRecoverableTasks()
+            targets.forEach { pauseTask(it.taskId) }
+        }
+    }
+
+    fun cancelAllActiveByUser() {
+        scope.launch {
+            val targets = taskDao.getRecoverableTasks()
+            targets.forEach { cancelTask(it.taskId) }
+            DownloadRecoveryWorker.cancelScheduled(context)
+            DownloadTransferJobService.cancelScheduled(context)
         }
     }
 
     fun resumeTask(taskId: String) {
         scope.launch {
             val existing = taskDao.getById(taskId) ?: return@launch
-            taskDao.updateStatusAndError(
+            val events = BackgroundHealthDiagnostics.appendEventJson(existing.backgroundEventsJson, "USER_RESUMED", "manual")
+            taskDao.updateWaitState(
                 taskId = taskId,
                 status = DownloadStatus.QUEUED.name,
+                waitReason = null,
                 errorMessage = null,
-                recVideo = existing.recoverableVideoTempPath,
-                recAudio = existing.recoverableAudioTempPath,
+                autoRetryCount = 0,
+                nextRetryAtEpochMs = null,
+                lastHttpStatus = null,
+                expectedValidator = existing.expectedValidator,
+                backgroundEventsJson = events,
+                diagnosticReport = existing.diagnosticReport,
                 updatedAt = System.currentTimeMillis()
             )
-            startTask(taskId)
+            startTask(taskId, isUserInitiatedForeground = true)
         }
     }
 
@@ -959,15 +1338,21 @@ class DownloadOrchestrator(
             )
             return RetryOutcome.RequiresReparse(existing.sourceUrl.ifBlank { existing.canonicalUrl })
         }
-        taskDao.updateStatusAndError(
+        val events = BackgroundHealthDiagnostics.appendEventJson(existing.backgroundEventsJson, "USER_RETRY", "manual")
+        taskDao.updateWaitState(
             taskId = taskId,
             status = DownloadStatus.QUEUED.name,
+            waitReason = null,
             errorMessage = null,
-            recVideo = existing.recoverableVideoTempPath,
-            recAudio = existing.recoverableAudioTempPath,
+            autoRetryCount = 0,
+            nextRetryAtEpochMs = null,
+            lastHttpStatus = null,
+            expectedValidator = existing.expectedValidator,
+            backgroundEventsJson = events,
+            diagnosticReport = existing.diagnosticReport,
             updatedAt = System.currentTimeMillis()
         )
-        startTask(taskId)
+        startTask(taskId, isUserInitiatedForeground = true)
         return RetryOutcome.Restarted
     }
 
@@ -996,6 +1381,7 @@ class DownloadOrchestrator(
                     updatedAt = System.currentTimeMillis()
                 )
             }
+            cancelBackgroundAnchorsIfNoAutoRecoverableTasks()
         }
     }
 
@@ -1044,15 +1430,56 @@ class DownloadOrchestrator(
         }
     }
 
-    fun pauseAllActiveForTimeoutAndHandoffToWorkManager() {
+    fun handleForegroundServiceTimeout(fgsType: Int) {
+        recordGlobalLifecycleEvent("FGS_TIMEOUT", "fgsType=$fgsType active=${activeHandles.size}")
         val ids = activeHandles.keys.toList()
-        ids.forEach { pauseTask(it) }
-        DownloadRecoveryWorker.scheduleImmediate(context)
+        ids.forEach { id ->
+            systemDeferringTaskIds.add(id)
+            activeHandles[id]?.pause()
+        }
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val settings = settingsRepository.settingsFlow.first()
+            val msg = locStr(R.string.download_wait_system_timeout)
+            for (id in ids) {
+                val existing = taskDao.getById(id) ?: continue
+                if (existing.status in IN_FLIGHT_STATUS_NAMES || existing.status == DownloadStatus.QUEUED.name) {
+                    val events = BackgroundHealthDiagnostics.appendEventJson(existing.backgroundEventsJson, "FGS_TIMEOUT", "fgsType=$fgsType")
+                    taskDao.updateWaitState(
+                        taskId = id,
+                        status = DownloadStatus.WAITING_FOR_SYSTEM.name,
+                        waitReason = WAIT_REASON_FGS_TIMEOUT,
+                        errorMessage = msg,
+                        autoRetryCount = existing.autoRetryCount,
+                        nextRetryAtEpochMs = now + 15_000L,
+                        lastHttpStatus = existing.lastHttpStatus,
+                        expectedValidator = existing.expectedValidator,
+                        backgroundEventsJson = events,
+                        diagnosticReport = existing.diagnosticReport,
+                        updatedAt = now
+                    )
+                }
+            }
+            DownloadRecoveryWorker.schedule(context, wifiOnly = settings.wifiOnlyDownloads, initialDelayMs = 15_000L, replaceExisting = true)
+        }
+    }
+
+    fun pauseAllActiveForTimeoutAndHandoffToWorkManager() = handleForegroundServiceTimeout(0)
+
+    private suspend fun cancelBackgroundAnchorsIfNoAutoRecoverableTasks() {
+        val remaining = runCatching { taskDao.getAutoRecoverableTasks() }.getOrDefault(emptyList())
+        if (remaining.isEmpty()) {
+            DownloadRecoveryWorker.cancelScheduled(context)
+            DownloadTransferJobService.cancelScheduled(context)
+        }
     }
 
     private fun deleteInternalTempFilesForTask(task: DownloadTaskEntity) {
         val staging = File(task.tempFilePath)
-        File(tempDir, "${staging.name}.yuadl.part").delete()
+        val part = File(tempDir, "${staging.name}.yuadl.part")
+        part.delete()
+        File(tempDir, "${part.name}.partmeta.json").delete()
+        File(tempDir, "${part.name}.segmeta.json").delete()
         staging.delete()
         File(tempDir, "synth_${task.taskId}").deleteRecursively()
         task.stagingDirPath?.takeIf { it.isNotBlank() }?.let { path ->
@@ -1072,17 +1499,39 @@ class DownloadOrchestrator(
     private suspend fun executeTask(taskId: String, handle: DownloadControlHandle) {
         val task = taskDao.getById(taskId) ?: return
         val settings = settingsRepository.settingsFlow.first()
+        val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
+
+        if (!snap.networkConnected && task.deliveryType != StreamDeliveryType.LOCAL_SLIDESHOW_SYNTH.name) {
+            deferTaskForRecovery(
+                task = task,
+                settings = settings,
+                targetStatus = DownloadStatus.WAITING_FOR_NETWORK,
+                waitReason = WAIT_REASON_NO_NETWORK,
+                displayMessage = locStr(R.string.download_wait_network_offline),
+                stage = "NETWORK_CHECK",
+                rawDetail = "No active internet connectivity before transfer start",
+                httpStatus = null,
+                retryAfterSec = null,
+                observedValidator = task.expectedValidator,
+                incrementRetry = false
+            )
+            return
+        }
 
         if (settings.wifiOnlyDownloads && !isOnUnmeteredWifi()) {
-            taskDao.updateStatusAndError(
-                taskId = taskId,
-                status = DownloadStatus.PAUSED.name,
-                errorMessage = locStr(R.string.error_wifi_only_paused),
-                recVideo = task.recoverableVideoTempPath,
-                recAudio = task.recoverableAudioTempPath,
-                updatedAt = System.currentTimeMillis()
+            deferTaskForRecovery(
+                task = task,
+                settings = settings,
+                targetStatus = DownloadStatus.WAITING_FOR_NETWORK,
+                waitReason = WAIT_REASON_WIFI_ONLY,
+                displayMessage = locStr(R.string.error_wifi_only_paused),
+                stage = "WIFI_ONLY_CHECK",
+                rawDetail = "Waiting for unmetered Wi-Fi per user preference",
+                httpStatus = null,
+                retryAfterSec = null,
+                observedValidator = task.expectedValidator,
+                incrementRetry = false
             )
-            DownloadRecoveryWorker.scheduleWhenWifiAvailable(context)
             return
         }
 
@@ -1094,6 +1543,201 @@ class DownloadOrchestrator(
             StreamDeliveryType.LOCAL_SLIDESHOW_SYNTH.name -> executeSlideshowTask(task, settings, handle)
             else -> executeVideoTask(task, settings, handle)
         }
+    }
+
+    /**
+     * Central Beta.9 recovery router:
+     * 1. On HTTP 403/410 expired signed CDN URLs, attempts one legal re-parse of the EXACT same asset
+     *    via [assetRefresher], updating URLs in Room and cleanly resetting incompatible partial bytes.
+     * 2. On transient/recoverable network, Doze, screen-off, or 429/503 failures within budget,
+     *    preserves partial `.part` / `.segmeta.json` / verified staging assets, moves task into
+     *    `WAITING_FOR_NETWORK` or `WAITING_FOR_SYSTEM` (never marking as permanent `FAILED`), and
+     *    schedules WorkManager recovery with exponential backoff + jitter.
+     * 3. On unrecoverable failures or exhausted retry budget, records permanent `FAILED` with full
+     *    sanitized system snapshot + lifecycle event trail.
+     *
+     * Returns true if the caller should immediately re-run the task with refreshed URLs.
+     */
+    private suspend fun handleFailureOrScheduleRecovery(
+        task: DownloadTaskEntity,
+        settings: AppSettings,
+        stage: String,
+        localizedFailureMsg: String,
+        rawDetail: String,
+        httpStatus: Int?,
+        isRecoverable: Boolean,
+        isUrlExpired: Boolean,
+        retryAfterSec: Long?,
+        observedValidator: String?,
+        recoverableVideoPath: String?,
+        recoverableAudioPath: String?,
+        stagingDirPath: String?
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        // 1. Legal expired-URL refresh (HTTP 403 / 410 after long sleep/Doze)
+        if (isUrlExpired && assetRefresher != null && urlRefreshedThisAttempt.add(task.taskId)) {
+            val evStart = BackgroundHealthDiagnostics.appendEventJson(task.backgroundEventsJson, "URL_REFRESH_START", "http=$httpStatus stage=$stage")
+            taskDao.updateWaitState(
+                taskId = task.taskId,
+                status = DownloadStatus.RECOVERING.name,
+                waitReason = WAIT_REASON_URL_REFRESH,
+                errorMessage = locStr(R.string.download_recovering_url_refresh),
+                autoRetryCount = task.autoRetryCount,
+                nextRetryAtEpochMs = null,
+                lastHttpStatus = httpStatus,
+                expectedValidator = observedValidator ?: task.expectedValidator,
+                backgroundEventsJson = evStart,
+                diagnosticReport = task.diagnosticReport,
+                updatedAt = now
+            )
+            val refreshed = runCatching { assetRefresher?.invoke(task) }.getOrNull()
+            if (refreshed != null && refreshed.videoUrl.isNotBlank()) {
+                val urlChanged = refreshed.videoUrl != task.videoUrl
+                if (urlChanged) {
+                    // Never stitch bytes across an incompatible refreshed asset unless validator confirms match
+                    val staging = File(task.tempFilePath)
+                    val part = File(tempDir, "${staging.name}.yuadl.part")
+                    val hasValidator = !observedValidator.isNullOrBlank() || !task.expectedValidator.isNullOrBlank()
+                    if (!hasValidator) {
+                        part.delete()
+                        File(tempDir, "${part.name}.partmeta.json").delete()
+                        File(tempDir, "${part.name}.segmeta.json").delete()
+                    }
+                }
+                taskDao.updateRefreshedUrls(
+                    taskId = task.taskId,
+                    videoUrl = refreshed.videoUrl,
+                    backupUrlsJson = json.encodeToString(refreshed.backupUrls),
+                    motionVideoUrl = refreshed.motionVideoUrl ?: task.motionVideoUrl,
+                    motionBackupUrlsJson = if (refreshed.motionBackupUrls.isNotEmpty()) {
+                        json.encodeToString(refreshed.motionBackupUrls)
+                    } else task.motionBackupUrlsJson,
+                    expectedValidator = observedValidator ?: task.expectedValidator,
+                    updatedAt = System.currentTimeMillis()
+                )
+                val evOk = BackgroundHealthDiagnostics.appendEventJson(evStart, "URL_REFRESHED", "matched=true")
+                taskDao.updateBackgroundEvents(task.taskId, evOk, System.currentTimeMillis())
+                recordGlobalLifecycleEvent("URL_REFRESHED", "taskId=${task.taskId}")
+                return true
+            }
+        }
+
+        // 2. Recoverable network / screen-off / Doze / 429 / 503 -> WAITING_FOR_NETWORK or WAITING_FOR_SYSTEM
+        val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
+        val canAutoDefer = isRecoverable && task.autoRetryCount < MAX_AUTO_RECOVERY_ATTEMPTS
+        if (canAutoDefer) {
+            val isOfflineOrWifiBlocked = !snap.networkConnected || !snap.networkValidated ||
+                (settings.wifiOnlyDownloads && !snap.networkUnmetered)
+            val isPowerOrBgConstrained = snap.deviceIdleDoze || !snap.screenInteractive ||
+                snap.powerSaveMode || snap.isBackgroundRestricted
+            val targetStatus = when {
+                isOfflineOrWifiBlocked -> DownloadStatus.WAITING_FOR_NETWORK
+                isPowerOrBgConstrained -> DownloadStatus.WAITING_FOR_SYSTEM
+                else -> DownloadStatus.WAITING_FOR_NETWORK
+            }
+            val waitReason = when {
+                settings.wifiOnlyDownloads && !snap.networkUnmetered -> WAIT_REASON_WIFI_ONLY
+                !snap.networkConnected || !snap.networkValidated -> WAIT_REASON_NO_NETWORK
+                snap.deviceIdleDoze -> WAIT_REASON_DOZE_IDLE
+                !snap.screenInteractive || snap.powerSaveMode || snap.isBackgroundRestricted -> WAIT_REASON_SCREEN_OFF_POWER
+                httpStatus == 429 || httpStatus == 503 -> "HTTP_${httpStatus}_BACKOFF"
+                else -> WAIT_REASON_TRANSIENT_NETWORK
+            }
+            val displayMsg = when (targetStatus) {
+                DownloadStatus.WAITING_FOR_NETWORK ->
+                    if (waitReason == WAIT_REASON_WIFI_ONLY) locStr(R.string.error_wifi_only_paused)
+                    else locStr(R.string.download_wait_network_auto_retry, task.autoRetryCount + 1, MAX_AUTO_RECOVERY_ATTEMPTS)
+                DownloadStatus.WAITING_FOR_SYSTEM ->
+                    locStr(R.string.download_wait_system_auto_retry, task.autoRetryCount + 1, MAX_AUTO_RECOVERY_ATTEMPTS)
+                else -> locStr(R.string.download_wait_network_auto_retry, task.autoRetryCount + 1, MAX_AUTO_RECOVERY_ATTEMPTS)
+            }
+            deferTaskForRecovery(
+                task = task,
+                settings = settings,
+                targetStatus = targetStatus,
+                waitReason = waitReason,
+                displayMessage = displayMsg,
+                stage = stage,
+                rawDetail = rawDetail,
+                httpStatus = httpStatus,
+                retryAfterSec = retryAfterSec,
+                observedValidator = observedValidator,
+                incrementRetry = true
+            )
+            return false
+        }
+
+        // 3. Unrecoverable failure or auto-recovery budget exhausted -> permanent FAILED with full diagnostics
+        val evFail = BackgroundHealthDiagnostics.appendEventJson(task.backgroundEventsJson, "FAILED_TERMINAL", "stage=$stage http=$httpStatus retry=${task.autoRetryCount}")
+        taskDao.updateBackgroundEvents(task.taskId, evFail, now)
+        val diag = buildEnrichedDiagnosticReport(task.copy(backgroundEventsJson = evFail, lastHttpStatus = httpStatus), stage, rawDetail, snap)
+        taskDao.updateFailureWithDiagnostics(
+            taskId = task.taskId,
+            status = DownloadStatus.FAILED.name,
+            errorMessage = localizedFailureMsg,
+            errorStage = stage,
+            diagnosticReport = diag,
+            recVideo = recoverableVideoPath,
+            recAudio = recoverableAudioPath,
+            stagingDirPath = stagingDirPath,
+            updatedAt = now
+        )
+        return false
+    }
+
+    private suspend fun deferTaskForRecovery(
+        task: DownloadTaskEntity,
+        settings: AppSettings,
+        targetStatus: DownloadStatus,
+        waitReason: String,
+        displayMessage: String,
+        stage: String,
+        rawDetail: String,
+        httpStatus: Int?,
+        retryAfterSec: Long?,
+        observedValidator: String?,
+        incrementRetry: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        val nextRetryCount = if (incrementRetry) task.autoRetryCount + 1 else task.autoRetryCount
+        val baseDelayMs = if (retryAfterSec != null && retryAfterSec > 0L) {
+            retryAfterSec.coerceIn(5L, 180L) * 1000L
+        } else {
+            minOf(300_000L, 10_000L * (1L shl nextRetryCount.coerceIn(0, 5)))
+        }
+        val jitterMs = (baseDelayMs * (0.85 + (Math.random() * 0.30))).toLong().coerceAtLeast(5_000L)
+        val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
+        val events = BackgroundHealthDiagnostics.appendEventJson(
+            task.backgroundEventsJson,
+            targetStatus.name,
+            "reason=$waitReason http=$httpStatus attempt=$nextRetryCount delayMs=$jitterMs ${snap.toSanitizedDiagnosticLine()}"
+        )
+        val diag = buildEnrichedDiagnosticReport(
+            task.copy(backgroundEventsJson = events, waitReason = waitReason, autoRetryCount = nextRetryCount, lastHttpStatus = httpStatus),
+            stage,
+            rawDetail,
+            snap
+        )
+        taskDao.updateWaitState(
+            taskId = task.taskId,
+            status = targetStatus.name,
+            waitReason = waitReason,
+            errorMessage = displayMessage,
+            autoRetryCount = nextRetryCount,
+            nextRetryAtEpochMs = now + jitterMs,
+            lastHttpStatus = httpStatus,
+            expectedValidator = observedValidator ?: task.expectedValidator,
+            backgroundEventsJson = events,
+            diagnosticReport = diag,
+            updatedAt = now
+        )
+        recordGlobalLifecycleEvent(targetStatus.name, "taskId=${task.taskId} reason=$waitReason delayMs=$jitterMs")
+        DownloadRecoveryWorker.schedule(
+            context = context,
+            wifiOnly = settings.wifiOnlyDownloads,
+            initialDelayMs = jitterMs,
+            replaceExisting = false
+        )
     }
 
     private fun updateThrottledProgress(
@@ -1219,7 +1863,9 @@ class DownloadOrchestrator(
                         imgRes.verifiedImage
                     }
                     is ImageDownloadResult.Paused -> {
-                        taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, imgRes.downloadedBytes, imgRes.totalBytes, 0L, null, System.currentTimeMillis())
+                        if (task.taskId !in systemDeferringTaskIds) {
+                            taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, imgRes.downloadedBytes, imgRes.totalBytes, 0L, null, System.currentTimeMillis())
+                        }
                         return
                     }
                     is ImageDownloadResult.Cancelled -> {
@@ -1232,7 +1878,24 @@ class DownloadOrchestrator(
                         return
                     }
                     is ImageDownloadResult.Failed -> {
-                        taskDao.updateFailureWithDiagnostics(task.taskId, DownloadStatus.FAILED.name, imgRes.reason, "DOWNLOAD", buildSimpleDiagnosticReport(task, "DOWNLOAD", imgRes.reason), imgRes.recoverableTempFile?.absolutePath, null, null, System.currentTimeMillis())
+                        val refreshed = handleFailureOrScheduleRecovery(
+                            task = task,
+                            settings = settings,
+                            stage = "DOWNLOAD",
+                            localizedFailureMsg = imgRes.reason,
+                            rawDetail = imgRes.reason + "\n" + imgRes.telemetry.toSanitizedDiagnosticBlock(),
+                            httpStatus = imgRes.httpStatus,
+                            isRecoverable = imgRes.isRecoverable,
+                            isUrlExpired = imgRes.isUrlExpired,
+                            retryAfterSec = imgRes.retryAfterSec,
+                            observedValidator = imgRes.observedValidator,
+                            recoverableVideoPath = imgRes.recoverableTempFile?.absolutePath,
+                            recoverableAudioPath = null,
+                            stagingDirPath = null
+                        )
+                        if (refreshed) {
+                            taskDao.getById(task.taskId)?.let { executeMotionPhotoTask(it, settings, handle) }
+                        }
                         return
                     }
                 }
@@ -1283,7 +1946,9 @@ class DownloadOrchestrator(
                         vidRes.verifiedMetadata
                     }
                     is DownloadResult.Paused -> {
-                        taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, stillSize + vidRes.downloadedBytes, task.totalBytes, 0L, null, System.currentTimeMillis())
+                        if (task.taskId !in systemDeferringTaskIds) {
+                            taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, stillSize + vidRes.downloadedBytes, task.totalBytes, 0L, null, System.currentTimeMillis())
+                        }
                         return
                     }
                     is DownloadResult.Cancelled -> {
@@ -1296,13 +1961,26 @@ class DownloadOrchestrator(
                         return
                     }
                     is DownloadResult.Failed -> {
-                        // NEVER mark static-only as motion success! Surface failure cleanly while verified still remains cached.
+                        // NEVER mark static-only as motion success! Surface failure cleanly or defer recovery while verified still remains cached.
                         val msg = locStr(R.string.motion_video_download_failed, vidRes.reason)
-                        taskDao.updateFailureWithDiagnostics(
-                            task.taskId, DownloadStatus.FAILED.name, msg, "MOTION_VIDEO_DOWNLOAD",
-                            buildSimpleDiagnosticReport(task, "MOTION_VIDEO_DOWNLOAD", vidRes.reason + "\n" + vidRes.telemetry.toSanitizedDiagnosticBlock()),
-                            null, vidRes.recoverableTempFile?.absolutePath, null, System.currentTimeMillis()
+                        val refreshed = handleFailureOrScheduleRecovery(
+                            task = task,
+                            settings = settings,
+                            stage = "MOTION_VIDEO_DOWNLOAD",
+                            localizedFailureMsg = msg,
+                            rawDetail = vidRes.reason + "\n" + vidRes.telemetry.toSanitizedDiagnosticBlock(),
+                            httpStatus = vidRes.httpStatus,
+                            isRecoverable = vidRes.isRecoverable,
+                            isUrlExpired = vidRes.isUrlExpired,
+                            retryAfterSec = vidRes.retryAfterSec,
+                            observedValidator = vidRes.observedValidator,
+                            recoverableVideoPath = null,
+                            recoverableAudioPath = vidRes.recoverableTempFile?.absolutePath,
+                            stagingDirPath = null
                         )
+                        if (refreshed) {
+                            taskDao.getById(task.taskId)?.let { executeMotionPhotoTask(it, settings, handle) }
+                        }
                         return
                     }
                     else -> {
@@ -1646,7 +2324,9 @@ class DownloadOrchestrator(
                 }
             }
             is ImageDownloadResult.Paused -> {
-                taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, result.downloadedBytes, result.totalBytes, 0L, null, now)
+                if (task.taskId !in systemDeferringTaskIds) {
+                    taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, result.downloadedBytes, result.totalBytes, 0L, null, now)
+                }
             }
             is ImageDownloadResult.Cancelled -> {
                 taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, now)
@@ -1664,11 +2344,24 @@ class DownloadOrchestrator(
                 val isIntegrity = result.reason.startsWith("Image integrity verification failed")
                 val stage = if (isIntegrity) "VERIFY" else "DOWNLOAD"
                 val msg = if (isIntegrity) locStr(R.string.error_image_integrity_failed) else result.reason
-                taskDao.updateFailureWithDiagnostics(
-                    task.taskId, DownloadStatus.FAILED.name, msg, stage,
-                    buildSimpleDiagnosticReport(task, stage, result.reason),
-                    result.recoverableTempFile?.absolutePath, null, null, now
+                val refreshed = handleFailureOrScheduleRecovery(
+                    task = task,
+                    settings = settings,
+                    stage = stage,
+                    localizedFailureMsg = msg,
+                    rawDetail = result.reason + "\n" + result.telemetry.toSanitizedDiagnosticBlock(),
+                    httpStatus = result.httpStatus,
+                    isRecoverable = !isIntegrity && result.isRecoverable,
+                    isUrlExpired = !isIntegrity && result.isUrlExpired,
+                    retryAfterSec = result.retryAfterSec,
+                    observedValidator = result.observedValidator,
+                    recoverableVideoPath = result.recoverableTempFile?.absolutePath,
+                    recoverableAudioPath = null,
+                    stagingDirPath = null
                 )
+                if (refreshed) {
+                    taskDao.getById(task.taskId)?.let { executeImageTask(it, settings, handle) }
+                }
             }
         }
     }
@@ -1818,7 +2511,11 @@ class DownloadOrchestrator(
                     )
                 }
             }
-            is DownloadResult.Paused -> taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, result.downloadedBytes, result.totalBytes, 0L, null, now)
+            is DownloadResult.Paused -> {
+                if (task.taskId !in systemDeferringTaskIds) {
+                    taskDao.updateProgress(task.taskId, DownloadStatus.PAUSED.name, result.downloadedBytes, result.totalBytes, 0L, null, now)
+                }
+            }
             is DownloadResult.Cancelled -> taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, now)
             is DownloadResult.InsufficientStorage -> {
                 val needMb = result.requiredBytes / (1024 * 1024)
@@ -1833,11 +2530,24 @@ class DownloadOrchestrator(
                 val isIntegrity = result.reason.startsWith("Media integrity verification failed")
                 val stage = if (isIntegrity) "VERIFY" else "DOWNLOAD"
                 val msg = if (isIntegrity) locStr(R.string.error_integrity_failed) else result.reason
-                taskDao.updateFailureWithDiagnostics(
-                    task.taskId, DownloadStatus.FAILED.name, msg, stage,
-                    buildSimpleDiagnosticReport(task, stage, result.reason),
-                    result.recoverableTempFile?.absolutePath, null, null, now
+                val refreshed = handleFailureOrScheduleRecovery(
+                    task = task,
+                    settings = settings,
+                    stage = stage,
+                    localizedFailureMsg = msg,
+                    rawDetail = result.reason + "\n" + result.telemetry.toSanitizedDiagnosticBlock(),
+                    httpStatus = result.httpStatus,
+                    isRecoverable = !isIntegrity && result.isRecoverable,
+                    isUrlExpired = !isIntegrity && result.isUrlExpired,
+                    retryAfterSec = result.retryAfterSec,
+                    observedValidator = result.observedValidator,
+                    recoverableVideoPath = result.recoverableTempFile?.absolutePath,
+                    recoverableAudioPath = null,
+                    stagingDirPath = null
                 )
+                if (refreshed) {
+                    taskDao.getById(task.taskId)?.let { executeAudioTask(it, settings, handle) }
+                }
             }
             else -> {
                 val msg = locStr(R.string.error_integrity_failed)
@@ -1889,7 +2599,7 @@ class DownloadOrchestrator(
 
         val workDir = File(tempDir, "synth_${task.taskId}").apply { mkdirs() }
         val manifestFile = File(workDir, "manifest.json")
-        val optionsSig = "${payload.options.resolutionPreset}_${payload.options.canvasFitMode}_${payload.options.canvasOrientation}_${payload.options.videoCodec}_${payload.options.fps}_${payload.options.bitrateMode}_${payload.options.manualBitrateMbps}_${payload.options.motionPolicy}_${payload.options.allowDownscaleFallback}_${payload.options.approvedFallbackCanvasWidth}x${payload.options.approvedFallbackCanvasHeight}"
+        val optionsSig = "${payload.options.resolutionPreset}_${payload.options.canvasFitMode}_${payload.options.canvasOrientation}_${payload.options.autoAspectStrategy}_${payload.options.videoCodec}_${payload.options.fps}_${payload.options.bitrateMode}_${payload.options.manualBitrateMbps}_${payload.options.motionPolicy}_${payload.options.allowDownscaleFallback}_${payload.options.approvedFallbackCanvasWidth}x${payload.options.approvedFallbackCanvasHeight}"
         var manifest = loadStagingManifest(manifestFile)
             ?.takeIf { it.taskId == task.taskId }
             ?: SlideshowStagingManifest(taskId = task.taskId, optionsSignature = optionsSig)
@@ -1922,7 +2632,7 @@ class DownloadOrchestrator(
             val galleryConcurrency = settings.maxConcurrentDownloads.coerceIn(1, 8)
             val fetchSemaphore = Semaphore(galleryConcurrency)
             val orderedSlides = arrayOfNulls<SlideshowAssetInput>(payload.photos.size)
-            val fetchFailure = java.util.concurrent.atomic.AtomicReference<Triple<String, String, String>?>(null)
+            val fetchFailure = java.util.concurrent.atomic.AtomicReference<SlideshowFetchFailure?>(null)
 
             coroutineScope {
                 payload.photos.mapIndexed { idx, spec ->
@@ -2024,17 +2734,28 @@ class DownloadOrchestrator(
                                         return@withPermit
                                     }
                                     is ImageDownloadResult.Paused -> {
-                                        fetchFailure.compareAndSet(null, Triple("PAUSED", "", ""))
+                                        fetchFailure.compareAndSet(null, SlideshowFetchFailure("PAUSED", "", ""))
                                         return@withPermit
                                     }
                                     is ImageDownloadResult.InsufficientStorage -> {
                                         val msg = locStr(R.string.error_insufficient_storage, res.requiredBytes / (1024 * 1024), res.availableBytes / (1024 * 1024))
-                                        fetchFailure.compareAndSet(null, Triple("STORAGE_CHECK", msg, "$msg (photo ${idx + 1}/${payload.photos.size})"))
+                                        fetchFailure.compareAndSet(null, SlideshowFetchFailure("STORAGE_CHECK", msg, "$msg (photo ${idx + 1}/${payload.photos.size})"))
                                         return@withPermit
                                     }
                                     is ImageDownloadResult.Failed -> {
                                         val msg = locStr(R.string.slideshow_error_fetch_photo, idx + 1, res.reason)
-                                        fetchFailure.compareAndSet(null, Triple("ASSET_DOWNLOAD", msg, "photoIndex=${idx + 1}/${payload.photos.size}, reason=${res.reason}"))
+                                        fetchFailure.compareAndSet(
+                                            null,
+                                            SlideshowFetchFailure(
+                                                stage = "ASSET_DOWNLOAD",
+                                                message = msg,
+                                                detail = "photoIndex=${idx + 1}/${payload.photos.size}, reason=${res.reason}",
+                                                httpStatus = res.httpStatus,
+                                                isRecoverable = res.isRecoverable,
+                                                isUrlExpired = res.isUrlExpired,
+                                                retryAfterSec = res.retryAfterSec
+                                            )
+                                        )
                                         return@withPermit
                                     }
                                 }
@@ -2075,31 +2796,60 @@ class DownloadOrchestrator(
                                             control = handle,
                                             verifyIntegrity = true
                                         )
-                                        if (mRes is DownloadResult.Completed) {
-                                            resolvedMotionFile = mRes.outputFile
-                                            fetchRequests.addAndGet(mRes.telemetry.requestCount)
-                                            fetchRetries.addAndGet(mRes.telemetry.retryCount)
-                                            fetchedBytes.addAndGet(mRes.fileSizeBytes)
-                                            val mSha = sha256Hex(mRes.outputFile)
-                                            verifiedAssetCache.putVerified(
-                                                assetKey = motionCacheKey,
-                                                verifiedSourceFile = mRes.outputFile,
-                                                kind = "motion_video",
-                                                extension = "mp4",
-                                                sha256 = mSha,
-                                                etag = mRes.etag,
-                                                lastModified = mRes.lastModified,
-                                                width = mRes.verifiedMetadata.width,
-                                                height = mRes.verifiedMetadata.height,
-                                                format = "mp4",
-                                                durationMs = mRes.verifiedMetadata.durationMs
-                                            )
-                                            motionEntries[idx] = StagingAssetEntry(
-                                                fileName = mRes.outputFile.name,
-                                                sourceUrl = mRes.usedUrl,
-                                                sizeBytes = mRes.fileSizeBytes,
-                                                sha256 = mSha
-                                            )
+                                        when (mRes) {
+                                            is DownloadResult.Completed -> {
+                                                resolvedMotionFile = mRes.outputFile
+                                                fetchRequests.addAndGet(mRes.telemetry.requestCount)
+                                                fetchRetries.addAndGet(mRes.telemetry.retryCount)
+                                                fetchedBytes.addAndGet(mRes.fileSizeBytes)
+                                                val mSha = sha256Hex(mRes.outputFile)
+                                                verifiedAssetCache.putVerified(
+                                                    assetKey = motionCacheKey,
+                                                    verifiedSourceFile = mRes.outputFile,
+                                                    kind = "motion_video",
+                                                    extension = "mp4",
+                                                    sha256 = mSha,
+                                                    etag = mRes.etag,
+                                                    lastModified = mRes.lastModified,
+                                                    width = mRes.verifiedMetadata.width,
+                                                    height = mRes.verifiedMetadata.height,
+                                                    format = "mp4",
+                                                    durationMs = mRes.verifiedMetadata.durationMs
+                                                )
+                                                motionEntries[idx] = StagingAssetEntry(
+                                                    fileName = mRes.outputFile.name,
+                                                    sourceUrl = mRes.usedUrl,
+                                                    sizeBytes = mRes.fileSizeBytes,
+                                                    sha256 = mSha
+                                                )
+                                            }
+                                            is DownloadResult.Paused -> {
+                                                fetchFailure.compareAndSet(null, SlideshowFetchFailure("PAUSED", "", ""))
+                                                return@withPermit
+                                            }
+                                            is DownloadResult.Cancelled -> {
+                                                preserveStagingOnExit = false
+                                                return@withPermit
+                                            }
+                                            is DownloadResult.Failed -> {
+                                                if (mRes.isRecoverable) {
+                                                    val msg = locStr(R.string.motion_video_download_failed, mRes.reason)
+                                                    fetchFailure.compareAndSet(
+                                                        null,
+                                                        SlideshowFetchFailure(
+                                                            stage = "ASSET_DOWNLOAD",
+                                                            message = msg,
+                                                            detail = "motionIndex=${idx + 1}/${payload.photos.size}, reason=${mRes.reason}",
+                                                            httpStatus = mRes.httpStatus,
+                                                            isRecoverable = true,
+                                                            isUrlExpired = mRes.isUrlExpired,
+                                                            retryAfterSec = mRes.retryAfterSec
+                                                        )
+                                                    )
+                                                    return@withPermit
+                                                }
+                                            }
+                                            else -> Unit
                                         }
                                     }
                                 }
@@ -2134,14 +2884,26 @@ class DownloadOrchestrator(
                 taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, System.currentTimeMillis())
                 return
             }
-            fetchFailure.get()?.let { (stage, msg, detail) ->
-                if (stage == "PAUSED") {
-                    taskDao.updateStatusAndError(task.taskId, DownloadStatus.PAUSED.name, null, null, null, System.currentTimeMillis())
+            fetchFailure.get()?.let { f ->
+                if (f.stage == "PAUSED") {
+                    if (task.taskId !in systemDeferringTaskIds) {
+                        taskDao.updateStatusAndError(task.taskId, DownloadStatus.PAUSED.name, null, null, null, System.currentTimeMillis())
+                    }
                 } else {
-                    taskDao.updateFailureWithDiagnostics(
-                        task.taskId, DownloadStatus.FAILED.name, msg, stage,
-                        buildSimpleDiagnosticReport(task, stage, "$detail, reused=${reusedPhotoCount.get()}/${payload.photos.size}, cacheHits=${cacheHitCount.get()}"),
-                        null, null, workDir.absolutePath, System.currentTimeMillis()
+                    handleFailureOrScheduleRecovery(
+                        task = task,
+                        settings = settings,
+                        stage = f.stage,
+                        localizedFailureMsg = f.message,
+                        rawDetail = "${f.detail}, reused=${reusedPhotoCount.get()}/${payload.photos.size}, cacheHits=${cacheHitCount.get()}",
+                        httpStatus = f.httpStatus,
+                        isRecoverable = f.isRecoverable,
+                        isUrlExpired = false, // Multi-asset slideshow payload uses preserved staging on auto-retry
+                        retryAfterSec = f.retryAfterSec,
+                        observedValidator = null,
+                        recoverableVideoPath = null,
+                        recoverableAudioPath = null,
+                        stagingDirPath = workDir.absolutePath
                     )
                 }
                 return
@@ -2215,6 +2977,12 @@ class DownloadOrchestrator(
                                 manifest = manifest.copy(audio = audioEntry, updatedAtEpochMs = System.currentTimeMillis())
                                 saveStagingManifest(manifestFile, manifest)
                             }
+                            is DownloadResult.Paused -> {
+                                if (task.taskId !in systemDeferringTaskIds) {
+                                    taskDao.updateStatusAndError(task.taskId, DownloadStatus.PAUSED.name, null, null, null, System.currentTimeMillis())
+                                }
+                                return
+                            }
                             is DownloadResult.Cancelled -> {
                                 preserveStagingOnExit = false
                                 taskDao.updateStatusAndError(task.taskId, DownloadStatus.CANCELLED.name, null, null, null, System.currentTimeMillis())
@@ -2280,16 +3048,40 @@ class DownloadOrchestrator(
                     )
                 }
                 is SlideshowComposeResult.Failed -> {
-                    val msg = locStr(R.string.slideshow_error_failed, composeResult.reason)
+                    val snap = BackgroundHealthDiagnostics.collectSnapshot(context)
                     val fullDiag = buildString {
                         appendLine(composeResult.diagnosticReport)
                         appendLine("stagingReusedPhotos=${reusedPhotoCount.get()}/${payload.photos.size} cacheHits=${cacheHitCount.get()}")
                         appendLine("stagingPreserved=true")
                     }
-                    taskDao.updateFailureWithDiagnostics(
-                        task.taskId, DownloadStatus.FAILED.name, msg, composeResult.stage,
-                        DiagnosticsSanitizer.sanitize(fullDiag), null, null, workDir.absolutePath, now
-                    )
+                    if (task.taskId in systemDeferringTaskIds) {
+                        // System timeout/job stop already transitioned state to WAITING_FOR_SYSTEM; preserve staging!
+                        return
+                    }
+                    val isBackgroundCodecRestricted = (!snap.screenInteractive || snap.deviceIdleDoze || snap.isBackgroundRestricted || snap.powerSaveMode) &&
+                        task.autoRetryCount < MAX_AUTO_RECOVERY_ATTEMPTS
+                    if (isBackgroundCodecRestricted) {
+                        deferTaskForRecovery(
+                            task = task,
+                            settings = settings,
+                            targetStatus = DownloadStatus.WAITING_FOR_SYSTEM,
+                            waitReason = WAIT_REASON_BACKGROUND_CODEC,
+                            displayMessage = locStr(R.string.download_wait_background_codec),
+                            stage = composeResult.stage,
+                            rawDetail = fullDiag,
+                            httpStatus = null,
+                            retryAfterSec = 30L,
+                            observedValidator = null,
+                            incrementRetry = true
+                        )
+                    } else {
+                        val msg = locStr(R.string.slideshow_error_failed, composeResult.reason)
+                        val enriched = buildEnrichedDiagnosticReport(task, composeResult.stage, fullDiag, snap)
+                        taskDao.updateFailureWithDiagnostics(
+                            task.taskId, DownloadStatus.FAILED.name, msg, composeResult.stage,
+                            enriched, null, null, workDir.absolutePath, now
+                        )
+                    }
                 }
                 is SlideshowComposeResult.Success -> {
                     // Phase 3 (93..99%): Strict post-encode container, duration & track integrity verification
@@ -2646,15 +3438,17 @@ class DownloadOrchestrator(
                 )
             }
             is DownloadResult.Paused -> {
-                taskDao.updateProgress(
-                    taskId = taskId,
-                    status = DownloadStatus.PAUSED.name,
-                    downloadedBytes = result.downloadedBytes,
-                    totalBytes = result.totalBytes,
-                    speed = 0L,
-                    eta = null,
-                    updatedAt = now
-                )
+                if (task.taskId !in systemDeferringTaskIds) {
+                    taskDao.updateProgress(
+                        taskId = taskId,
+                        status = DownloadStatus.PAUSED.name,
+                        downloadedBytes = result.downloadedBytes,
+                        totalBytes = result.totalBytes,
+                        speed = 0L,
+                        eta = null,
+                        updatedAt = now
+                    )
+                }
             }
             is DownloadResult.Cancelled -> {
                 taskDao.updateStatusAndError(taskId, DownloadStatus.CANCELLED.name, null, null, null, now)
@@ -2693,17 +3487,24 @@ class DownloadOrchestrator(
                 val isIntegrity = result.reason.startsWith("Media integrity verification failed")
                 val stage = if (isIntegrity) "VERIFY" else "DOWNLOAD"
                 val localizedReason = if (isIntegrity) locStr(R.string.error_integrity_failed) else result.reason
-                taskDao.updateFailureWithDiagnostics(
-                    taskId = taskId,
-                    status = DownloadStatus.FAILED.name,
-                    errorMessage = localizedReason,
-                    errorStage = stage,
-                    diagnosticReport = buildSimpleDiagnosticReport(task, stage, result.reason),
-                    recVideo = result.recoverableTempFile?.absolutePath,
-                    recAudio = null,
-                    stagingDirPath = null,
-                    updatedAt = now
+                val refreshed = handleFailureOrScheduleRecovery(
+                    task = task,
+                    settings = settings,
+                    stage = stage,
+                    localizedFailureMsg = localizedReason,
+                    rawDetail = result.reason + "\n" + result.telemetry.toSanitizedDiagnosticBlock(),
+                    httpStatus = result.httpStatus,
+                    isRecoverable = !isIntegrity && result.isRecoverable,
+                    isUrlExpired = !isIntegrity && result.isUrlExpired,
+                    retryAfterSec = result.retryAfterSec,
+                    observedValidator = result.observedValidator,
+                    recoverableVideoPath = result.recoverableTempFile?.absolutePath,
+                    recoverableAudioPath = null,
+                    stagingDirPath = null
                 )
+                if (refreshed) {
+                    taskDao.getById(task.taskId)?.let { executeVideoTask(it, settings, handle) }
+                }
             }
         }
     }
@@ -2806,6 +3607,25 @@ class DownloadOrchestrator(
         return file.listFiles()?.sumOf { directorySizeBytes(it) } ?: 0L
     }
 
+    private fun buildEnrichedDiagnosticReport(
+        task: DownloadTaskEntity,
+        stage: String,
+        rawDetail: String,
+        snap: BackgroundSystemSnapshot
+    ): String {
+        val raw = buildString {
+            appendLine(buildSimpleDiagnosticReport(task, stage, rawDetail))
+            appendLine("--- Background & Power Health Snapshot ---")
+            appendLine(snap.toSanitizedDiagnosticLine())
+            appendLine("autoRetryCount=${task.autoRetryCount} waitReason=${task.waitReason ?: "none"} lastHttpStatus=${task.lastHttpStatus ?: "none"}")
+            val taskEv = BackgroundHealthDiagnostics.formatEventsBlock(task.backgroundEventsJson)
+            if (taskEv.isNotBlank()) append(taskEv)
+            val globalEv = formatGlobalEventsBlock()
+            if (globalEv.isNotBlank()) append(globalEv)
+        }
+        return DiagnosticsSanitizer.sanitize(raw)
+    }
+
     private fun buildSimpleDiagnosticReport(task: DownloadTaskEntity, stage: String, rawDetail: String): String {
         val raw = buildString {
             appendLine("=== YuaDL Task Diagnostic Report (Sanitized) ===")
@@ -2834,6 +3654,7 @@ class DownloadOrchestrator(
             DownloadStatus.RESOLVING.name,
             DownloadStatus.PROBING.name,
             DownloadStatus.DOWNLOADING.name,
+            DownloadStatus.RECOVERING.name,
             DownloadStatus.MUXING.name,
             DownloadStatus.PACKAGING.name,
             DownloadStatus.COMPOSING.name,
@@ -2843,8 +3664,21 @@ class DownloadOrchestrator(
 
         private val ACTIVE_STATUS_NAMES = IN_FLIGHT_STATUS_NAMES + setOf(
             DownloadStatus.QUEUED.name,
-            DownloadStatus.PAUSED.name
+            DownloadStatus.PAUSED.name,
+            DownloadStatus.WAITING_FOR_NETWORK.name,
+            DownloadStatus.WAITING_FOR_SYSTEM.name
         )
+
+        const val MAX_AUTO_RECOVERY_ATTEMPTS = 5
+        const val WAIT_REASON_NO_NETWORK = "NO_NETWORK"
+        const val WAIT_REASON_WIFI_ONLY = "WIFI_ONLY"
+        const val WAIT_REASON_DOZE_IDLE = "DOZE_IDLE"
+        const val WAIT_REASON_SCREEN_OFF_POWER = "SCREEN_OFF_POWER"
+        const val WAIT_REASON_TRANSIENT_NETWORK = "TRANSIENT_NETWORK"
+        const val WAIT_REASON_FGS_TIMEOUT = "FGS_TIMEOUT"
+        const val WAIT_REASON_BACKGROUND_CODEC = "BACKGROUND_CODEC"
+        const val WAIT_REASON_URL_REFRESH = "URL_REFRESH"
+        const val WAIT_REASON_USER_PAUSED = "USER_PAUSED"
 
         private const val DB_PROGRESS_THROTTLE_NS = 400_000_000L // 400ms SQLite write throttling
         private const val STAGING_TTL_MS = 7L * 24L * 60L * 60L * 1000L // 7 days

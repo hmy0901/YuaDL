@@ -15,6 +15,7 @@ import com.hmy0901.yuadl.core.model.MotionDownloadMode
 import com.hmy0901.yuadl.core.model.MotionPhotoOutputMode
 import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy
 import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import kotlinx.coroutines.flow.Flow
@@ -68,6 +69,7 @@ data class AppSettings(
     val motionDownloadMode: MotionDownloadMode = MotionDownloadMode.COMPLETE_MOTION_PHOTO,
     val motionPhotoOutputMode: MotionPhotoOutputMode = MotionPhotoOutputMode.PAIRED_STILL_AND_VIDEO,
     val preferredSlideshowFitMode: SlideshowCanvasFitMode? = null,
+    val preferredAutoAspectStrategy: SlideshowAutoAspectStrategy? = null,
     val wifiOnlyDownloads: Boolean = false,
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -82,6 +84,9 @@ data class AppSettings(
      */
     val effectiveSlideshowFitMode: SlideshowCanvasFitMode
         get() = preferredSlideshowFitMode ?: SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY
+
+    val effectiveAutoAspectStrategy: SlideshowAutoAspectStrategy
+        get() = preferredAutoAspectStrategy ?: SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO
 }
 
 class SettingsRepository(private val context: Context) {
@@ -97,6 +102,7 @@ class SettingsRepository(private val context: Context) {
         val MOTION_DOWNLOAD_MODE = stringPreferencesKey("motion_download_mode")
         val MOTION_OUTPUT_MODE = stringPreferencesKey("motion_output_mode")
         val SLIDESHOW_FIT_MODE = stringPreferencesKey("slideshow_fit_mode")
+        val SLIDESHOW_AUTO_ASPECT_STRATEGY = stringPreferencesKey("slideshow_auto_aspect_strategy")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val LANGUAGE = stringPreferencesKey("app_language")
         val THEME = stringPreferencesKey("theme_mode")
@@ -110,6 +116,9 @@ class SettingsRepository(private val context: Context) {
         val savedFitMode = p[Keys.SLIDESHOW_FIT_MODE]?.takeIf { it.isNotBlank() }?.let { raw ->
             runCatching { SlideshowCanvasFitMode.valueOf(raw) }.getOrNull()
         }
+        val savedAutoStrategy = p[Keys.SLIDESHOW_AUTO_ASPECT_STRATEGY]?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { SlideshowAutoAspectStrategy.valueOf(raw) }.getOrNull()
+        }
         AppSettings(
             selectionStrategy = enumOrDefault(p[Keys.STRATEGY], SelectionStrategy.HIGHEST_OVERALL),
             qualityPreference = enumOrDefault(p[Keys.QUALITY], QualityPreference.BEST),
@@ -122,6 +131,7 @@ class SettingsRepository(private val context: Context) {
             motionDownloadMode = enumOrDefault(p[Keys.MOTION_DOWNLOAD_MODE], MotionDownloadMode.COMPLETE_MOTION_PHOTO),
             motionPhotoOutputMode = enumOrDefault(p[Keys.MOTION_OUTPUT_MODE], MotionPhotoOutputMode.PAIRED_STILL_AND_VIDEO),
             preferredSlideshowFitMode = savedFitMode,
+            preferredAutoAspectStrategy = savedAutoStrategy,
             wifiOnlyDownloads = p[Keys.WIFI_ONLY] ?: false,
             appLanguage = enumOrDefault(p[Keys.LANGUAGE], AppLanguage.SYSTEM),
             themeMode = enumOrDefault(p[Keys.THEME], ThemeMode.SYSTEM),
@@ -181,6 +191,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPreferredSlideshowFitMode(mode: SlideshowCanvasFitMode) {
         context.dataStore.edit { it[Keys.SLIDESHOW_FIT_MODE] = mode.name }
+    }
+
+    suspend fun setPreferredAutoAspectStrategy(strategy: SlideshowAutoAspectStrategy) {
+        context.dataStore.edit { it[Keys.SLIDESHOW_AUTO_ASPECT_STRATEGY] = strategy.name }
     }
 
     suspend fun setWifiOnlyDownloads(enabled: Boolean) {

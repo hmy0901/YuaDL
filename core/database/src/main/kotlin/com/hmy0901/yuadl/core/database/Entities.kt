@@ -68,7 +68,13 @@ data class DownloadTaskEntity(
     val motionVideoUrl: String? = null,
     val motionBackupUrlsJson: String? = null,
     val telemetrySummary: String? = null,
-    val progressStage: String? = null
+    val progressStage: String? = null,
+    @ColumnInfo(defaultValue = "0") val autoRetryCount: Int = 0,
+    val waitReason: String? = null,
+    val nextRetryAtEpochMs: Long? = null,
+    val lastHttpStatus: Int? = null,
+    val expectedValidator: String? = null,
+    val backgroundEventsJson: String? = null
 )
 
 @Entity(

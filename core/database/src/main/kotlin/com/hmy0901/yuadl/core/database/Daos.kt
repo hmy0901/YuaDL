@@ -11,8 +11,14 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks ORDER BY createdAtEpochMs DESC")
     fun observeAll(): Flow<List<DownloadTaskEntity>>
 
-    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'PAUSED', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') ORDER BY createdAtEpochMs ASC")
+    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'RECOVERING', 'WAITING_FOR_NETWORK', 'WAITING_FOR_SYSTEM', 'PAUSED', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') ORDER BY createdAtEpochMs ASC")
     suspend fun getRecoverableTasks(): List<DownloadTaskEntity>
+
+    @Query("SELECT * FROM download_tasks WHERE status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'RECOVERING', 'WAITING_FOR_NETWORK', 'WAITING_FOR_SYSTEM', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') ORDER BY createdAtEpochMs ASC")
+    suspend fun getAutoRecoverableTasks(): List<DownloadTaskEntity>
+
+    @Query("SELECT COUNT(*) FROM download_tasks WHERE status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'RECOVERING', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING')")
+    suspend fun countInFlightOrQueued(): Int
 
     @Query("SELECT * FROM download_tasks WHERE batchId = :batchId ORDER BY batchIndex ASC, createdAtEpochMs ASC")
     suspend fun getByBatchId(batchId: String): List<DownloadTaskEntity>
@@ -29,7 +35,7 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM download_tasks")
     suspend fun getAllSnapshot(): List<DownloadTaskEntity>
 
-    @Query("SELECT * FROM download_tasks WHERE platform = :platform AND itemId = :itemId AND formatId = :formatId AND status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'PAUSED', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') LIMIT 1")
+    @Query("SELECT * FROM download_tasks WHERE platform = :platform AND itemId = :itemId AND formatId = :formatId AND status IN ('QUEUED', 'RESOLVING', 'PROBING', 'DOWNLOADING', 'RECOVERING', 'WAITING_FOR_NETWORK', 'WAITING_FOR_SYSTEM', 'PAUSED', 'MUXING', 'PACKAGING', 'COMPOSING', 'VERIFYING', 'SAVING') LIMIT 1")
     suspend fun findActiveDuplicate(platform: String, itemId: String, formatId: String): DownloadTaskEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -78,6 +84,39 @@ interface DownloadTaskDao {
         recVideo: String?,
         recAudio: String?,
         stagingDirPath: String?,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE download_tasks SET status = :status, waitReason = :waitReason, errorMessage = :errorMessage, autoRetryCount = :autoRetryCount, nextRetryAtEpochMs = :nextRetryAtEpochMs, lastHttpStatus = :lastHttpStatus, expectedValidator = :expectedValidator, backgroundEventsJson = :backgroundEventsJson, diagnosticReport = :diagnosticReport, speedBytesPerSec = 0, etaSeconds = NULL, updatedAtEpochMs = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateWaitState(
+        taskId: String,
+        status: String,
+        waitReason: String?,
+        errorMessage: String?,
+        autoRetryCount: Int,
+        nextRetryAtEpochMs: Long?,
+        lastHttpStatus: Int?,
+        expectedValidator: String?,
+        backgroundEventsJson: String?,
+        diagnosticReport: String?,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE download_tasks SET videoUrl = :videoUrl, backupUrlsJson = :backupUrlsJson, motionVideoUrl = :motionVideoUrl, motionBackupUrlsJson = :motionBackupUrlsJson, expectedValidator = :expectedValidator, updatedAtEpochMs = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateRefreshedUrls(
+        taskId: String,
+        videoUrl: String,
+        backupUrlsJson: String,
+        motionVideoUrl: String?,
+        motionBackupUrlsJson: String?,
+        expectedValidator: String?,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE download_tasks SET backgroundEventsJson = :backgroundEventsJson, updatedAtEpochMs = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateBackgroundEvents(
+        taskId: String,
+        backgroundEventsJson: String?,
         updatedAt: Long
     )
 

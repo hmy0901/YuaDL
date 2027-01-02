@@ -480,4 +480,87 @@ class DownloadPerformanceBenchmarkTest {
         println("Single-file 16.5MB (1-stream) median=${singleTimes.sorted()[1]}ms range=${singleTimes.min()}..${singleTimes.max()}ms sha=${refSha.take(16)}")
         println("Single-file 16.5MB (segmented=$actualSegUsed) median=${segTimes.sorted()[1]}ms range=${segTimes.min()}..${segTimes.max()}ms sha=${refSha.take(16)}")
     }
+
+    @Test
+    fun benchmarkBeta9P1ColdWarmExtractionAndLive7725308479224946662SmartAuto() = runBlocking {
+        assumeTrue("Set -Dyuadl.perfBench=true to run Beta.9 P1 benchmark", System.getProperty("yuadl.perfBench") == "true")
+
+        // Uses REAL production YuaHttpClientFactory.createDefaultClient() (InterleavedDualStackDns + TaggedTransferEventListener)
+        val coldTimes = mutableListOf<Long>()
+        val warmTimes = mutableListOf<Long>()
+        for (run in 1..3) {
+            YuaHttpClientFactory.defaultHostHealthTracker.reset()
+            YuaHttpClientFactory.sharedConnectionPool.evictAll()
+            val client = YuaHttpClientFactory.createDefaultClient()
+            val noRedir = YuaHttpClientFactory.createNoRedirectClient(client)
+            val inspector = DefaultMediaInspector(client)
+            val douyin = DouyinExtractor(httpClient = client, noRedirectClient = noRedir, mediaInspector = inspector)
+
+            val tCold0 = System.nanoTime()
+            val rCold = douyin.extract("https://v.douyin.com/VydVa8AHacg/")
+            val coldMs = (System.nanoTime() - tCold0) / 1_000_000L
+            assertTrue("Beta.9 Cold extract run=$run failed: $rCold", rCold is ExtractionResult.Success)
+            val itemCold = (rCold as ExtractionResult.Success).items.single()
+            assertEquals(58, itemCold.photos.size)
+            coldTimes += coldMs
+            println("[BETA.9 P1 COLD EXTRACT 7725127792552019593 run=$run] wallMs=$coldMs photos=${itemCold.photos.size} hasAudio=${itemCold.audioTrack != null}")
+
+            val tWarm0 = System.nanoTime()
+            val rWarm = douyin.extract("https://v.douyin.com/VydVa8AHacg/")
+            val warmMs = (System.nanoTime() - tWarm0) / 1_000_000L
+            assertTrue("Beta.9 Warm extract run=$run failed: $rWarm", rWarm is ExtractionResult.Success)
+            warmTimes += warmMs
+            println("[BETA.9 P1 WARM EXTRACT 7725127792552019593 run=$run] wallMs=$warmMs")
+        }
+
+        // Live P0-A Smart Auto vs Legacy plan audit on real 100-item Live Photo post 7725308479224946662
+        val client = YuaHttpClientFactory.createDefaultClient()
+        val douyin = DouyinExtractor(httpClient = client, noRedirectClient = YuaHttpClientFactory.createNoRedirectClient(client), mediaInspector = DefaultMediaInspector(client))
+        val liveRes = douyin.extract("https://www.iesdouyin.com/share/slides/7725308479224946662/")
+        assertTrue("Live 7725308479224946662 failed: $liveRes", liveRes is ExtractionResult.Success)
+        val liveItem = (liveRes as ExtractionResult.Success).items.single()
+        val effectiveDims = liveItem.photos.map { p ->
+            val bm = p.bestMotionVariant
+            if (bm != null && (bm.width ?: 0) > 0 && (bm.height ?: 0) > 0) {
+                com.hmy0901.yuadl.core.media.PhotoDimension(bm.width!!, bm.height!!, sourceKind = com.hmy0901.yuadl.core.media.SlideSourceKind.LIVE_PHOTO_VIDEO)
+            } else {
+                val v = p.bestVariant
+                com.hmy0901.yuadl.core.media.PhotoDimension((v?.width ?: p.effectiveWidth ?: 1080).coerceAtLeast(1), (v?.height ?: p.effectiveHeight ?: 1440).coerceAtLeast(1))
+            }
+        }
+        val flagship8k = com.hmy0901.yuadl.core.media.EncoderConstraint(
+            codecName = "c2.qti.hevc.encoder", mimeType = "video/hevc",
+            isHardwareAccelerated = true, supportsSurfaceInput = true, supportsYuv420Flexible = true,
+            minWidth = 64, maxWidth = 8192, minHeight = 64, maxHeight = 8192, maxSupportedFps = 60.0,
+            maxPixelsPerFrame = 8192L * 4320L
+        )
+        val legacyPlan = com.hmy0901.yuadl.core.media.SlideshowPlanCalculator.buildPlan(
+            photoDimensions = effectiveDims,
+            options = com.hmy0901.yuadl.core.model.SlideshowComposeOptions(
+                canvasFitMode = com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY,
+                canvasOrientation = com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
+                autoAspectStrategy = com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING
+            ),
+            audioDurationMs = liveItem.audioTrack?.durationMs,
+            encoderConstraint = flagship8k
+        )
+        val smartPlan = com.hmy0901.yuadl.core.media.SlideshowPlanCalculator.buildPlan(
+            photoDimensions = effectiveDims,
+            options = com.hmy0901.yuadl.core.model.SlideshowComposeOptions(
+                canvasFitMode = com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY,
+                canvasOrientation = com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
+                autoAspectStrategy = com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO
+            ),
+            audioDurationMs = liveItem.audioTrack?.durationMs,
+            encoderConstraint = flagship8k
+        )
+        println("[BETA.9 LIVE 7725308479224946662 LEGACY] canvas=${legacyPlan.canvasWidth}x${legacyPlan.canvasHeight} fullBleed=${legacyPlan.autoAspectAnalysis?.fullBleedSlotCount}/${effectiveDims.size} avgArea=${"%.3f".format(legacyPlan.autoAspectAnalysis?.avgVisibleAreaRatio ?: 0.0)}")
+        println("[BETA.9 LIVE 7725308479224946662 SMART]  canvas=${smartPlan.canvasWidth}x${smartPlan.canvasHeight} ratio=${smartPlan.autoAspectAnalysis?.selectedLabel} fullBleed=${smartPlan.autoAspectAnalysis?.fullBleedSlotCount}/${effectiveDims.size} avgArea=${"%.3f".format(smartPlan.autoAspectAnalysis?.avgVisibleAreaRatio ?: 0.0)} clusters=${smartPlan.autoAspectAnalysis?.clusters?.take(4)?.joinToString(",") { "${it.label}:${it.slotCount}" }}")
+        assertTrue("Smart Auto must yield higher fullBleed count than Legacy on live 7725308479224946662", (smartPlan.autoAspectAnalysis?.fullBleedSlotCount ?: 0) > (legacyPlan.autoAspectAnalysis?.fullBleedSlotCount ?: 0))
+        assertTrue("Smart Auto must preserve 100% original resolution", smartPlan.allOriginalResolutionPreserved)
+
+        println("=== BETA.9 P1 EXTRACTION SUMMARY ===")
+        println("COLD 7725127792552019593 median=${coldTimes.sorted()[1]}ms range=${coldTimes.min()}..${coldTimes.max()}ms (Beta.8 baseline: 82839ms)")
+        println("WARM 7725127792552019593 median=${warmTimes.sorted()[1]}ms range=${warmTimes.min()}..${warmTimes.max()}ms (Beta.8 baseline: 3915ms)")
+    }
 }

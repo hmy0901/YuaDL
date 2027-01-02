@@ -163,22 +163,100 @@ open class DefaultMediaInspector(
     ): ProbedMediaMetadata? = probeSemaphore.withPermit {
         withContext(Dispatchers.IO) {
             runCatching {
-                val resp = fetchRange(url, 0L, 65_535L, headers) ?: return@withContext null
-                // Try full MP4/M4A probe if ISO BMFF (handles faststart & tail moov cleanly)
-                if (resp.bytes.size >= 12 &&
-                    resp.bytes[4] == 'f'.code.toByte() &&
-                    resp.bytes[5] == 't'.code.toByte() &&
-                    resp.bytes[6] == 'y'.code.toByte() &&
-                    resp.bytes[7] == 'p'.code.toByte()
+                val initial = fetchRange(url, 0L, 65_535L, headers) ?: return@withContext null
+                // Parse ISO BMFF (M4A/MP4) directly from the already-fetched 64 KB buffer without
+                // re-acquiring probeSemaphore or sending a duplicate initial HTTP Range request!
+                if (initial.bytes.size >= 12 &&
+                    initial.bytes[4] == 'f'.code.toByte() &&
+                    initial.bytes[5] == 't'.code.toByte() &&
+                    initial.bytes[6] == 'y'.code.toByte() &&
+                    initial.bytes[7] == 'p'.code.toByte()
                 ) {
-                    val mp4 = probeRemoteMp4(url, headers, maxMoovFetchBytes = 512L * 1024L)
-                    if (mp4 != null) {
-                        return@withContext mp4.copy(container = "m4a")
+                    val parsed = parseMp4FromInitialProbe(
+                        url = url,
+                        headers = headers,
+                        initial = initial,
+                        maxMoovFetchBytes = 512L * 1024L
+                    )
+                    if (parsed != null) {
+                        return@withContext parsed.copy(container = "m4a")
                     }
                 }
-                ImageHeaderParser.inspectAudioHeaderBytes(resp.bytes, resp.contentType, resp.totalSize)
+                ImageHeaderParser.inspectAudioHeaderBytes(initial.bytes, initial.contentType, initial.totalSize)
             }.getOrNull()
         }
+    }
+
+    private fun parseMp4FromInitialProbe(
+        url: String,
+        headers: Map<String, String>,
+        initial: RangeResponse,
+        maxMoovFetchBytes: Long
+    ): ProbedMediaMetadata? {
+        val totalSize = initial.totalSize
+        val supportsRange = initial.supportsRange
+        val etag = initial.etag
+        val atoms = Mp4HeaderParser.scanTopLevelAtoms(initial.bytes)
+        val ftyp = atoms.firstOrNull { it.type == "ftyp" }
+        val brand = if (ftyp != null && ftyp.offset + ftyp.headerSize + 4 <= initial.bytes.size) {
+            String(initial.bytes, (ftyp.offset + ftyp.headerSize).toInt(), 4, Charsets.ISO_8859_1)
+        } else null
+
+        val moov = atoms.firstOrNull { it.type == "moov" }
+        if (moov != null) {
+            val moovEndInFile = moov.offset + moov.size
+            if (moovEndInFile <= initial.bytes.size) {
+                return Mp4HeaderParser.parseFromBuffer(
+                    buffer = initial.bytes,
+                    totalFileSizeBytes = totalSize,
+                    supportsRangeResume = supportsRange,
+                    resourceEtag = etag
+                )
+            }
+            if (supportsRange) {
+                val fetchLen = minOf(moov.size, maxMoovFetchBytes)
+                val partial = moov.size > maxMoovFetchBytes
+                val moovResp = fetchRange(url, moov.offset, moov.offset + fetchLen - 1, headers)
+                if (moovResp != null && moovResp.bytes.size >= moov.headerSize && isConsistentResource(initial, moovResp)) {
+                    return Mp4HeaderParser.parseMoovBox(
+                        moovBoxBytes = moovResp.bytes,
+                        moovPayloadOffset = moov.headerSize,
+                        moovEnd = moovResp.bytes.size,
+                        containerBrand = brand,
+                        totalFileSizeBytes = totalSize,
+                        isPartialBuffer = partial,
+                        supportsRangeResume = supportsRange,
+                        resourceEtag = etag
+                    )
+                }
+            }
+        }
+        val mdat = atoms.firstOrNull { it.type == "mdat" }
+        if (mdat != null && totalSize != null && supportsRange) {
+            val afterMdat = mdat.offset + mdat.size
+            if (afterMdat in 1L until totalSize) {
+                val fetchLen = minOf(totalSize - afterMdat, maxMoovFetchBytes)
+                val tail = fetchRange(url, afterMdat, afterMdat + fetchLen - 1, headers)
+                if (tail != null && isConsistentResource(initial, tail)) {
+                    val tailAtoms = Mp4HeaderParser.scanTopLevelAtoms(tail.bytes)
+                    val tailMoov = tailAtoms.firstOrNull { it.type == "moov" }
+                    if (tailMoov != null) {
+                        val moovPartial = tailMoov.offset + tailMoov.size > tail.bytes.size
+                        return Mp4HeaderParser.parseMoovBox(
+                            moovBoxBytes = tail.bytes,
+                            moovPayloadOffset = (tailMoov.offset + tailMoov.headerSize).toInt(),
+                            moovEnd = minOf(tail.bytes.size.toLong(), tailMoov.offset + tailMoov.size).toInt(),
+                            containerBrand = brand,
+                            totalFileSizeBytes = totalSize,
+                            isPartialBuffer = moovPartial,
+                            supportsRangeResume = supportsRange,
+                            resourceEtag = etag
+                        )
+                    }
+                }
+            }
+        }
+        return null
     }
 
     override suspend fun inspectLocalFile(file: File): ProbedMediaMetadata = withContext(Dispatchers.IO) {

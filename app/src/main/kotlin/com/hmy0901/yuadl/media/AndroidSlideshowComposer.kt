@@ -32,6 +32,7 @@ import com.hmy0901.yuadl.core.media.PhotoDimension
 import com.hmy0901.yuadl.core.media.SizeAndRateSupportChecker
 import com.hmy0901.yuadl.core.media.SizeSupportCheckResult
 import com.hmy0901.yuadl.core.media.SizeUnsupportedReason
+import com.hmy0901.yuadl.core.media.SlideSourceKind
 import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.core.media.SlideshowPlanCalculator
 import com.hmy0901.yuadl.core.media.SlideshowSegmentPlan
@@ -534,7 +535,7 @@ class AndroidSlideshowComposer {
                         resolvedAssets += ResolvedSlideAsset(
                             input = asset,
                             kind = ResolvedSlideKind.LIVE_PHOTO_VIDEO,
-                            dimension = PhotoDimension(videoMeta.displayWidth, videoMeta.displayHeight, 1),
+                            dimension = videoMeta.displayDimension,
                             clipDurationUs = videoMeta.durationUs,
                             videoRotationDegrees = videoMeta.rotationDegrees
                         )
@@ -545,7 +546,7 @@ class AndroidSlideshowComposer {
                 val headerMeta = ImageHeaderParser.parseImageFile(file)
                 val inferredMotion = headerMeta.inferMotionAssetType()
                 if (allowMotion && inferredMotion == MotionAssetType.ANIMATED_GIF && (headerMeta.frameCount ?: 0) > 1) {
-                    val dim = readDisplayDimensionsWithExif(file)
+                    val dim = readDisplayDimensionsWithExif(file, SlideSourceKind.ANIMATED_GIF)
                     animatedGifSlideCount++
                     exifHistogram[dim.exifOrientation] = (exifHistogram[dim.exifOrientation] ?: 0) + 1
                     resolvedAssets += ResolvedSlideAsset(
@@ -832,6 +833,15 @@ class AndroidSlideshowComposer {
     private fun recordPlanDiagnostics(diag: DiagnosticRecorder, plan: SlideshowPlan) {
         diag.kv("fitMode", "${plan.effectiveFitMode.name} (approvedDownscale=${plan.usedApprovedDownscaleFallback}, blocked=${plan.isBlockedByHardware})")
         diag.kv("aspectDecision", plan.aspectDecisionNote)
+        plan.autoAspectAnalysis?.let { aa ->
+            diag.kv(
+                "smartAutoAspect",
+                "strategy=${aa.strategyUsed.name} selected=${aa.selectedLabel} (${aa.selectedA}:${aa.selectedB}) " +
+                    "fullBleed=${aa.fullBleedSlotCount}/${aa.fullBleedSlotCount + aa.letterboxedSlotCount} " +
+                    "avgVisible=${fmtPct(aa.avgVisibleAreaRatio)} tie=${aa.isTie} noClearMajority=${aa.hasNoClearMajority} " +
+                    "clusters=[${aa.clusters.take(6).joinToString(",") { "${it.label}:${it.slotCount}" }}]"
+            )
+        }
         diag.kv(
             "canvasRequestedVsActual",
             "requested=${plan.requestedCanvasWidth}x${plan.requestedCanvasHeight} actual=${plan.canvasWidth}x${plan.canvasHeight} " +
@@ -885,11 +895,14 @@ class AndroidSlideshowComposer {
     )
 
     private data class VideoTrackInfo(
-        val displayWidth: Int,
-        val displayHeight: Int,
+        val displayDimension: PhotoDimension,
         val durationUs: Long,
-        val rotationDegrees: Int
-    )
+        val rotationDegrees: Int,
+        val cropSummary: String = ""
+    ) {
+        val displayWidth: Int get() = displayDimension.width
+        val displayHeight: Int get() = displayDimension.height
+    }
 
     private data class PreparedAudio(
         val file: File,
@@ -1053,6 +1066,7 @@ class AndroidSlideshowComposer {
                 ) {
                     val decodedCount = renderLivePhotoVideoSegmentSurface(
                         videoFile = slideAsset.input.motionVideoFile,
+                        videoRotationDegrees = slideAsset.videoRotationDegrees,
                         segment = segment,
                         segmentFrames = remainingSegmentFrames,
                         fps = fps,
@@ -1060,6 +1074,7 @@ class AndroidSlideshowComposer {
                         totalFrames = totalFrames,
                         eglRenderer = eglRenderer,
                         control = control,
+                        diag = diag,
                         drainEncoder = { drainEncoder(false) },
                         onProgress = onProgress
                     )
@@ -1072,6 +1087,8 @@ class AndroidSlideshowComposer {
                         if (remainingSegmentFrames <= 0) {
                             continue
                         }
+                    } else {
+                        diag.kv("livePhotoFallbackToStill_slot${segment.photoIndex + 1}", "decodedCount=0; recomputing static placement for stillFile")
                     }
                 }
 
@@ -1143,21 +1160,44 @@ class AndroidSlideshowComposer {
                 }
 
                 // Branch C: Static Photo (1:1 GL_NEAREST or Unified Display Catmull-Rom Bicubic or Fit/Fill)
+                // If falling back from a failed Live Photo decoder whose video dimensions differed from stillFile,
+                // recompute srcRect/destRect strictly for stillFile so aspect ratio is NEVER distorted!
                 val photoFile = slideAsset.input.stillFile
-                val decoded = decodeOrientedBitmapForSegment(photoFile, segment)
+                val effectiveStaticSegment = if (slideAsset.kind == ResolvedSlideKind.LIVE_PHOTO_VIDEO) {
+                    val stillDim = readDisplayDimensionsWithExif(photoFile)
+                    val (reSrc, reDst) = when (plan.effectiveFitMode) {
+                        SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS ->
+                            SourceRect(0, 0, stillDim.width, stillDim.height) to SlideshowPlanCalculator.computeNoUpscaleFitRect(stillDim.width, stillDim.height, width, height)
+                        SlideshowCanvasFitMode.FILL_CANVAS_CROP ->
+                            SlideshowPlanCalculator.computeFillCropRects(stillDim.width, stillDim.height, width, height)
+                        else ->
+                            SourceRect(0, 0, stillDim.width, stillDim.height) to SlideshowPlanCalculator.computeFitRect(stillDim.width, stillDim.height, width, height)
+                    }
+                    segment.copy(
+                        sourceWidth = stillDim.width,
+                        sourceHeight = stillDim.height,
+                        srcRect = reSrc,
+                        destRect = reDst,
+                        isExact1To1 = reSrc.width == stillDim.width && reSrc.height == stillDim.height && reDst.width == stillDim.width && reDst.height == stillDim.height,
+                        isScaledUp = reDst.width > reSrc.width || reDst.height > reSrc.height
+                    )
+                } else {
+                    segment
+                }
+                val decoded = decodeOrientedBitmapForSegment(photoFile, effectiveStaticSegment)
 
                 if (useSurfaceInput) {
                     if (decoded != null) {
-                        val mappedSrc = mapSourceRectToDecodedBitmap(segment, decoded.width, decoded.height)
-                        val exact = segment.isExact1To1 &&
-                            mappedSrc.width == segment.destRect.width &&
-                            mappedSrc.height == segment.destRect.height
+                        val mappedSrc = mapSourceRectToDecodedBitmap(effectiveStaticSegment, decoded.width, decoded.height)
+                        val exact = effectiveStaticSegment.isExact1To1 &&
+                            mappedSrc.width == effectiveStaticSegment.destRect.width &&
+                            mappedSrc.height == effectiveStaticSegment.destRect.height
                         val tilesUsed = eglRenderer!!.uploadPhotoForRect(
                             photoBitmap = decoded,
                             srcRect = mappedSrc,
-                            destRect = segment.destRect,
+                            destRect = effectiveStaticSegment.destRect,
                             isExact1To1 = exact,
-                            isScaledUp = segment.isScaledUp
+                            isScaledUp = effectiveStaticSegment.isScaledUp
                         )
                         maxTilesPerPhoto = max(maxTilesPerPhoto, tilesUsed)
                         decoded.recycle()
@@ -1177,7 +1217,7 @@ class AndroidSlideshowComposer {
                         onProgress(((emittedFrames * 88L) / totalFrames).toInt().coerceIn(1, 88))
                     }
                 } else {
-                    drawBitmapOntoSoftwareCanvas(softwareCanvas!!, decoded, segment)
+                    drawBitmapOntoSoftwareCanvas(softwareCanvas!!, decoded, effectiveStaticSegment)
                     decoded?.recycle()
                     softwareCanvasBitmap!!.getPixels(argbPixels!!, 0, width, 0, 0, width, height)
                     val (yPlane, uPlane, vPlane) = SlideshowPlanCalculator.argbToI420(argbPixels, width, height)
@@ -1629,7 +1669,10 @@ class AndroidSlideshowComposer {
         }
     }
 
-    private fun readDisplayDimensionsWithExif(file: File): PhotoDimension {
+    private fun readDisplayDimensionsWithExif(
+        file: File,
+        sourceKind: SlideSourceKind = SlideSourceKind.STATIC_IMAGE
+    ): PhotoDimension {
         val opts = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
             inScaled = false
@@ -1643,7 +1686,7 @@ class AndroidSlideshowComposer {
                 ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        return PhotoDimension.fromRawWithExif(rawW, rawH, orientation)
+        return PhotoDimension.fromRawWithExif(rawW, rawH, orientation, sourceKind)
     }
 
     /**
@@ -1767,6 +1810,12 @@ class AndroidSlideshowComposer {
             val fmt = extractor.getTrackFormat(trackIdx)
             val rawW = runCatching { fmt.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(0)
             val rawH = runCatching { fmt.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(0)
+            val cropL = if (fmt.containsKey("crop-left")) runCatching { fmt.getInteger("crop-left") }.getOrNull() else null
+            val cropT = if (fmt.containsKey("crop-top")) runCatching { fmt.getInteger("crop-top") }.getOrNull() else null
+            val cropR = if (fmt.containsKey("crop-right")) runCatching { fmt.getInteger("crop-right") }.getOrNull() else null
+            val cropB = if (fmt.containsKey("crop-bottom")) runCatching { fmt.getInteger("crop-bottom") }.getOrNull() else null
+            val sarW = if (fmt.containsKey("sar-width")) runCatching { fmt.getInteger("sar-width") }.getOrDefault(1) else 1
+            val sarH = if (fmt.containsKey("sar-height")) runCatching { fmt.getInteger("sar-height") }.getOrDefault(1) else 1
             var rot = runCatching { fmt.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
             var durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
 
@@ -1786,12 +1835,22 @@ class AndroidSlideshowComposer {
                 }
             }
             if (rawW <= 0 || rawH <= 0) return null
-            val swap = (rot == 90 || rot == 270)
+            val displayDim = PhotoDimension.fromVideoTrack(
+                codedWidth = rawW,
+                codedHeight = rawH,
+                cropLeft = cropL,
+                cropTop = cropT,
+                cropRight = cropR,
+                cropBottom = cropB,
+                rotationDegrees = rot,
+                sarNum = sarW,
+                sarDen = sarH
+            )
             return VideoTrackInfo(
-                displayWidth = if (swap) rawH else rawW,
-                displayHeight = if (swap) rawW else rawH,
+                displayDimension = displayDim,
                 durationUs = durUs.coerceAtLeast(0L),
-                rotationDegrees = rot
+                rotationDegrees = displayDim.rotationDegrees,
+                cropSummary = if (cropL != null && cropR != null) "crop=($cropL,$cropT..$cropR,$cropB)" else "uncropped"
             )
         } catch (_: Exception) {
             return null
@@ -1806,10 +1865,11 @@ class AndroidSlideshowComposer {
      * exceeds the clip duration and trimming cleanly if the clip is longer than the slide duration.
      *
      * Returns the exact number of video frames emitted for this segment (0 if decoder init fails,
-     * allowing caller to fall back cleanly).
+     * allowing caller to fall back cleanly with explicit diagnostic logging).
      */
     private suspend fun renderLivePhotoVideoSegmentSurface(
         videoFile: File,
+        videoRotationDegrees: Int,
         segment: SlideshowSegmentPlan,
         segmentFrames: Int,
         fps: Int,
@@ -1817,6 +1877,7 @@ class AndroidSlideshowComposer {
         totalFrames: Long,
         eglRenderer: EglSurfaceRenderer,
         control: DownloadControlHandle,
+        diag: DiagnosticRecorder,
         drainEncoder: () -> Unit,
         onProgress: (Int) -> Unit
     ): Int {
@@ -1834,6 +1895,10 @@ class AndroidSlideshowComposer {
             extractor.selectTrack(videoTrackIdx)
             val trackFmt = extractor.getTrackFormat(videoTrackIdx)
             val mime = trackFmt.getString(MediaFormat.KEY_MIME) ?: return 0
+            // Ensure MediaCodec applies rotation metadata into SurfaceTexture.getTransformMatrix consistently
+            if (videoRotationDegrees != 0 && !trackFmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                trackFmt.setInteger(MediaFormat.KEY_ROTATION, videoRotationDegrees)
+            }
 
             handlerThread = HandlerThread("YuaDL-LivePhotoDec").apply { start() }
             val callbackHandler = Handler(handlerThread.looper)
@@ -1861,6 +1926,7 @@ class AndroidSlideshowComposer {
             var outputEos = false
             var lastDecodedPtsUs = -1L
             var hasRenderedAtLeastOneFrame = false
+            var loggedFirstMatrix = false
             var loopBaseUs = 0L
             var emittedInSeg = 0
 
@@ -1883,6 +1949,12 @@ class AndroidSlideshowComposer {
                         }
                     }
                     val outIdx = decoder.dequeueOutputBuffer(decInfo, 10_000L)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (segment.photoIndex < 3) {
+                            diag.kv("liveDecOutFmt_slot${segment.photoIndex + 1}", decoder.outputFormat.toString())
+                        }
+                        continue
+                    }
                     if (outIdx >= 0) {
                         val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val doRender = decInfo.size > 0
@@ -1902,6 +1974,14 @@ class AndroidSlideshowComposer {
                             eglRenderer.makeCurrent()
                             surfaceTexture.updateTexImage()
                             surfaceTexture.getTransformMatrix(texMatrix)
+                            if (!loggedFirstMatrix && segment.photoIndex < 3) {
+                                loggedFirstMatrix = true
+                                diag.kv(
+                                    "liveOesMatrix_slot${segment.photoIndex + 1}",
+                                    "src=${segment.sourceWidth}x${segment.sourceHeight} dst=${segment.destRect.width}x${segment.destRect.height}@(${segment.destRect.left},${segment.destRect.top}) rot=$videoRotationDegrees " +
+                                        "m=[${texMatrix.joinToString(",") { String.format(Locale.US, "%.2f", it) }}]"
+                                )
+                            }
                             lastDecodedPtsUs = decInfo.presentationTimeUs.coerceAtLeast(0L)
                             hasRenderedAtLeastOneFrame = true
                             if (isEos) outputEos = true
@@ -1955,14 +2035,17 @@ class AndroidSlideshowComposer {
                     srcHeight = segment.sourceHeight,
                     srcRect = segment.srcRect,
                     destRect = segment.destRect,
-                    ptsUs = ptsUs
+                    ptsUs = ptsUs,
+                    isExact1To1 = segment.isExact1To1,
+                    isScaledUp = segment.isScaledUp
                 )
                 emittedInSeg++
                 drainEncoder()
                 onProgress((((startEmittedFrames + emittedInSeg.toLong()) * 88L) / totalFrames).toInt().coerceIn(1, 88))
             }
             return emittedInSeg
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            diag.kv("liveDecError_slot${segment.photoIndex + 1}", "${e::class.simpleName}: ${e.message ?: "decode failed"}")
             return 0
         } finally {
             runCatching { decoder?.stop(); decoder?.release() }

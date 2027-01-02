@@ -1,7 +1,7 @@
-# YuaDL Quality Benchmark Report (`v0.1.0-beta.8`)
+# YuaDL Quality Benchmark Report (`v0.1.0-beta.9`)
 
-**Date**: 2026-12-31  
-**Version Tested**: `v0.1.0-beta.8` (`versionCode = 10008`, building on verified `v0.1.0-beta.2`–`beta.7` baselines)  
+**Date**: 2027-01-02  
+**Version Tested**: `v0.1.0-beta.9` (`versionCode = 10009`, building on verified `v0.1.0-beta.2`–`beta.8` baselines)  
 **Verification Toolchain**: `FFprobe` & `FFmpeg` (BtbN static LGPL build `2026-12-24`), YuaDL `MediaInspector` (`Mp4HeaderParser`, `ImageHeaderParser`, `MotionPhotoPackager`), `SlideshowPlanCalculator`, `DownloadPerformanceBenchmarkTest`
 
 ---
@@ -168,10 +168,40 @@ All measurements ran end-to-end through YuaDL's real Kotlin `DownloadEngine` / `
 
 ---
 
-## 9. Pending Benchmarks (Not Yet Verified)
+## 9. Beta.9 P0-A Smart Auto Canvas & Unified Static/GIF/Live Photo Benchmark (`v0.1.0-beta.9`)
 
-1. **On-Device Android `MediaCodec` + GPU Bicubic Unified Slideshow, OES Live Photo Slideshow & Super-4K (`3240×5760`) Verification (`v0.1.0-beta.8` Acceptance)**: Real hardware HEVC/H.264 capability query, real `configure/start` pre-flight, GPU 16-tap Catmull-Rom bicubic upscaling, Live Photo `SurfaceTexture` OES frame decoding, and post-mux `57s` filename verification on **Samsung Galaxy S25 Ultra / Galaxy Tab S9** remain **Pending Real Device** (host has no connected ADB device and `/dev/kvm` lacks user ACL).
-2. **Samsung Gallery Experimental Single-File Android Motion Photo 1.0 Verification**: Byte-exact XMP `Container:Directory` + EXIF + embedded MP4 SHA-256 verification passed offline and on live slots `#1/#2/#30/#100`, while real Samsung Gallery native Motion Photo icon/playback acceptance remains **Pending Real Device**.
-3. **Real Weibo LivePhoto Sample**: MockWebServer verified (`video_hd` > `video` > `video_src`); live verification awaits a user-provided public Weibo LivePhoto URL.
-4. **HiViTool Same-Video Comparison (`@en王翊恩` 845 MB `超高清HD.mp4`)**: Pending user-supplied share URL and HiViTool output file.
-5. **Authenticated Douyin & Weibo Account-Gated Streams**: Live testing with user-owned signed-in sessions is pending real-device acceptance.
+### 9.1 Live 100-Item Mixed Live Photo Album (`7725308479224946662`, Real Parsed Dimensions)
+*(Honest note: `7725308479224946662` is a live mixed Douyin Live Photo album used for reproducible verification; it is NOT asserted to be identical to unattached user screenshots `54380.png`/`54378.png`.)*
+
+| Strategy (`AUTO_MATCH_PHOTOS` + `PRESERVE_QUALITY_UNIFIED_DISPLAY`) | Planned Canvas | Dominant Ratio | Natural Full-Bleed Slots | Avg Visible Area Ratio | Original Resolution Retained | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Beta.8 Legacy (`LEGACY_MIN_ENCLOSING`)** | `3240×3840` (`0.84375`) | Unnatural enclosing | **`0 / 100`** | `84.2%` | `100.0%` | Forces left/right black bars on EVERY portrait photo & Live Photo |
+| **Beta.9 Smart Auto (`SMART_DOMINANT_RATIO`, Default)** | **`3240×4320`** (`k=1080`) | **`3:4`** *(clusters: `3:4:72, 2:3:11, 9:16:6, 4:3:6`)* | **`72 / 100`** | **`93.5%`** | **`100.0%`** *(0 downscale, 0 crop)* | 72% of album renders edge-to-edge full-bleed; minority items keep necessary bars |
+
+### 9.2 Host FFmpeg/FFprobe Auxiliary Synthetic Unified Static + GIF + Live Photo MP4 Verification *(Auxiliary — NOT Android MediaCodec/GLES)*
+- Synthetic checkerboard + bright 16px border markers (`540×960` static PNG, 6-frame animated GIF, 15-frame Live Photo MP4, plus `1080×720` `3:2` landscape):
+  - **Beta.9 Smart Auto `9:16` (`540×960`, `4.000s`)**: `bbox_static = (0,0,540,960)`, `bbox_gif = (0,0,540,960)`, `bbox_live = (0,0,540,960)` (identical full-bleed bounds across all 3 source types!), `bbox_land = (0,300,540,660)` (exact centered `3:2` with necessary top/bottom bars, 0 crop).
+  - **Beta.8 Legacy `0.84375` (`810×960` proxy of `3240×3840`)**: `bbox_legacy = (134,0,674,960)` (reproduces ~540px left/right black bars at `3240×3840`).
+  - **Multi-Frame Motion Delta**: `gif = 8.86`, `live_mp4 = 7.31` (genuine multi-frame motion preserved).
+
+---
+
+## 10. Beta.9 P1 Cold & Warm Extraction Latency Benchmark (`7725127792552019593`, 3-Run Median)
+
+Measured end-to-end using production `YuaHttpClientFactory.createDefaultClient()` (`InterleavedDualStackDns` RFC 8305 IPv6-first interleaving + 120s per-IP cooldown + single-fetch `MediaInspector.probeRemoteAudio`), resetting `HostHealthTracker` and evicting `ConnectionPool` before every cold run:
+
+| Scenario (`7725127792552019593`, 58 photos + BGM) | Beta.8 Median (Range) | **Beta.9 Median (Range)** | Improvement | Honesty Note |
+| :--- | :---: | :---: | :---: | :--- |
+| **Cold Extraction** *(fresh pool & tracker)* | `82,839 ms` (`3,915–87,175 ms`) | **`3,359 ms`** (`3,144–4,148 ms`) | **24.7× faster** | IPv6 preserved & interleaved; live CDN edge reachability still varies by network window |
+| **Warm Extraction** *(active pool & tracker)* | `3,915 ms` | **`2,425 ms`** (`2,006–2,658 ms`) | **1.61× faster** | Eliminates duplicate `probeRemoteAudio` fetch & promotes healthy edge IP |
+
+---
+
+## 11. Pending Benchmarks (Not Yet Verified on Real Hardware)
+
+1. **On-Device Android `MediaCodec` + GLES OES Smart Auto Slideshow & Super-4K Verification (`v0.1.0-beta.9` Acceptance)**: Real hardware HEVC/H.264 capability query, real `configure/start` pre-flight, Smart Auto `3240×4320`/`3240×5760` output, GPU 16-tap Catmull-Rom bicubic (static & OES), and Live Photo `SurfaceTexture` OES orientation/crop decoding on **Samsung Galaxy S25 Ultra / Galaxy Tab S9** remain **Pending Real Device** (host has no connected ADB device and `/dev/kvm` lacks user ACL).
+2. **Real-Device Screen-Off / Lock-Screen / Doze / Samsung One UI Stability (`v0.1.0-beta.9` P0-B Acceptance)**: Physical unplugged 30s / 2m / 5m+ screen-off transfers, Doze, Wi-Fi↔5G handovers, Airplane toggle auto-recovery, and Samsung One UI battery/Deep Sleep behavior remain **Pending Real Device**.
+3. **Samsung Gallery Experimental Single-File Android Motion Photo 1.0 Verification**: Byte-exact XMP `Container:Directory` + EXIF + embedded MP4 SHA-256 verification passed offline and on live slots `#1/#2/#30/#100`, while real Samsung Gallery native Motion Photo icon/playback acceptance remains **Pending Real Device**.
+4. **Real Weibo LivePhoto Sample**: MockWebServer verified (`video_hd` > `video` > `video_src`); live verification awaits a user-provided public Weibo LivePhoto URL.
+5. **HiViTool Same-Video Comparison (`@en王翊恩` 845 MB `超高清HD.mp4`)**: Pending user-supplied share URL and HiViTool output file.
+6. **Authenticated Douyin & Weibo Account-Gated Streams**: Live testing with user-owned signed-in sessions is pending real-device acceptance.
