@@ -89,4 +89,33 @@ class DownloadOrchestratorLogicTest {
         )
         assertFalse(DownloadOrchestrator.isLegacyMisclassifiedPhotoNoteVideo(synthSlideshow))
     }
+
+    @Test
+    fun backgroundHealthEventTrailSanitizesSecretsAndBoundsRingBuffer() {
+        var json: String? = null
+        for (i in 1..30) {
+            json = BackgroundHealthDiagnostics.appendEventJson(
+                existingJson = json,
+                event = "EVT_$i",
+                detail = "url=https://cdn.example.com/v.mp4?X-Bogus=secret123&signature=abc999 token=ghp_1234567890abcdef1234567890abcdef1234 Cookie: sid=xyz"
+            )
+        }
+        val decoded = BackgroundHealthDiagnostics.decodeEvents(json)
+        assertTrue("Event trail must be bounded to <= 24 items", decoded.size <= 24)
+        assertTrue("Oldest items evicted, latest retained", decoded.last().event == "EVT_30")
+        val formatted = BackgroundHealthDiagnostics.formatEventsBlock(json)
+        assertFalse("Must never leak GitHub PAT", formatted.contains("ghp_1234567890"))
+        assertFalse("Must never leak signed X-Bogus query value", formatted.contains("secret123"))
+        assertFalse("Must never leak cookie values", formatted.contains("sid=xyz"))
+    }
+
+    @Test
+    fun downloadStatusCoversRecoverableWaitStatesDistinctFromUserPausedAndFailed() {
+        val statuses = com.hmy0901.yuadl.core.model.DownloadStatus.entries.map { it.name }.toSet()
+        assertTrue("RECOVERING" in statuses)
+        assertTrue("WAITING_FOR_NETWORK" in statuses)
+        assertTrue("WAITING_FOR_SYSTEM" in statuses)
+        assertTrue("PAUSED" in statuses)
+        assertTrue("FAILED" in statuses)
+    }
 }

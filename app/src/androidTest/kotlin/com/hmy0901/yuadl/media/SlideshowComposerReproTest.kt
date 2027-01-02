@@ -340,6 +340,74 @@ class SlideshowComposerReproTest {
         }
     }
 
+    @Test
+    fun verifiesBeta9SmartAutoNaturalFullBleedOnMixedPortraitAndLandscapePhotos() = runBlocking {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val composer = AndroidSlideshowComposer()
+        val workDir = File(ctx.cacheDir, "inst_beta9_smart_auto").apply { deleteRecursively(); mkdirs() }
+        try {
+            // 3 x 9:16 portraits (540x960, 720x1280, 540x960) + 1 x 3:2 landscape (720x480)
+            // Smart Auto MUST choose 9:16 (720x1280) so all 3 portrait items fill edge-to-edge with ZERO side bars!
+            val p1 = writeCheckerboardMarkerPng(File(workDir, "s1_540x960.png"), 540, 960, Color.RED, Color.YELLOW)
+            val p2 = writeCheckerboardMarkerPng(File(workDir, "s2_720x1280.png"), 720, 1280, Color.GREEN, Color.CYAN)
+            val p3 = writeCheckerboardMarkerPng(File(workDir, "s3_540x960.png"), 540, 960, Color.BLUE, Color.WHITE)
+            val p4 = writeCheckerboardMarkerPng(File(workDir, "s4_720x480.png"), 720, 480, Color.MAGENTA, Color.YELLOW)
+
+            val outMp4 = File(workDir, "out_beta9_smart_auto.mp4")
+            val res = composer.compose(
+                photoFiles = listOf(p1, p2, p3, p4),
+                audioFile = null,
+                outputFile = outMp4,
+                options = SlideshowComposeOptions(
+                    secondsPerPhoto = 1.5,
+                    fps = 30,
+                    musicPolicy = MusicLengthPolicy.NO_AUDIO,
+                    resolutionPreset = SlideshowResolutionPreset.ORIGINAL_MAX,
+                    canvasFitMode = SlideshowCanvasFitMode.PRESERVE_QUALITY_UNIFIED_DISPLAY,
+                    canvasOrientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS,
+                    autoAspectStrategy = com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO,
+                    videoCodec = SlideshowVideoCodecPreference.H264
+                )
+            )
+            assertTrue("Expected Beta.9 Smart Auto Success, got $res", res is SlideshowComposeResult.Success)
+            val ok = res as SlideshowComposeResult.Success
+            assertEquals("Smart Auto must pick natural 9:16 width=720", 720, ok.plan.canvasWidth)
+            assertEquals("Smart Auto must pick natural 9:16 height=1280", 1280, ok.plan.canvasHeight)
+            assertEquals("9:16", ok.plan.autoAspectAnalysis?.selectedLabel)
+            assertTrue("Original resolution must be 100% retained", ok.plan.allOriginalResolutionPreserved)
+
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(ok.outputFile.absolutePath)
+                // Portrait #1 (540x960 upscaled to 720x1280): active all the way to left/right/top/bottom edges (NO black bars!)
+                val f1 = mmr.getFrameAtTime(750_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                assertNotNull(f1)
+                f1?.let { bmp ->
+                    assertActiveRegionNonBlack(bmp, 12, bmp.height / 2)
+                    assertActiveRegionNonBlack(bmp, bmp.width - 12, bmp.height / 2)
+                    assertActiveRegionNonBlack(bmp, bmp.width / 2, 12)
+                    assertActiveRegionNonBlack(bmp, bmp.width / 2, bmp.height - 12)
+                    bmp.recycle()
+                }
+                // Landscape #4 (720x480): full width with necessary top/bottom black bars
+                val f4 = mmr.getFrameAtTime(5_250_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                assertNotNull(f4)
+                f4?.let { bmp ->
+                    val rect4 = ok.plan.segments[3].destRect
+                    assertBorderIsBlack(bmp, rect4.top / 2, bmp.width / 2)
+                    assertBorderIsBlack(bmp, rect4.bottom + (bmp.height - rect4.bottom) / 2, bmp.width / 2)
+                    assertActiveRegionNonBlack(bmp, 16, (rect4.top + rect4.bottom) / 2)
+                    assertActiveRegionNonBlack(bmp, bmp.width - 16, (rect4.top + rect4.bottom) / 2)
+                    bmp.recycle()
+                }
+            } finally {
+                runCatching { mmr.release() }
+            }
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
     companion object {
         private const val TAG = "YUADL_INST"
     }

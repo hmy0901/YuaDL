@@ -76,6 +76,9 @@ private val ACTIVE_STATUSES = setOf(
     DownloadStatus.RESOLVING.name,
     DownloadStatus.PROBING.name,
     DownloadStatus.DOWNLOADING.name,
+    DownloadStatus.RECOVERING.name,
+    DownloadStatus.WAITING_FOR_NETWORK.name,
+    DownloadStatus.WAITING_FOR_SYSTEM.name,
     DownloadStatus.PAUSED.name,
     DownloadStatus.MUXING.name,
     DownloadStatus.PACKAGING.name,
@@ -339,6 +342,8 @@ fun DownloadsScreen(
                     onReparseAndDownload(url)
                 },
                 onRetryTask = onRetry,
+                onResumeTask = onResume,
+                onPauseTask = onPause,
                 onCancelTask = onCancel,
                 onDeleteTask = { t ->
                     detailTargetId = null
@@ -407,6 +412,9 @@ private fun BatchDownloadCard(
     val total = tasks.size
     val completed = tasks.count { it.status == DownloadStatus.COMPLETED.name }
     val failed = tasks.count { it.status == DownloadStatus.FAILED.name }
+    val waiting = tasks.count {
+        it.status == DownloadStatus.WAITING_FOR_NETWORK.name || it.status == DownloadStatus.WAITING_FOR_SYSTEM.name
+    }
     val cancelled = tasks.count { it.status == DownloadStatus.CANCELLED.name }
     val active = tasks.count { it.status in ACTIVE_STATUSES }
     val retryable = failed + cancelled
@@ -475,10 +483,18 @@ private fun BatchDownloadCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (isPartialSuccess) {
-                            stringResource(R.string.batch_partial_success, completed, failed)
-                        } else {
-                            stringResource(R.string.batch_progress_summary, completed, total, failed)
+                        text = buildString {
+                            append(
+                                if (isPartialSuccess) {
+                                    stringResource(R.string.batch_partial_success, completed, failed)
+                                } else {
+                                    stringResource(R.string.batch_progress_summary, completed, total, failed)
+                                }
+                            )
+                            if (waiting > 0) {
+                                append(" · ")
+                                append(stringResource(R.string.batch_waiting_summary, waiting))
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
@@ -550,10 +566,13 @@ private fun BatchDownloadCard(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     if (!child.errorMessage.isNullOrBlank()) {
+                                        val isWaitingChild = st == DownloadStatus.WAITING_FOR_NETWORK ||
+                                            st == DownloadStatus.WAITING_FOR_SYSTEM ||
+                                            st == DownloadStatus.RECOVERING
                                         Text(
                                             text = child.errorMessage!!,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error,
+                                            color = if (isWaitingChild) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -573,7 +592,12 @@ private fun BatchDownloadCard(
                                         TextButton(onClick = { onRetrySingle(child.taskId) }) {
                                             Text(stringResource(R.string.action_retry))
                                         }
-                                    } else if (st == DownloadStatus.DOWNLOADING || st == DownloadStatus.QUEUED) {
+                                    } else if (st == DownloadStatus.DOWNLOADING ||
+                                        st == DownloadStatus.QUEUED ||
+                                        st == DownloadStatus.RECOVERING ||
+                                        st == DownloadStatus.WAITING_FOR_NETWORK ||
+                                        st == DownloadStatus.WAITING_FOR_SYSTEM
+                                    ) {
                                         TextButton(onClick = { onCancelSingle(child.taskId) }) {
                                             Text(stringResource(R.string.action_cancel))
                                         }
@@ -611,7 +635,10 @@ private fun DownloadTaskCard(
         task.mediaType == DownloadOrchestrator.MEDIA_TYPE_SYNTH_VIDEO
     val isLegacyMisclassified = DownloadOrchestrator.isLegacyMisclassifiedPhotoNoteVideo(task)
     val hasPreservedStaging = remember(task.stagingDirPath, status) {
-        status == DownloadStatus.FAILED && task.stagingDirPath?.let { File(it).exists() } == true
+        (status == DownloadStatus.FAILED ||
+            status == DownloadStatus.WAITING_FOR_NETWORK ||
+            status == DownloadStatus.WAITING_FOR_SYSTEM) &&
+            task.stagingDirPath?.let { File(it).exists() } == true
     }
 
     val progress = task.totalBytes?.takeIf { it > 0L }?.let {
@@ -694,6 +721,9 @@ private fun DownloadTaskCard(
                 if (status == DownloadStatus.RESOLVING ||
                     status == DownloadStatus.PROBING ||
                     status == DownloadStatus.DOWNLOADING ||
+                    status == DownloadStatus.RECOVERING ||
+                    status == DownloadStatus.WAITING_FOR_NETWORK ||
+                    status == DownloadStatus.WAITING_FOR_SYSTEM ||
                     status == DownloadStatus.MUXING ||
                     status == DownloadStatus.PACKAGING ||
                     status == DownloadStatus.COMPOSING ||
@@ -704,6 +734,7 @@ private fun DownloadTaskCard(
                     val indeterminate = progress == null ||
                         status == DownloadStatus.RESOLVING ||
                         status == DownloadStatus.PROBING ||
+                        status == DownloadStatus.RECOVERING ||
                         status == DownloadStatus.PACKAGING ||
                         status == DownloadStatus.SAVING
                     if (!indeterminate) {
@@ -733,10 +764,13 @@ private fun DownloadTaskCard(
                 }
 
                 if (!task.errorMessage.isNullOrBlank()) {
+                    val isWaitingOrRecovering = status == DownloadStatus.WAITING_FOR_NETWORK ||
+                        status == DownloadStatus.WAITING_FOR_SYSTEM ||
+                        status == DownloadStatus.RECOVERING
                     Text(
                         text = task.errorMessage!!,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = if (isWaitingOrRecovering) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -767,8 +801,8 @@ private fun DownloadTaskCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     when (status) {
-                        DownloadStatus.RESOLVING, DownloadStatus.PROBING, DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.COMPOSING, DownloadStatus.MUXING, DownloadStatus.PACKAGING, DownloadStatus.VERIFYING, DownloadStatus.SAVING -> {
-                            if (!isSlideshowSynth && (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.QUEUED)) {
+                        DownloadStatus.RESOLVING, DownloadStatus.PROBING, DownloadStatus.DOWNLOADING, DownloadStatus.RECOVERING, DownloadStatus.QUEUED, DownloadStatus.COMPOSING, DownloadStatus.MUXING, DownloadStatus.PACKAGING, DownloadStatus.VERIFYING, DownloadStatus.SAVING -> {
+                            if (!isSlideshowSynth && (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.QUEUED || status == DownloadStatus.RECOVERING)) {
                                 OutlinedButton(onClick = onPause) {
                                     Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
@@ -778,6 +812,28 @@ private fun DownloadTaskCard(
                             TextButton(onClick = onCancel) {
                                 Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.action_cancel))
+                            }
+                        }
+                        DownloadStatus.WAITING_FOR_NETWORK, DownloadStatus.WAITING_FOR_SYSTEM -> {
+                            if (!task.diagnosticReport.isNullOrBlank()) {
+                                TextButton(onClick = onInspectDiagnostics) {
+                                    Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(stringResource(R.string.action_copy_diagnostics))
+                                }
+                            }
+                            OutlinedButton(onClick = onResume) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.action_resume_now))
+                            }
+                            TextButton(onClick = onPause) {
+                                Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.action_pause))
+                            }
+                            TextButton(onClick = onCancel) {
                                 Text(stringResource(R.string.action_cancel))
                             }
                         }

@@ -46,6 +46,7 @@ import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
 import com.hmy0901.yuadl.core.model.UpdateChannel
 import com.hmy0901.yuadl.core.updater.ReleaseUpdateInfo
+import com.hmy0901.yuadl.service.BackgroundSystemSnapshot
 import com.hmy0901.yuadl.settings.AppLanguage
 import com.hmy0901.yuadl.settings.AppSettings
 import com.hmy0901.yuadl.settings.StorageLocationMode
@@ -62,6 +63,9 @@ fun SettingsScreen(
     accountStatus: AccountStatusState,
     updateState: UpdateUiState,
     stagingCacheBytes: Long,
+    backgroundHealth: BackgroundSystemSnapshot? = null,
+    onOpenBatterySettings: () -> Unit = {},
+    onOpenAppDetailsSettings: () -> Unit = {},
     onSelectionStrategyChange: (SelectionStrategy) -> Unit,
     onQualityChange: (QualityPreference) -> Unit,
     onCodecChange: (CodecPreference) -> Unit,
@@ -283,6 +287,71 @@ fun SettingsScreen(
                     enabled = stagingCacheBytes > 0L
                 ) {
                     Text(stringResource(R.string.action_clear_staging_cache))
+                }
+            }
+        }
+
+        // 2b. Optional Background / Screen-Off Download Stability Guidance
+        item {
+            SettingsCard(title = stringResource(R.string.settings_section_bg_stability)) {
+                Text(
+                    text = stringResource(R.string.settings_bg_stability_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (backgroundHealth != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (backgroundHealth.ignoringBatteryOptimizations) {
+                                stringResource(R.string.settings_bg_battery_opt_unrestricted)
+                            } else {
+                                stringResource(R.string.settings_bg_battery_opt_managed)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (backgroundHealth.ignoringBatteryOptimizations) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (backgroundHealth.isBackgroundRestricted) {
+                                stringResource(R.string.settings_bg_restricted_yes)
+                            } else {
+                                stringResource(R.string.settings_bg_restricted_no)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (backgroundHealth.isBackgroundRestricted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = if (backgroundHealth.notificationsEnabled) {
+                                stringResource(R.string.settings_bg_notif_enabled)
+                            } else {
+                                stringResource(R.string.settings_bg_notif_disabled)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (backgroundHealth.notificationsEnabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    if (backgroundHealth.isSamsungDevice) {
+                        Text(
+                            text = stringResource(R.string.settings_bg_samsung_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.settings_bg_battery_disclosure),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(onClick = onOpenBatterySettings) {
+                        Text(stringResource(R.string.action_open_battery_settings))
+                    }
+                    TextButton(onClick = onOpenAppDetailsSettings) {
+                        Text(stringResource(R.string.action_open_app_info))
+                    }
                 }
             }
         }

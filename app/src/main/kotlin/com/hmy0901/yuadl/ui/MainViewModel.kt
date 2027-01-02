@@ -24,6 +24,7 @@ import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.QualityPreference
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy
 import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.UpdateChannel
@@ -38,6 +39,7 @@ import com.hmy0901.yuadl.core.media.PhotoDimension
 import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.media.DeviceEncoderCapabilities
 import com.hmy0901.yuadl.media.RealEncoderProbeResult
+import com.hmy0901.yuadl.service.BackgroundSystemSnapshot
 import com.hmy0901.yuadl.service.EnqueueOutcome
 import com.hmy0901.yuadl.service.RetryOutcome
 import com.hmy0901.yuadl.settings.AppLanguage
@@ -141,9 +143,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _stagingCacheBytes = MutableStateFlow(0L)
     val stagingCacheBytes: StateFlow<Long> = _stagingCacheBytes.asStateFlow()
 
+    private val _backgroundHealth = MutableStateFlow<BackgroundSystemSnapshot?>(null)
+    val backgroundHealth: StateFlow<BackgroundSystemSnapshot?> = _backgroundHealth.asStateFlow()
+
     init {
         refreshAccountStatus()
         refreshStagingCacheSize()
+        refreshBackgroundHealth()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { container.downloadOrchestrator.queryDeviceEncoderCapabilities() }
                 .onSuccess { _encoderCapabilities.value = it }
@@ -603,6 +609,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshBackgroundHealth() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { container.downloadOrchestrator.collectBackgroundHealthSnapshot() }
+                .onSuccess { _backgroundHealth.value = it }
+        }
+    }
+
+    fun onAppForegrounded() {
+        container.downloadOrchestrator.onAppForegrounded()
+        refreshBackgroundHealth()
+        refreshStagingCacheSize()
+    }
+
     fun clearStagingCache() {
         viewModelScope.launch {
             val freed = container.downloadOrchestrator.cleanupStagingCache()
@@ -664,6 +683,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMotionDownloadMode(mode: MotionDownloadMode) = viewModelScope.launch { container.settingsRepository.setMotionDownloadMode(mode) }
     fun setMotionPhotoOutputMode(mode: MotionPhotoOutputMode) = viewModelScope.launch { container.settingsRepository.setMotionPhotoOutputMode(mode) }
     fun setPreferredSlideshowFitMode(mode: SlideshowCanvasFitMode) = viewModelScope.launch { container.settingsRepository.setPreferredSlideshowFitMode(mode) }
+    fun setPreferredAutoAspectStrategy(strategy: SlideshowAutoAspectStrategy) = viewModelScope.launch { container.settingsRepository.setPreferredAutoAspectStrategy(strategy) }
     fun setWifiOnly(enabled: Boolean) = viewModelScope.launch { container.settingsRepository.setWifiOnlyDownloads(enabled) }
     fun setLanguage(lang: AppLanguage) = viewModelScope.launch { container.settingsRepository.setAppLanguage(lang) }
     fun syncLanguageFromSystem(lang: AppLanguage) {

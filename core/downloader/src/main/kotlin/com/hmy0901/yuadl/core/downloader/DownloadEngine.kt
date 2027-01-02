@@ -110,7 +110,13 @@ sealed class DownloadResult {
         val reason: String,
         val recoverableTempFile: File? = null,
         val cause: Throwable? = null,
-        val telemetry: TransferTelemetrySummary = TransferTelemetrySummary()
+        val telemetry: TransferTelemetrySummary = TransferTelemetrySummary(),
+        val httpStatus: Int? = null,
+        val errorCategory: String = "NETWORK_ERROR",
+        val isRecoverable: Boolean = false,
+        val isUrlExpired: Boolean = false,
+        val retryAfterSec: Long? = null,
+        val observedValidator: String? = null
     ) : DownloadResult()
 }
 
@@ -132,7 +138,13 @@ sealed class ImageDownloadResult {
         val reason: String,
         val recoverableTempFile: File? = null,
         val cause: Throwable? = null,
-        val telemetry: TransferTelemetrySummary = TransferTelemetrySummary()
+        val telemetry: TransferTelemetrySummary = TransferTelemetrySummary(),
+        val httpStatus: Int? = null,
+        val errorCategory: String = "NETWORK_ERROR",
+        val isRecoverable: Boolean = false,
+        val isUrlExpired: Boolean = false,
+        val retryAfterSec: Long? = null,
+        val observedValidator: String? = null
     ) : ImageDownloadResult()
 }
 
@@ -165,6 +177,13 @@ internal data class SegmentedDownloadState(
     val totalBytes: Long,
     val validator: String,
     val segments: List<SegmentProgressState>
+)
+
+@Serializable
+internal data class SingleStreamResumeMeta(
+    val totalBytes: Long? = null,
+    val validator: String,
+    val url: String = ""
 )
 
 /**
@@ -352,6 +371,7 @@ class DownloadEngine(
                 is SingleStreamResult.Paused -> ImageDownloadResult.Paused(partFile, streamResult.downloadedBytes, streamResult.totalBytes)
                 is SingleStreamResult.Cancelled -> {
                     partFile.delete()
+                    singleMetaFileFor(partFile).delete()
                     ImageDownloadResult.Cancelled()
                 }
                 is SingleStreamResult.InsufficientStorage -> ImageDownloadResult.InsufficientStorage(
@@ -371,7 +391,13 @@ class DownloadEngine(
                         segments = 1,
                         metrics = metrics,
                         errorCategory = streamResult.errorCategory
-                    )
+                    ),
+                    httpStatus = streamResult.httpStatus,
+                    errorCategory = streamResult.errorCategory,
+                    isRecoverable = classifyRecoverability(streamResult.httpStatus, streamResult.cause, streamResult.errorCategory),
+                    isUrlExpired = isExpiredMediaUrlHttpStatus(streamResult.httpStatus),
+                    retryAfterSec = streamResult.retryAfterSec,
+                    observedValidator = loadSingleResumeMeta(singleMetaFileFor(partFile))?.validator
                 )
                 is SingleStreamResult.Success -> {
                     onProgress(DownloadProgress(streamResult.fileSizeBytes, streamResult.fileSizeBytes, 0L, 0L, DownloadPhase.VERIFYING))
@@ -404,6 +430,7 @@ class DownloadEngine(
                         partFile.copyTo(destinationFile, overwrite = true)
                         partFile.delete()
                     }
+                    singleMetaFileFor(partFile).delete()
                     val finalBytes = destinationFile.length()
                     ImageDownloadResult.Completed(
                         outputFile = destinationFile,
@@ -462,6 +489,7 @@ class DownloadEngine(
                 is SingleStreamResult.Paused -> DownloadResult.Paused(partFile, streamResult.downloadedBytes, streamResult.totalBytes)
                 is SingleStreamResult.Cancelled -> {
                     partFile.delete()
+                    singleMetaFileFor(partFile).delete()
                     DownloadResult.Cancelled()
                 }
                 is SingleStreamResult.InsufficientStorage -> DownloadResult.InsufficientStorage(
@@ -481,7 +509,13 @@ class DownloadEngine(
                         segments = 1,
                         metrics = metrics,
                         errorCategory = streamResult.errorCategory
-                    )
+                    ),
+                    httpStatus = streamResult.httpStatus,
+                    errorCategory = streamResult.errorCategory,
+                    isRecoverable = classifyRecoverability(streamResult.httpStatus, streamResult.cause, streamResult.errorCategory),
+                    isUrlExpired = isExpiredMediaUrlHttpStatus(streamResult.httpStatus),
+                    retryAfterSec = streamResult.retryAfterSec,
+                    observedValidator = loadSingleResumeMeta(singleMetaFileFor(partFile))?.validator
                 )
                 is SingleStreamResult.Success -> {
                     onProgress(DownloadProgress(streamResult.fileSizeBytes, streamResult.fileSizeBytes, 0L, 0L, DownloadPhase.VERIFYING))
@@ -514,6 +548,7 @@ class DownloadEngine(
                         partFile.copyTo(destinationFile, overwrite = true)
                         partFile.delete()
                     }
+                    singleMetaFileFor(partFile).delete()
                     val finalBytes = destinationFile.length()
                     DownloadResult.Completed(
                         outputFile = destinationFile,
@@ -555,6 +590,7 @@ class DownloadEngine(
         is SingleStreamResult.Cancelled -> {
             partFile.delete()
             segmentMetaFileFor(partFile).delete()
+            singleMetaFileFor(partFile).delete()
             DownloadResult.Cancelled()
         }
         is SingleStreamResult.InsufficientStorage -> DownloadResult.InsufficientStorage(
@@ -574,7 +610,14 @@ class DownloadEngine(
                 segments = 1,
                 metrics = metrics,
                 errorCategory = streamResult.errorCategory
-            )
+            ),
+            httpStatus = streamResult.httpStatus,
+            errorCategory = streamResult.errorCategory,
+            isRecoverable = classifyRecoverability(streamResult.httpStatus, streamResult.cause, streamResult.errorCategory),
+            isUrlExpired = isExpiredMediaUrlHttpStatus(streamResult.httpStatus),
+            retryAfterSec = streamResult.retryAfterSec,
+            observedValidator = loadSingleResumeMeta(singleMetaFileFor(partFile))?.validator
+                ?: loadSegmentState(segmentMetaFileFor(partFile))?.validator
         )
         is SingleStreamResult.Success -> {
             onProgress(
@@ -619,6 +662,7 @@ class DownloadEngine(
                 partFile.delete()
             }
             segmentMetaFileFor(partFile).delete()
+            singleMetaFileFor(partFile).delete()
 
             val finalBytes = destinationFile.length()
             val finalMeta = verified.copy(fileSizeBytes = finalBytes)
@@ -1365,10 +1409,16 @@ class DownloadEngine(
         metrics: TransferMetricsCollector,
         onProgress: (DownloadProgress) -> Unit
     ): SingleStreamResult {
+        val singleMetaFile = singleMetaFileFor(partFile)
         val existingBytes = if (partFile.exists()) partFile.length() else 0L
+        val savedMeta = if (existingBytes > 0L) loadSingleResumeMeta(singleMetaFile) else null
         val reqBuilder = buildBaseRequest(url, headers, metrics)
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
+            // Version-safe single-stream resume: protect against stitching mismatched versions after sleep/URL refresh!
+            savedMeta?.validator?.takeIf { it.isNotBlank() }?.let { validator ->
+                reqBuilder.header("If-Range", validator)
+            }
         }
 
         val attemptStartNs = System.nanoTime()
@@ -1387,6 +1437,7 @@ class DownloadEngine(
                         )
                     }
                     partFile.delete()
+                    singleMetaFile.delete()
                     return SingleStreamResult.Failed(
                         reason = "HTTP 416 Range mismatch; resetting partial file",
                         httpStatus = 416,
@@ -1414,7 +1465,26 @@ class DownloadEngine(
 
                 hostHealthTracker.recordSuccess(url, headerLatencyMs)
 
-                val isResuming = resp.code == 206 && existingBytes > 0L
+                val respStrongEtag = resp.header("ETag")?.trim()?.takeIf { it.isNotBlank() && !it.startsWith("W/", ignoreCase = true) }
+                val respLastModified = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotBlank() }
+                val respValidator = respStrongEtag ?: respLastModified
+
+                // Validate Content-Range start offset & validator consistency before appending a single byte!
+                val contentRangeBounds = parseContentRangeBounds(resp.header("Content-Range"))
+                val rangeStartMatches = contentRangeBounds == null || contentRangeBounds.first == existingBytes
+                val validatorMatches = savedMeta == null || respValidator == null || respValidator == savedMeta.validator
+                val isResuming = resp.code == 206 && existingBytes > 0L && rangeStartMatches && validatorMatches
+                if (resp.code == 206 && existingBytes > 0L && (!rangeStartMatches || !validatorMatches)) {
+                    // Server returned mismatched range/version — refuse to stitch, reset cleanly!
+                    partFile.delete()
+                    singleMetaFile.delete()
+                    return SingleStreamResult.Failed(
+                        reason = "Resume version/range mismatch; resetting partial file",
+                        httpStatus = 206,
+                        errorCategory = "RANGE_VERSION_MISMATCH"
+                    )
+                }
+
                 val body = resp.body ?: return SingleStreamResult.Failed("Empty response body", errorCategory = "EMPTY_BODY")
                 val bodyLength = body.contentLength().takeIf { it >= 0L }
 
@@ -1425,6 +1495,19 @@ class DownloadEngine(
                             ?: expectedSize
                     }
                     else -> bodyLength ?: expectedSize
+                }
+
+                if (respValidator != null) {
+                    saveSingleResumeMeta(
+                        singleMetaFile,
+                        SingleStreamResumeMeta(
+                            totalBytes = totalBytes,
+                            validator = respValidator,
+                            url = resp.request.url.toString()
+                        )
+                    )
+                } else if (!isResuming) {
+                    singleMetaFile.delete()
                 }
 
                 val remaining = if (totalBytes != null) {
@@ -1590,6 +1673,25 @@ class DownloadEngine(
 
     private fun segmentMetaFileFor(partFile: File): File = File(partFile.parentFile, "${partFile.name}.segmeta.json")
 
+    private fun singleMetaFileFor(partFile: File): File = File(partFile.parentFile, "${partFile.name}.partmeta.json")
+
+    private fun loadSingleResumeMeta(file: File): SingleStreamResumeMeta? {
+        if (!file.exists()) return null
+        return runCatching { segJson.decodeFromString<SingleStreamResumeMeta>(file.readText()) }.getOrNull()
+    }
+
+    private fun saveSingleResumeMeta(file: File, meta: SingleStreamResumeMeta) {
+        runCatching {
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(segJson.encodeToString(meta))
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
     private fun loadSegmentState(file: File): SegmentedDownloadState? {
         if (!file.exists()) return null
         return runCatching { segJson.decodeFromString<SegmentedDownloadState>(file.readText()) }.getOrNull()
@@ -1693,6 +1795,40 @@ class DownloadEngine(
                 val deltaSec = target.toEpochSecond() - (System.currentTimeMillis() / 1000L)
                 deltaSec.coerceIn(1L, 60L)
             }.getOrNull()
+        }
+
+        fun isExpiredMediaUrlHttpStatus(httpStatus: Int?): Boolean =
+            httpStatus == 403 || httpStatus == 410
+
+        /**
+         * Classifies whether a download failure is transient/recoverable (safe to transition to
+         * WAITING_FOR_NETWORK / WAITING_FOR_SYSTEM and resume later) vs permanent failure.
+         */
+        fun classifyRecoverability(
+            httpStatus: Int?,
+            cause: Throwable?,
+            errorCategory: String
+        ): Boolean {
+            if (errorCategory == "INTEGRITY_FAILED" || errorCategory == "INSUFFICIENT_STORAGE") return false
+            if (httpStatus != null) {
+                return httpStatus == 408 || httpStatus == 429 || httpStatus in 500..599
+            }
+            if (cause is IOException) return true
+            return errorCategory in setOf(
+                "TRUNCATED_STREAM",
+                "RANGE_VERSION_MISMATCH",
+                "NETWORK_ERROR",
+                "IO_ERROR",
+                "SocketTimeoutException",
+                "ConnectException",
+                "UnknownHostException",
+                "SSLException",
+                "SSLHandshakeException",
+                "SocketException",
+                "EOFException",
+                "StreamResetException",
+                "ProtocolException"
+            )
         }
 
         /**

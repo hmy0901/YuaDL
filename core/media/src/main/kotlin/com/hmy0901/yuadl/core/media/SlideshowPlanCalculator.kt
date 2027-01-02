@@ -1,6 +1,7 @@
 package com.hmy0901.yuadl.core.media
 
 import com.hmy0901.yuadl.core.model.MusicLengthPolicy
+import com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy
 import com.hmy0901.yuadl.core.model.SlideshowBitrateMode
 import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation
@@ -13,10 +14,22 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
+enum class SlideSourceKind {
+    STATIC_IMAGE,
+    LIVE_PHOTO_VIDEO,
+    ANIMATED_GIF
+}
+
 data class PhotoDimension(
     val width: Int,
     val height: Int,
-    val exifOrientation: Int = EXIF_ORIENTATION_NORMAL
+    val exifOrientation: Int = EXIF_ORIENTATION_NORMAL,
+    val sourceKind: SlideSourceKind = SlideSourceKind.STATIC_IMAGE,
+    val rawCodedWidth: Int? = null,
+    val rawCodedHeight: Int? = null,
+    val rotationDegrees: Int = 0,
+    val sarNum: Int = 1,
+    val sarDen: Int = 1
 ) {
     companion object {
         const val EXIF_ORIENTATION_NORMAL = 1
@@ -25,7 +38,12 @@ data class PhotoDimension(
         const val EXIF_ORIENTATION_TRANSVERSE = 7
         const val EXIF_ORIENTATION_ROTATE_270 = 8
 
-        fun fromRawWithExif(rawWidth: Int, rawHeight: Int, exifOrientation: Int): PhotoDimension {
+        fun fromRawWithExif(
+            rawWidth: Int,
+            rawHeight: Int,
+            exifOrientation: Int,
+            sourceKind: SlideSourceKind = SlideSourceKind.STATIC_IMAGE
+        ): PhotoDimension {
             val w = rawWidth.coerceAtLeast(1)
             val h = rawHeight.coerceAtLeast(1)
             return if (exifOrientation == EXIF_ORIENTATION_ROTATE_90 ||
@@ -33,13 +51,141 @@ data class PhotoDimension(
                 exifOrientation == EXIF_ORIENTATION_TRANSPOSE ||
                 exifOrientation == EXIF_ORIENTATION_TRANSVERSE
             ) {
-                PhotoDimension(width = h, height = w, exifOrientation = exifOrientation)
+                PhotoDimension(
+                    width = h,
+                    height = w,
+                    exifOrientation = exifOrientation,
+                    sourceKind = sourceKind,
+                    rawCodedWidth = w,
+                    rawCodedHeight = h
+                )
             } else {
-                PhotoDimension(width = w, height = h, exifOrientation = exifOrientation)
+                PhotoDimension(
+                    width = w,
+                    height = h,
+                    exifOrientation = exifOrientation,
+                    sourceKind = sourceKind,
+                    rawCodedWidth = w,
+                    rawCodedHeight = h
+                )
             }
+        }
+
+        /**
+         * Computes true display dimensions of a decoded video track (e.g. Live Photo MP4)
+         * factoring in active track crop rectangle, pixel aspect ratio (SAR/PAR), and rotation metadata.
+         * Never confuses coded macroblock-padded size or still cover size with actual video display geometry.
+         */
+        fun fromVideoTrack(
+            codedWidth: Int,
+            codedHeight: Int,
+            cropLeft: Int? = null,
+            cropTop: Int? = null,
+            cropRight: Int? = null,
+            cropBottom: Int? = null,
+            rotationDegrees: Int = 0,
+            sarNum: Int = 1,
+            sarDen: Int = 1
+        ): PhotoDimension {
+            val cw = codedWidth.coerceAtLeast(1)
+            val ch = codedHeight.coerceAtLeast(1)
+            val croppedW = if (cropLeft != null && cropRight != null && cropRight >= cropLeft) {
+                (cropRight - cropLeft + 1).coerceIn(1, cw)
+            } else {
+                cw
+            }
+            val croppedH = if (cropTop != null && cropBottom != null && cropBottom >= cropTop) {
+                (cropBottom - cropTop + 1).coerceIn(1, ch)
+            } else {
+                ch
+            }
+            val validSarNum = sarNum.takeIf { it > 0 } ?: 1
+            val validSarDen = sarDen.takeIf { it > 0 } ?: 1
+            val darW = if (validSarNum != validSarDen) {
+                ((croppedW.toDouble() * validSarNum.toDouble()) / validSarDen.toDouble()).roundToInt().coerceAtLeast(1)
+            } else {
+                croppedW
+            }
+            val normRot = ((rotationDegrees % 360) + 360) % 360
+            val swap = (normRot == 90 || normRot == 270)
+            return PhotoDimension(
+                width = if (swap) croppedH else darW,
+                height = if (swap) darW else croppedH,
+                exifOrientation = EXIF_ORIENTATION_NORMAL,
+                sourceKind = SlideSourceKind.LIVE_PHOTO_VIDEO,
+                rawCodedWidth = cw,
+                rawCodedHeight = ch,
+                rotationDegrees = normRot,
+                sarNum = validSarNum,
+                sarDen = validSarDen
+            )
         }
     }
 }
+
+data class AspectRatioCluster(
+    val label: String,
+    val aspectA: Long,
+    val aspectB: Long,
+    val slotCount: Int,
+    val firstSlotIndex: Int,
+    val avgFillAreaRatio: Double,
+    val orientationPreset: SlideshowCanvasOrientation? = null,
+    val isStandardRatio: Boolean = true
+) {
+    val ratioValue: Double get() = aspectA.toDouble() / aspectB.coerceAtLeast(1L).toDouble()
+}
+
+data class AutoAspectCandidate(
+    val label: String,
+    val aspectA: Long,
+    val aspectB: Long,
+    val canvasWidth: Long,
+    val canvasHeight: Long,
+    val matchingSlotCount: Int,
+    val fullBleedSlotCount: Int,
+    val totalSlotCount: Int,
+    val avgVisibleAreaRatio: Double,
+    val orientationPreset: SlideshowCanvasOrientation? = null,
+    val isLegacyMinEnclosing: Boolean = false,
+    val hardwareSupported: Boolean = true
+)
+
+data class AutoAspectAnalysis(
+    val strategyUsed: SlideshowAutoAspectStrategy,
+    val selectedLabel: String,
+    val selectedA: Long,
+    val selectedB: Long,
+    val selectedOrientationPreset: SlideshowCanvasOrientation?,
+    val clusters: List<AspectRatioCluster>,
+    val recommendedCandidates: List<AutoAspectCandidate>,
+    val fullBleedSlotCount: Int,
+    val letterboxedSlotCount: Int,
+    val avgVisibleAreaRatio: Double,
+    val isTie: Boolean,
+    val hasNoClearMajority: Boolean,
+    val reasonSummary: String
+)
+
+/**
+ * Single unified GPU/CPU rendering geometry shared across static bitmap tiles, animated GIF frames,
+ * and Live Photo SurfaceTexture External OES video frames so every asset with identical display
+ * dimensions renders onto the exact same pixel & NDC region with zero double-fit or drift.
+ */
+data class UnifiedRenderGeometry(
+    val srcRect: SourceRect,
+    val destRect: DestRect,
+    val ndcLeft: Float,
+    val ndcRight: Float,
+    val ndcTop: Float,
+    val ndcBottom: Float,
+    val u0: Float,
+    val u1: Float,
+    val glBottomV: Float,
+    val glTopV: Float,
+    val bitmapTopV: Float,
+    val bitmapBottomV: Float
+)
 
 data class SourceRect(
     val left: Int,
@@ -151,7 +297,8 @@ data class CanvasBlockInfo(
     val candidates: List<FallbackCanvasCandidate>,
     val autoAspectCanvasIfSupported: Pair<Int, Int>? = null,
     val suggestedLowerFps: Int? = null,
-    val suggestedOtherCodec: SlideshowVideoCodecPreference? = null
+    val suggestedOtherCodec: SlideshowVideoCodecPreference? = null,
+    val qualityPreservingRatioAlternatives: List<AutoAspectCandidate> = emptyList()
 )
 
 data class ComputedCanvasSize(
@@ -225,7 +372,8 @@ data class SlideshowPlan(
     val adjustments: List<PlanAdjustment> = emptyList(),
     val isBlockedByHardware: Boolean = false,
     val blockInfo: CanvasBlockInfo? = null,
-    val usedApprovedDownscaleFallback: Boolean = false
+    val usedApprovedDownscaleFallback: Boolean = false,
+    val autoAspectAnalysis: AutoAspectAnalysis? = null
 ) {
     val minRenderedWidth: Int get() = segments.minOfOrNull { it.destRect.width } ?: 0
     val maxRenderedWidth: Int get() = segments.maxOfOrNull { it.destRect.width } ?: 0
@@ -353,7 +501,7 @@ object SlideshowPlanCalculator {
         require(photoDimensions.isNotEmpty()) { "At least one photo is required for slideshow composition" }
 
         val validDims = photoDimensions.map {
-            PhotoDimension(it.width.coerceAtLeast(1), it.height.coerceAtLeast(1), it.exifOrientation)
+            it.copy(width = it.width.coerceAtLeast(1), height = it.height.coerceAtLeast(1))
         }
         val maxSourceW = validDims.maxOf { it.width }
         val maxSourceH = validDims.maxOf { it.height }
@@ -440,6 +588,26 @@ object SlideshowPlanCalculator {
         var isBlockedByHardware = false
         var blockInfo: CanvasBlockInfo? = null
         var usedApprovedDownscaleFallback = false
+        var autoAspectAnalysis: AutoAspectAnalysis? = null
+
+        val effectiveAutoStrategy = if (effectiveFitMode == SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) {
+            SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING
+        } else {
+            options.autoAspectStrategy
+        }
+
+        if (options.canvasOrientation == SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) {
+            autoAspectAnalysis = analyzeAutoAspect(
+                photoDimensions = validDims,
+                strategy = effectiveAutoStrategy,
+                alignW = wAlign.toLong(),
+                alignH = hAlign.toLong(),
+                minW = minW.toLong(),
+                minH = minH.toLong(),
+                fps = effectiveFps,
+                checker = checker
+            )
+        }
 
         if (isPreserveQualityMode(effectiveFitMode)) {
             val computed = computeOriginalPreserveCanvasSize(
@@ -448,7 +616,9 @@ object SlideshowPlanCalculator {
                 alignW = wAlign.toLong(),
                 alignH = hAlign.toLong(),
                 minW = minW.toLong(),
-                minH = minH.toLong()
+                minH = minH.toLong(),
+                autoAspectStrategy = effectiveAutoStrategy,
+                precomputedAnalysis = autoAspectAnalysis
             )
             requestedCanvasWLong = computed.width
             requestedCanvasHLong = computed.height
@@ -473,6 +643,9 @@ object SlideshowPlanCalculator {
                 finalCanvasW = computed.width.toInt()
                 finalCanvasH = computed.height.toInt()
             } else {
+                val resolvedRatioPair = if (computed.aspectA != null && computed.aspectB != null) {
+                    computed.aspectA to computed.aspectB
+                } else null
                 val candidates = generateFallbackCandidates(
                     photoDimensions = validDims,
                     orientation = options.canvasOrientation,
@@ -485,7 +658,20 @@ object SlideshowPlanCalculator {
                     audioBitrateBps = audioBr,
                     encoderConstraint = encoderConstraint,
                     checker = checker,
-                    targetFitMode = effectiveFitMode
+                    targetFitMode = effectiveFitMode,
+                    resolvedRatioPair = resolvedRatioPair
+                )
+
+                val qualityPreservingAlts = buildQualityPreservingHardwareAlternatives(
+                    photoDimensions = validDims,
+                    requestedWidthLong = computed.width,
+                    requestedHeightLong = computed.height,
+                    alignW = wAlign.toLong(),
+                    alignH = hAlign.toLong(),
+                    minW = minW.toLong(),
+                    minH = minH.toLong(),
+                    fps = effectiveFps,
+                    checker = checker
                 )
 
                 val autoAspectCanvas = if (options.canvasOrientation != SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) {
@@ -495,7 +681,8 @@ object SlideshowPlanCalculator {
                         alignW = wAlign.toLong(),
                         alignH = hAlign.toLong(),
                         minW = minW.toLong(),
-                        minH = minH.toLong()
+                        minH = minH.toLong(),
+                        autoAspectStrategy = effectiveAutoStrategy
                     )
                     if (!autoComputed.overflowed &&
                         autoComputed.width <= Int.MAX_VALUE.toLong() &&
@@ -503,8 +690,23 @@ object SlideshowPlanCalculator {
                         checker.check(autoComputed.width.toInt(), autoComputed.height.toInt(), effectiveFps).supported
                     ) {
                         autoComputed.width.toInt() to autoComputed.height.toInt()
-                    } else null
-                } else null
+                    } else {
+                        // Also check legacy min-enclosing as a zero-downscale alternative
+                        val legacyComputed = computeAutoPreserveCanvasLong(maxSourceW.toLong(), maxSourceH.toLong(), wAlign.toLong(), hAlign.toLong(), minW.toLong(), minH.toLong())
+                        if (!legacyComputed.overflowed &&
+                            legacyComputed.width <= Int.MAX_VALUE.toLong() &&
+                            legacyComputed.height <= Int.MAX_VALUE.toLong() &&
+                            checker.check(legacyComputed.width.toInt(), legacyComputed.height.toInt(), effectiveFps).supported
+                        ) {
+                            legacyComputed.width.toInt() to legacyComputed.height.toInt()
+                        } else null
+                    }
+                } else {
+                    // When Smart Auto ratio overflows hardware, expose legacy min-enclosing if hardware supports it!
+                    qualityPreservingAlts.firstOrNull { it.isLegacyMinEnclosing }?.let {
+                        it.canvasWidth.toInt() to it.canvasHeight.toInt()
+                    }
+                }
 
                 val suggestedLowerFps = if (!computed.overflowed &&
                     computed.width <= MAX_REASONABLE_CANVAS_DIM &&
@@ -527,7 +729,8 @@ object SlideshowPlanCalculator {
                         alignW = alternateCodecConstraint.widthAlignment.coerceAtLeast(2).toLong(),
                         alignH = alternateCodecConstraint.heightAlignment.coerceAtLeast(2).toLong(),
                         minW = alternateCodecConstraint.minWidth.coerceAtLeast(2).toLong(),
-                        minH = alternateCodecConstraint.minHeight.coerceAtLeast(2).toLong()
+                        minH = alternateCodecConstraint.minHeight.coerceAtLeast(2).toLong(),
+                        autoAspectStrategy = effectiveAutoStrategy
                     )
                     if (!altComputed.overflowed &&
                         altComputed.width <= Int.MAX_VALUE.toLong() &&
@@ -550,7 +753,8 @@ object SlideshowPlanCalculator {
                     candidates = candidates,
                     autoAspectCanvasIfSupported = autoAspectCanvas,
                     suggestedLowerFps = suggestedLowerFps,
-                    suggestedOtherCodec = suggestedOtherCodec
+                    suggestedOtherCodec = suggestedOtherCodec,
+                    qualityPreservingRatioAlternatives = qualityPreservingAlts
                 )
 
                 val approvedW = options.approvedFallbackCanvasWidth
@@ -591,7 +795,8 @@ object SlideshowPlanCalculator {
                 photoDimensions = validDims,
                 preset = options.resolutionPreset,
                 orientation = options.canvasOrientation,
-                adjustmentsOut = adjustments
+                adjustmentsOut = adjustments,
+                autoAspectAnalysis = autoAspectAnalysis
             )
             requestedCanvasWLong = rawW.toLong()
             requestedCanvasHLong = rawH.toLong()
@@ -712,16 +917,364 @@ object SlideshowPlanCalculator {
             adjustments = adjustments,
             isBlockedByHardware = isBlockedByHardware,
             blockInfo = blockInfo,
-            usedApprovedDownscaleFallback = usedApprovedDownscaleFallback
+            usedApprovedDownscaleFallback = usedApprovedDownscaleFallback,
+            autoAspectAnalysis = autoAspectAnalysis
         )
     }
 
+    private data class CanonicalRatioBucket(
+        val label: String,
+        val a: Long,
+        val b: Long,
+        val preset: SlideshowCanvasOrientation?
+    )
+
+    private val canonicalRatioBuckets = listOf(
+        CanonicalRatioBucket("9:16", 9L, 16L, SlideshowCanvasOrientation.PORTRAIT_9_16),
+        CanonicalRatioBucket("2:3", 2L, 3L, null),
+        CanonicalRatioBucket("3:4", 3L, 4L, SlideshowCanvasOrientation.PORTRAIT_3_4),
+        CanonicalRatioBucket("4:5", 4L, 5L, null),
+        CanonicalRatioBucket("1:1", 1L, 1L, SlideshowCanvasOrientation.SQUARE_1_1),
+        CanonicalRatioBucket("5:4", 5L, 4L, null),
+        CanonicalRatioBucket("4:3", 4L, 3L, null),
+        CanonicalRatioBucket("3:2", 3L, 2L, SlideshowCanvasOrientation.LANDSCAPE_3_2),
+        CanonicalRatioBucket("16:9", 16L, 9L, SlideshowCanvasOrientation.LANDSCAPE_16_9)
+    )
+
+    private const val RATIO_CLUSTER_TOLERANCE = 0.035
+
+    private fun computeVisibleFillAreaRatio(srcW: Int, srcH: Int, targetRatio: Double): Double {
+        if (srcW <= 0 || srcH <= 0 || targetRatio <= 0.0) return 0.0
+        val r = srcW.toDouble() / srcH.toDouble()
+        return min(r / targetRatio, targetRatio / r).coerceIn(0.0, 1.0)
+    }
+
+    private fun bestBoundedRational(ratio: Double, maxTerm: Int = 24): Pair<Long, Long> {
+        var bestA = 1L
+        var bestB = 1L
+        var bestErr = Double.MAX_VALUE
+        for (b in 1..maxTerm) {
+            val a = (ratio * b.toDouble()).roundToInt().coerceIn(1, maxTerm)
+            val approx = a.toDouble() / b.toDouble()
+            val err = abs(approx - ratio) / ratio.coerceAtLeast(1e-9)
+            if (err < bestErr) {
+                bestErr = err
+                bestA = a.toLong()
+                bestB = b.toLong()
+            }
+        }
+        val g = gcdLong(bestA, bestB)
+        return (bestA / g) to (bestB / g)
+    }
+
     /**
-     * Exact Long-safe canvas computation for PRESERVE_ORIGINAL_PIXELS mode:
-     * - Fixed aspect a:b (reduced): k >= max(ceil(Wmax/a), ceil(Hmax/b)),
+     * Deterministic, explainable dominant aspect-ratio clustering (1 album slot = 1 vote).
+     * Never double-counts CDN mirrors, animation frame counts, or still+MP4 pairs.
+     *
+     * Ranking order:
+     * 1. Highest slot count
+     * 2. Highest average visible area ratio across all album slots (least total black bars without cropping)
+     * 3. Earliest appearance index in the album
+     */
+    fun analyzeAutoAspect(
+        photoDimensions: List<PhotoDimension>,
+        strategy: SlideshowAutoAspectStrategy = SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO,
+        alignW: Long = 2L,
+        alignH: Long = 2L,
+        minW: Long = 2L,
+        minH: Long = 2L,
+        fps: Int = 30,
+        checker: SizeAndRateSupportChecker? = null
+    ): AutoAspectAnalysis {
+        val valid = photoDimensions.filter { it.width > 0 && it.height > 0 }
+        if (valid.isEmpty()) {
+            return AutoAspectAnalysis(
+                strategyUsed = strategy,
+                selectedLabel = "9:16",
+                selectedA = 9L,
+                selectedB = 16L,
+                selectedOrientationPreset = SlideshowCanvasOrientation.PORTRAIT_9_16,
+                clusters = emptyList(),
+                recommendedCandidates = emptyList(),
+                fullBleedSlotCount = 0,
+                letterboxedSlotCount = 0,
+                avgVisibleAreaRatio = 1.0,
+                isTie = false,
+                hasNoClearMajority = false,
+                reasonSummary = "EMPTY_INPUT_DEFAULT_9:16"
+            )
+        }
+
+        val wMax = valid.maxOf { it.width }.toLong()
+        val hMax = valid.maxOf { it.height }.toLong()
+
+        data class MutableCluster(
+            val label: String,
+            val a: Long,
+            val b: Long,
+            val preset: SlideshowCanvasOrientation?,
+            val isStandard: Boolean,
+            var count: Int,
+            val firstIndex: Int
+        )
+
+        val buckets = mutableListOf<MutableCluster>()
+        for ((idx, dim) in valid.withIndex()) {
+            val r = dim.width.toDouble() / dim.height.toDouble()
+            val bestCanonical = canonicalRatioBuckets
+                .map { b -> b to (abs(r - (b.a.toDouble() / b.b.toDouble())) / (b.a.toDouble() / b.b.toDouble())) }
+                .filter { it.second <= RATIO_CLUSTER_TOLERANCE }
+                .minByOrNull { it.second }
+                ?.first
+
+            if (bestCanonical != null) {
+                val existing = buckets.firstOrNull { it.isStandard && it.label == bestCanonical.label }
+                if (existing != null) {
+                    existing.count++
+                } else {
+                    buckets += MutableCluster(
+                        label = bestCanonical.label,
+                        a = bestCanonical.a,
+                        b = bestCanonical.b,
+                        preset = bestCanonical.preset,
+                        isStandard = true,
+                        count = 1,
+                        firstIndex = idx
+                    )
+                }
+            } else {
+                val existingCustom = buckets.firstOrNull { c ->
+                    !c.isStandard && (abs(r - (c.a.toDouble() / c.b.toDouble())) / (c.a.toDouble() / c.b.toDouble())) <= RATIO_CLUSTER_TOLERANCE
+                }
+                if (existingCustom != null) {
+                    existingCustom.count++
+                } else {
+                    val g = gcdLong(dim.width.toLong(), dim.height.toLong())
+                    val rawA = dim.width.toLong() / g
+                    val rawB = dim.height.toLong() / g
+                    val (ca, cb) = if (rawA <= 24L && rawB <= 24L) rawA to rawB else bestBoundedRational(r, 24)
+                    buckets += MutableCluster(
+                        label = "$ca:$cb",
+                        a = ca,
+                        b = cb,
+                        preset = null,
+                        isStandard = false,
+                        count = 1,
+                        firstIndex = idx
+                    )
+                }
+            }
+        }
+
+        val sortedClusters = buckets.map { c ->
+            val targetR = c.a.toDouble() / c.b.toDouble()
+            val avgFill = valid.map { computeVisibleFillAreaRatio(it.width, it.height, targetR) }.average()
+            AspectRatioCluster(
+                label = c.label,
+                aspectA = c.a,
+                aspectB = c.b,
+                slotCount = c.count,
+                firstSlotIndex = c.firstIndex,
+                avgFillAreaRatio = avgFill,
+                orientationPreset = c.preset,
+                isStandardRatio = c.isStandard
+            )
+        }.sortedWith(
+            compareByDescending<AspectRatioCluster> { it.slotCount }
+                .thenByDescending { (it.avgFillAreaRatio * 1_000_000.0).roundToLong() }
+                .thenBy { it.firstSlotIndex }
+        )
+
+        val winner = sortedClusters.first()
+        val isTie = sortedClusters.size >= 2 && sortedClusters[0].slotCount == sortedClusters[1].slotCount
+        val hasNoClearMajority = sortedClusters.size >= 2 && (isTie || (winner.slotCount * 2 < valid.size))
+
+        val legacyCanvas = computeAutoPreserveCanvasLong(wMax, hMax, alignW, alignH, minW, minH)
+        val legacyRatio = legacyCanvas.width.toDouble() / legacyCanvas.height.coerceAtLeast(1L).toDouble()
+        val legacyG = gcdLong(legacyCanvas.width, legacyCanvas.height)
+        val legacyA = legacyCanvas.width / legacyG
+        val legacyB = legacyCanvas.height / legacyG
+
+        fun isHwSupported(cw: Long, ch: Long, overflowed: Boolean): Boolean {
+            if (overflowed || cw > MAX_REASONABLE_CANVAS_DIM || ch > MAX_REASONABLE_CANVAS_DIM || cw > Int.MAX_VALUE || ch > Int.MAX_VALUE) {
+                return false
+            }
+            return checker?.check(cw.toInt(), ch.toInt(), fps)?.supported ?: true
+        }
+
+        val recommended = mutableListOf<AutoAspectCandidate>()
+        for (cluster in sortedClusters.take(3)) {
+            val canvas = computeRatioCanvasLong(wMax, hMax, cluster.aspectA, cluster.aspectB, alignW, alignH, minW, minH)
+            val targetR = cluster.aspectA.toDouble() / cluster.aspectB.toDouble()
+            val fullBleed = valid.count { computeVisibleFillAreaRatio(it.width, it.height, targetR) >= 0.965 }
+            recommended += AutoAspectCandidate(
+                label = cluster.label,
+                aspectA = cluster.aspectA,
+                aspectB = cluster.aspectB,
+                canvasWidth = canvas.width,
+                canvasHeight = canvas.height,
+                matchingSlotCount = cluster.slotCount,
+                fullBleedSlotCount = fullBleed,
+                totalSlotCount = valid.size,
+                avgVisibleAreaRatio = cluster.avgFillAreaRatio,
+                orientationPreset = cluster.orientationPreset,
+                isLegacyMinEnclosing = false,
+                hardwareSupported = isHwSupported(canvas.width, canvas.height, canvas.overflowed)
+            )
+        }
+
+        val legacyAlreadyRepresented = recommended.any {
+            it.canvasWidth == legacyCanvas.width && it.canvasHeight == legacyCanvas.height
+        }
+        if (!legacyAlreadyRepresented) {
+            val legacyFullBleed = valid.count { computeVisibleFillAreaRatio(it.width, it.height, legacyRatio) >= 0.965 }
+            val legacyAvgFill = valid.map { computeVisibleFillAreaRatio(it.width, it.height, legacyRatio) }.average()
+            recommended += AutoAspectCandidate(
+                label = "${legacyCanvas.width}x${legacyCanvas.height}",
+                aspectA = legacyA,
+                aspectB = legacyB,
+                canvasWidth = legacyCanvas.width,
+                canvasHeight = legacyCanvas.height,
+                matchingSlotCount = legacyFullBleed,
+                fullBleedSlotCount = legacyFullBleed,
+                totalSlotCount = valid.size,
+                avgVisibleAreaRatio = legacyAvgFill,
+                orientationPreset = null,
+                isLegacyMinEnclosing = true,
+                hardwareSupported = isHwSupported(legacyCanvas.width, legacyCanvas.height, legacyCanvas.overflowed)
+            )
+        }
+
+        val useLegacy = strategy == SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING
+        val selectedA = if (useLegacy) legacyA else winner.aspectA
+        val selectedB = if (useLegacy) legacyB else winner.aspectB
+        val selectedRatio = selectedA.toDouble() / selectedB.coerceAtLeast(1L).toDouble()
+        val selectedLabel = if (useLegacy) "${legacyCanvas.width}x${legacyCanvas.height}" else winner.label
+        val fullBleedCount = valid.count { computeVisibleFillAreaRatio(it.width, it.height, selectedRatio) >= 0.965 }
+        val avgVisible = valid.map { computeVisibleFillAreaRatio(it.width, it.height, selectedRatio) }.average()
+
+        val reason = when {
+            useLegacy -> "LEGACY_MIN_ENCLOSING(Wmax=$wMax,Hmax=$hMax,fullBleed=$fullBleedCount/${valid.size})"
+            isTie -> "SMART_AUTO_TIE_BREAK(${winner.label},${winner.slotCount}/${valid.size},avgFill=${String.format(java.util.Locale.US, "%.1f%%", avgVisible * 100.0)})"
+            hasNoClearMajority -> "SMART_AUTO_PLURALITY(${winner.label},${winner.slotCount}/${valid.size},avgFill=${String.format(java.util.Locale.US, "%.1f%%", avgVisible * 100.0)})"
+            else -> "SMART_AUTO_MAJORITY(${winner.label},${winner.slotCount}/${valid.size},fullBleed=$fullBleedCount/${valid.size})"
+        }
+
+        return AutoAspectAnalysis(
+            strategyUsed = strategy,
+            selectedLabel = selectedLabel,
+            selectedA = selectedA,
+            selectedB = selectedB,
+            selectedOrientationPreset = if (useLegacy) null else winner.orientationPreset,
+            clusters = sortedClusters,
+            recommendedCandidates = recommended,
+            fullBleedSlotCount = fullBleedCount,
+            letterboxedSlotCount = (valid.size - fullBleedCount).coerceAtLeast(0),
+            avgVisibleAreaRatio = avgVisible,
+            isTie = isTie,
+            hasNoClearMajority = hasNoClearMajority,
+            reasonSummary = reason
+        )
+    }
+
+    private fun buildQualityPreservingHardwareAlternatives(
+        photoDimensions: List<PhotoDimension>,
+        requestedWidthLong: Long,
+        requestedHeightLong: Long,
+        alignW: Long,
+        alignH: Long,
+        minW: Long,
+        minH: Long,
+        fps: Int,
+        checker: SizeAndRateSupportChecker
+    ): List<AutoAspectCandidate> {
+        val valid = photoDimensions.filter { it.width > 0 && it.height > 0 }
+        if (valid.isEmpty()) return emptyList()
+        val wMax = valid.maxOf { it.width }.toLong()
+        val hMax = valid.maxOf { it.height }.toLong()
+        val seenDims = linkedSetOf(requestedWidthLong to requestedHeightLong)
+        val out = mutableListOf<AutoAspectCandidate>()
+
+        fun consider(
+            label: String,
+            a: Long,
+            b: Long,
+            cw: Long,
+            ch: Long,
+            overflowed: Boolean,
+            preset: SlideshowCanvasOrientation?,
+            isLegacy: Boolean
+        ) {
+            if (overflowed || cw < wMax || ch < hMax) return
+            if (cw > MAX_REASONABLE_CANVAS_DIM || ch > MAX_REASONABLE_CANVAS_DIM || cw > Int.MAX_VALUE || ch > Int.MAX_VALUE) return
+            if (!seenDims.add(cw to ch)) return
+            if (!checker.check(cw.toInt(), ch.toInt(), fps).supported) return
+            val targetR = cw.toDouble() / ch.toDouble()
+            val fullBleed = valid.count { computeVisibleFillAreaRatio(it.width, it.height, targetR) >= 0.965 }
+            val avgFill = valid.map { computeVisibleFillAreaRatio(it.width, it.height, targetR) }.average()
+            out += AutoAspectCandidate(
+                label = label,
+                aspectA = a,
+                aspectB = b,
+                canvasWidth = cw,
+                canvasHeight = ch,
+                matchingSlotCount = fullBleed,
+                fullBleedSlotCount = fullBleed,
+                totalSlotCount = valid.size,
+                avgVisibleAreaRatio = avgFill,
+                orientationPreset = preset,
+                isLegacyMinEnclosing = isLegacy,
+                hardwareSupported = true
+            )
+        }
+
+        // 1. Legacy minimum enclosing Wmax x Hmax (smallest possible 100% quality canvas!)
+        val legacy = computeAutoPreserveCanvasLong(wMax, hMax, alignW, alignH, minW, minH)
+        val lg = gcdLong(legacy.width, legacy.height)
+        consider(
+            label = "${legacy.width}x${legacy.height}",
+            a = legacy.width / lg,
+            b = legacy.height / lg,
+            cw = legacy.width,
+            ch = legacy.height,
+            overflowed = legacy.overflowed,
+            preset = null,
+            isLegacy = true
+        )
+
+        // 2. Standard aspect presets that fit within hardware without downscaling ANY photo
+        for (bucket in canonicalRatioBuckets) {
+            if (bucket.preset == null) continue
+            val c = computeRatioCanvasLong(wMax, hMax, bucket.a, bucket.b, alignW, alignH, minW, minH)
+            consider(
+                label = bucket.label,
+                a = bucket.a,
+                b = bucket.b,
+                cw = c.width,
+                ch = c.height,
+                overflowed = c.overflowed,
+                preset = bucket.preset,
+                isLegacy = false
+            )
+        }
+
+        return out.sortedWith(
+            compareByDescending<AutoAspectCandidate> { it.fullBleedSlotCount }
+                .thenByDescending { (it.avgVisibleAreaRatio * 1000.0).roundToInt() }
+                .thenBy { it.canvasWidth * it.canvasHeight }
+        ).take(4)
+    }
+
+    /**
+     * Exact Long-safe canvas computation for preserve-quality modes:
+     * - Fixed manual aspect a:b (reduced): k >= max(ceil(Wmax/a), ceil(Hmax/b)),
      *   stepped upward to satisfy BOTH alignW and alignH simultaneously.
-     * - AUTO_MATCH_PHOTOS: minimum aligned enclosing canvas ceil_align(Wmax) x ceil_align(Hmax)
-     *   so EVERY photo fits at exact 1:1 pixels with zero downscaling and minimum black area.
+     * - AUTO_MATCH_PHOTOS + SMART_DOMINANT_RATIO (default for Unified Display):
+     *   clusters effective per-slot ratios (1 slot = 1 vote) and computes the exact Long-safe
+     *   enclosing canvas for the dominant ratio so majority assets fill naturally edge-to-edge
+     *   without downscaling or cropping any photo.
+     * - AUTO_MATCH_PHOTOS + LEGACY_MIN_ENCLOSING (strict 1:1 default & selectable backup):
+     *   minimum aligned enclosing canvas ceil_align(Wmax) x ceil_align(Hmax).
      */
     fun computeOriginalPreserveCanvasSize(
         photoDimensions: List<PhotoDimension>,
@@ -729,7 +1282,9 @@ object SlideshowPlanCalculator {
         alignW: Long = 2L,
         alignH: Long = 2L,
         minW: Long = 2L,
-        minH: Long = 2L
+        minH: Long = 2L,
+        autoAspectStrategy: SlideshowAutoAspectStrategy = SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING,
+        precomputedAnalysis: AutoAspectAnalysis? = null
     ): ComputedCanvasSize {
         val valid = photoDimensions.filter { it.width > 0 && it.height > 0 }
         val wMax = (valid.maxOfOrNull { it.width } ?: 1080).toLong()
@@ -737,18 +1292,53 @@ object SlideshowPlanCalculator {
         val aw = alignW.coerceAtLeast(2L)
         val ah = alignH.coerceAtLeast(2L)
 
-        val ratio = aspectRatioPairFor(orientation)
-            ?: return computeAutoPreserveCanvasLong(wMax, hMax, aw, ah, minW, minH)
+        val manualRatio = aspectRatioPairFor(orientation)
+        if (manualRatio != null) {
+            return computeRatioCanvasLong(
+                wMax = wMax,
+                hMax = hMax,
+                rawA = manualRatio.first,
+                rawB = manualRatio.second,
+                alignW = aw,
+                alignH = ah,
+                minW = minW,
+                minH = minH
+            )
+        }
 
-        return computeRatioCanvasLong(
-            wMax = wMax,
-            hMax = hMax,
-            rawA = ratio.first,
-            rawB = ratio.second,
+        if (autoAspectStrategy == SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING || valid.isEmpty()) {
+            return computeAutoPreserveCanvasLong(wMax, hMax, aw, ah, minW, minH)
+        }
+
+        val analysis = precomputedAnalysis ?: analyzeAutoAspect(
+            photoDimensions = valid,
+            strategy = SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO,
             alignW = aw,
             alignH = ah,
             minW = minW,
             minH = minH
+        )
+        val topCluster = analysis.clusters.firstOrNull()
+        // If ALL photos share nearly identical dimensions (±2px) and are non-standard (e.g. odd 1919x1079),
+        // min-enclosing ceil_align(Wmax)xceil_align(Hmax) already gives exact full-bleed with zero inflation.
+        val allIdenticalDims = valid.all { abs(it.width.toLong() - wMax) <= 2L && abs(it.height.toLong() - hMax) <= 2L }
+        if (topCluster == null || (allIdenticalDims && !topCluster.isStandardRatio)) {
+            val base = computeAutoPreserveCanvasLong(wMax, hMax, aw, ah, minW, minH)
+            return base.copy(decisionNote = "SMART_AUTO_EXACT_UNIFORM(${base.width}x${base.height},${analysis.reasonSummary})")
+        }
+
+        val ratioCanvas = computeRatioCanvasLong(
+            wMax = wMax,
+            hMax = hMax,
+            rawA = analysis.selectedA,
+            rawB = analysis.selectedB,
+            alignW = aw,
+            alignH = ah,
+            minW = minW,
+            minH = minH
+        )
+        return ratioCanvas.copy(
+            decisionNote = "SMART_AUTO_${analysis.selectedLabel}(${ratioCanvas.width}x${ratioCanvas.height},${analysis.reasonSummary})"
         )
     }
 
@@ -845,7 +1435,8 @@ object SlideshowPlanCalculator {
         audioBitrateBps: Int,
         encoderConstraint: EncoderConstraint?,
         checker: SizeAndRateSupportChecker,
-        targetFitMode: SlideshowCanvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+        targetFitMode: SlideshowCanvasFitMode = SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS,
+        resolvedRatioPair: Pair<Long, Long>? = null
     ): List<FallbackCanvasCandidate> {
         val wAlign = (encoderConstraint?.widthAlignment ?: 2).coerceAtLeast(2)
         val hAlign = (encoderConstraint?.heightAlignment ?: 2).coerceAtLeast(2)
@@ -857,7 +1448,7 @@ object SlideshowPlanCalculator {
         val capH = minOf(encoderConstraint?.maxHeight ?: 8192, glMaxH).coerceAtLeast(minH)
 
         val candidateDims = linkedSetOf<Pair<Int, Int>>()
-        val ratioPair = aspectRatioPairFor(orientation)
+        val ratioPair = aspectRatioPairFor(orientation) ?: resolvedRatioPair
 
         if (ratioPair != null) {
             val g = gcdLong(ratioPair.first, ratioPair.second)
@@ -1068,10 +1659,16 @@ object SlideshowPlanCalculator {
         photoDimensions: List<PhotoDimension>,
         preset: SlideshowResolutionPreset,
         orientation: SlideshowCanvasOrientation,
-        adjustmentsOut: MutableList<PlanAdjustment>? = null
+        adjustmentsOut: MutableList<PlanAdjustment>? = null,
+        autoAspectAnalysis: AutoAspectAnalysis? = null
     ): Triple<Int, Int, String> {
         val valid = photoDimensions.filter { it.width > 0 && it.height > 0 }
-        val medianRatio = if (valid.isEmpty()) {
+        val autoRatio = if (autoAspectAnalysis != null &&
+            autoAspectAnalysis.strategyUsed == SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO &&
+            autoAspectAnalysis.selectedB > 0L
+        ) {
+            (autoAspectAnalysis.selectedA.toDouble() / autoAspectAnalysis.selectedB.toDouble()).coerceIn(9.0 / 16.0, 16.0 / 9.0)
+        } else if (valid.isEmpty()) {
             9.0 / 16.0
         } else {
             val ratios = valid.map { it.width.toDouble() / it.height.toDouble() }.sorted()
@@ -1079,7 +1676,7 @@ object SlideshowPlanCalculator {
         }
 
         val aspectRatio = when (orientation) {
-            SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS -> medianRatio
+            SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS -> autoRatio
             SlideshowCanvasOrientation.PORTRAIT_9_16 -> 9.0 / 16.0
             SlideshowCanvasOrientation.PORTRAIT_3_4 -> 3.0 / 4.0
             SlideshowCanvasOrientation.LANDSCAPE_16_9 -> 16.0 / 9.0
@@ -1126,7 +1723,11 @@ object SlideshowPlanCalculator {
             )
         }
         val note = if (orientation == SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) {
-            "FIXED_PRESET_MEDIAN_RATIO(${String.format("%.4f", medianRatio)})"
+            if (autoAspectAnalysis != null) {
+                "FIXED_PRESET_SMART_AUTO(${autoAspectAnalysis.selectedLabel},${String.format(java.util.Locale.US, "%.4f", autoRatio)})"
+            } else {
+                "FIXED_PRESET_MEDIAN_RATIO(${String.format(java.util.Locale.US, "%.4f", autoRatio)})"
+            }
         } else {
             "FIXED_PRESET_${preset.name}_${orientation.name}"
         }
@@ -1232,6 +1833,57 @@ object SlideshowPlanCalculator {
         val left = (srcW - cropW) / 2
         val top = (srcH - cropH) / 2
         return SourceRect(left, top, left + cropW, top + cropH) to DestRect(0, 0, canvasW, canvasH)
+    }
+
+    /**
+     * Single unified render geometry shared by static bitmaps, tiled textures, animated GIFs,
+     * and Live Photo SurfaceTexture External OES frames — guaranteeing identical NDC placement
+     * and source crop UV coordinates across every rendering backend.
+     */
+    fun computeUnifiedRenderGeometry(
+        srcWidth: Int,
+        srcHeight: Int,
+        srcRect: SourceRect,
+        destRect: DestRect,
+        canvasW: Int,
+        canvasH: Int
+    ): UnifiedRenderGeometry {
+        require(canvasW > 0 && canvasH > 0) { "Canvas dimensions must be positive" }
+        val sw = srcWidth.coerceAtLeast(1)
+        val sh = srcHeight.coerceAtLeast(1)
+        val clampedSrc = SourceRect(
+            left = srcRect.left.coerceIn(0, (sw - 1).coerceAtLeast(0)),
+            top = srcRect.top.coerceIn(0, (sh - 1).coerceAtLeast(0)),
+            right = srcRect.right.coerceIn(1, sw),
+            bottom = srcRect.bottom.coerceIn(1, sh)
+        )
+        val ndcL = ((2.0 * destRect.left.toDouble() / canvasW.toDouble()) - 1.0).toFloat()
+        val ndcR = ((2.0 * destRect.right.toDouble() / canvasW.toDouble()) - 1.0).toFloat()
+        val ndcT = (1.0 - (2.0 * destRect.top.toDouble() / canvasH.toDouble())).toFloat()
+        val ndcB = (1.0 - (2.0 * destRect.bottom.toDouble() / canvasH.toDouble())).toFloat()
+
+        val u0 = (clampedSrc.left.toDouble() / sw.toDouble()).toFloat().coerceIn(0f, 1f)
+        val u1 = (clampedSrc.right.toDouble() / sw.toDouble()).toFloat().coerceIn(0f, 1f)
+        val bitmapTopV = (clampedSrc.top.toDouble() / sh.toDouble()).toFloat().coerceIn(0f, 1f)
+        val bitmapBottomV = (clampedSrc.bottom.toDouble() / sh.toDouble()).toFloat().coerceIn(0f, 1f)
+        // SurfaceTexture texMatrix expects GL bottom-left origin (0,0 = bottom-left of upright display frame)
+        val glBottomV = (1.0 - (clampedSrc.bottom.toDouble() / sh.toDouble())).toFloat().coerceIn(0f, 1f)
+        val glTopV = (1.0 - (clampedSrc.top.toDouble() / sh.toDouble())).toFloat().coerceIn(0f, 1f)
+
+        return UnifiedRenderGeometry(
+            srcRect = clampedSrc,
+            destRect = destRect,
+            ndcLeft = ndcL,
+            ndcRight = ndcR,
+            ndcTop = ndcT,
+            ndcBottom = ndcB,
+            u0 = u0,
+            u1 = u1,
+            glBottomV = glBottomV,
+            glTopV = glTopV,
+            bitmapTopV = bitmapTopV,
+            bitmapBottomV = bitmapBottomV
+        )
     }
 
     /**

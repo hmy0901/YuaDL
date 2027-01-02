@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -181,6 +182,8 @@ internal fun DownloadDetailSheetContent(
     onOpenOriginalUrl: (String) -> Unit,
     onReparseAndDownload: (String) -> Unit,
     onRetryTask: (String) -> Unit,
+    onResumeTask: (String) -> Unit = {},
+    onPauseTask: (String) -> Unit = {},
     onCancelTask: (String) -> Unit,
     onDeleteTask: (DownloadTaskEntity) -> Unit,
     onCopyTextFeedback: () -> Unit,
@@ -198,7 +201,9 @@ internal fun DownloadDetailSheetContent(
     val isLegacyMisclassified = DownloadOrchestrator.isLegacyMisclassifiedPhotoNoteVideo(task)
     val isActive = status in setOf(
         DownloadStatus.QUEUED, DownloadStatus.RESOLVING, DownloadStatus.PROBING,
-        DownloadStatus.DOWNLOADING, DownloadStatus.PAUSED,
+        DownloadStatus.DOWNLOADING, DownloadStatus.RECOVERING,
+        DownloadStatus.WAITING_FOR_NETWORK, DownloadStatus.WAITING_FOR_SYSTEM,
+        DownloadStatus.PAUSED,
         DownloadStatus.MUXING, DownloadStatus.PACKAGING, DownloadStatus.COMPOSING,
         DownloadStatus.VERIFYING, DownloadStatus.SAVING
     )
@@ -327,6 +332,15 @@ internal fun DownloadDetailSheetContent(
                     stringResource(R.string.detail_file_location),
                     task.outputUriOrPath?.takeIf { it.isNotBlank() } ?: task.targetFileName
                 )
+                if (!task.waitReason.isNullOrBlank()) {
+                    DetailRow(stringResource(R.string.detail_wait_reason), task.waitReason!!)
+                }
+                if (task.autoRetryCount > 0) {
+                    DetailRow(
+                        stringResource(R.string.detail_auto_retry_count),
+                        "${task.autoRetryCount}/${DownloadOrchestrator.MAX_AUTO_RECOVERY_ATTEMPTS}"
+                    )
+                }
                 if (!task.fallbackNotice.isNullOrBlank()) {
                     DetailRow(stringResource(R.string.detail_suggested_action), task.fallbackNotice!!)
                 }
@@ -334,12 +348,18 @@ internal fun DownloadDetailSheetContent(
         }
 
         // Error & Privacy-Sanitized Diagnostic Report Section
-        if (status == DownloadStatus.FAILED || !task.errorMessage.isNullOrBlank() || !task.diagnosticReport.isNullOrBlank()) {
+        if (status == DownloadStatus.FAILED ||
+            status == DownloadStatus.WAITING_FOR_NETWORK ||
+            status == DownloadStatus.WAITING_FOR_SYSTEM ||
+            !task.errorMessage.isNullOrBlank() ||
+            !task.diagnosticReport.isNullOrBlank()
+        ) {
             DiagnosticsSectionCard(
                 errorStage = task.errorStage ?: if (isLegacyMisclassified) "LEGACY_MISCLASSIFIED_VIDEO" else null,
                 errorMessage = task.errorMessage,
                 diagnosticReport = task.diagnosticReport,
-                hasPreservedStaging = hasPreservedStaging && status == DownloadStatus.FAILED,
+                hasPreservedStaging = hasPreservedStaging && (status == DownloadStatus.FAILED || status == DownloadStatus.WAITING_FOR_NETWORK || status == DownloadStatus.WAITING_FOR_SYSTEM),
+                isSoftWarning = status == DownloadStatus.WAITING_FOR_NETWORK || status == DownloadStatus.WAITING_FOR_SYSTEM || status == DownloadStatus.RECOVERING,
                 suggestedFileName = "yuadl_diag_${task.itemId.take(24)}_${task.taskId.take(8)}.txt",
                 onCopyDiagnostics = onCopyDiagnostics,
                 onExportDiagnostics = onExportDiagnostics
@@ -428,6 +448,24 @@ internal fun DownloadDetailSheetContent(
                     Icon(Icons.Default.Download, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text(stringResource(R.string.action_reparse_download))
+                }
+            }
+
+            if (status == DownloadStatus.PAUSED || status == DownloadStatus.WAITING_FOR_NETWORK || status == DownloadStatus.WAITING_FOR_SYSTEM) {
+                OutlinedButton(onClick = { onResumeTask(task.taskId) }) {
+                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (status == DownloadStatus.PAUSED) stringResource(R.string.action_resume)
+                        else stringResource(R.string.action_resume_now)
+                    )
+                }
+            }
+            if (status == DownloadStatus.WAITING_FOR_NETWORK || status == DownloadStatus.WAITING_FOR_SYSTEM) {
+                TextButton(onClick = { onPauseTask(task.taskId) }) {
+                    Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_pause))
                 }
             }
 
@@ -678,6 +716,7 @@ private fun DiagnosticsSectionCard(
     errorMessage: String?,
     diagnosticReport: String?,
     hasPreservedStaging: Boolean,
+    isSoftWarning: Boolean = false,
     suggestedFileName: String,
     onCopyDiagnostics: (String) -> Unit,
     onExportDiagnostics: (String, String) -> Unit
@@ -690,10 +729,10 @@ private fun DiagnosticsSectionCard(
     }
 
     Surface(
-        color = if (errorStage != null || !errorMessage.isNullOrBlank()) {
-            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        color = when {
+            isSoftWarning -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+            errorStage != null || !errorMessage.isNullOrBlank() -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
         },
         shape = RoundedCornerShape(10.dp),
         modifier = Modifier.fillMaxWidth()
@@ -727,7 +766,7 @@ private fun DiagnosticsSectionCard(
                     Text(
                         text = "${stringResource(R.string.detail_error_details)}：$errorMessage",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = if (isSoftWarning) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.error
                     )
                 }
             }
@@ -868,6 +907,9 @@ internal fun localizedDownloadStatus(status: DownloadStatus): String = when (sta
     DownloadStatus.RESOLVING -> stringResource(R.string.status_resolving)
     DownloadStatus.PROBING -> stringResource(R.string.status_probing)
     DownloadStatus.DOWNLOADING -> stringResource(R.string.status_downloading)
+    DownloadStatus.RECOVERING -> stringResource(R.string.status_recovering)
+    DownloadStatus.WAITING_FOR_NETWORK -> stringResource(R.string.status_waiting_network)
+    DownloadStatus.WAITING_FOR_SYSTEM -> stringResource(R.string.status_waiting_system)
     DownloadStatus.PAUSED -> stringResource(R.string.status_paused)
     DownloadStatus.MUXING -> stringResource(R.string.status_muxing)
     DownloadStatus.PACKAGING -> stringResource(R.string.status_packaging)

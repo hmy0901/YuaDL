@@ -83,6 +83,7 @@ import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
 import com.hmy0901.yuadl.core.model.SafeDirectUrlPolicy
 import com.hmy0901.yuadl.core.model.SelectionStrategy
+import com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy
 import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowComposeOptions
 import com.hmy0901.yuadl.core.model.ValueSource
@@ -104,6 +105,7 @@ fun HomeScreen(
     defaultMotionDownloadMode: MotionDownloadMode,
     defaultMotionOutputMode: MotionPhotoOutputMode,
     defaultSlideshowFitMode: SlideshowCanvasFitMode,
+    defaultSlideshowAutoAspectStrategy: SlideshowAutoAspectStrategy,
     encoderCapabilities: DeviceEncoderCapabilities?,
     isExpandedScreen: Boolean,
     onInputChange: (String) -> Unit,
@@ -124,6 +126,7 @@ fun HomeScreen(
     onDownloadAudio: (MediaItem, AudioAsset) -> Unit,
     onComposeSlideshow: (MediaItem, List<PhotoAsset>, AudioAsset?, SlideshowComposeOptions) -> Unit,
     onSlideshowFitModeSelected: (SlideshowCanvasFitMode) -> Unit,
+    onSlideshowAutoAspectStrategySelected: (SlideshowAutoAspectStrategy) -> Unit,
     onBuildSlideshowPreviewPlan: (List<PhotoDimension>, SlideshowComposeOptions, Long?, Triple<Int, Int, String>?) -> SlideshowPlan,
     onProbeSlideshowEncoder: suspend (EncoderConstraint, Int, Int, Int, Int) -> RealEncoderProbeResult,
     onConfirmDuplicateDownload: () -> Unit,
@@ -329,8 +332,10 @@ fun HomeScreen(
                 photos = compPhotos,
                 selectedPhotoVariantIds = state.selectedPhotoVariantIds,
                 initialFitMode = defaultSlideshowFitMode,
+                initialAutoAspectStrategy = defaultSlideshowAutoAspectStrategy,
                 encoderCapabilities = encoderCapabilities,
                 onFitModeSelected = onSlideshowFitModeSelected,
+                onAutoAspectStrategySelected = onSlideshowAutoAspectStrategySelected,
                 onBuildPreviewPlan = onBuildSlideshowPreviewPlan,
                 onProbeRealEncoder = onProbeSlideshowEncoder,
                 onStartCompose = { opts ->

@@ -3,6 +3,37 @@
 All notable changes to **YuaDL** are documented in this file.
 Versioning follows Semantic Versioning (`SemVer 2.0.0`) with strictly monotonic Android `versionCode` (`MAJOR*1000000 + MINOR*10000 + PATCH*100 + STAGE`).
 
+## [0.1.0-beta.9] - 2027-01-02 (`versionCode: 10009`)
+
+### Added & Fixed (P0-A — Smart Auto Canvas, Natural Full-Bleed & Unified Static/GIF/Live Photo OES Rendering)
+- **Root-Cause Fix for Unnatural Beta.8 Auto Min-Enclosing Canvas (`3240×3840`) & Side Black Bars on Portrait/Live Photos**:
+  - Identified why Beta.8 `AUTO_MATCH_PHOTOS + PRESERVE_QUALITY_UNIFIED_DISPLAY` produced `3240×3840` (`0.84375`) with left/right black bars on portrait photos & Live Photos: `SlideshowPlanCalculator` applied `Wmax × Hmax` min-enclosing even in Unified Display mode (e.g., on live 100-item Douyin Live Photo post `7725308479224946662`, `Hmax = 3840` from `2160×3840` plus `Wmax = 3240` from a single `3240×2160` landscape photo yielded `3240×3840` with **`0/100`** natural full-bleed items).
+  - Introduced **`SlideshowAutoAspectStrategy`** (`SMART_DOMINANT_RATIO` default; `LEGACY_MIN_ENCLOSING` preserved as selectable backup; strict 1:1 `PRESERVE_ORIGINAL_PIXELS` untouched): clusters slots with **1 slot = 1 vote** (3.5% tolerance, deterministic tie-break: count → avg visible area ratio → first appearance), computes Long-safe preserve-quality canvas $k \ge \max(\lceil W_{\max}/a \rceil, \lceil H_{\max}/b \rceil)$ aligned to hardware encoder rules — **never silently downscaling, cropping, or stretching**.
+  - Live verification on `7725308479224946662` (`100` items): Smart Auto selects **`3:4` (`3240×4320`)** with **`72/100` natural full-bleed** and **`93.5%` avg visible area** (vs Legacy `3240×3840`, `0/100`, `84.2%`), retaining `100.0%` original resolution.
+- **Unified Static/GIF/Live Photo OES Rendering & Complete Video Track Geometry**:
+  - Added `PhotoDimension.fromVideoTrack(...)` inspecting coded size, active track `crop-left/top/right/bottom`, SAR/PAR, and `KEY_ROTATION`, and propagated `KEY_ROTATION` + `INFO_OUTPUT_FORMAT_CHANGED` handling in `AndroidSlideshowComposer` (plus recomputing still-fallback placement so fallback never stretches into video bounds).
+  - Unified `EglSurfaceRenderer.renderExternalOesFrame(...)` onto `SlideshowPlanCalculator.computeUnifiedRenderGeometry(...)` (bit-identical NDC/UV placement across static tiles, animated GIFs, and Live Photo OES frames), adding `GL_NEAREST` for 1:1 OES and optional GPU 16-tap Catmull-Rom bicubic OES upscaling with safe fallback to `GL_LINEAR`.
+  - Upgraded `SlideshowComposerSheetContent` to use effective per-slot Live Photo motion dimensions in preview, display Auto ratio/clusters/black-bar breakdown + one-tap tie override chips, and prioritize **`qualityPreservingRatioAlternatives` FIRST** when hardware blocks a super-4K canvas before offering user-consented downscale candidates.
+
+### Added & Fixed (P0-B — Screen-Off / Lock-Screen / Doze Background Download Stability & Safe Recovery)
+- **Root-Cause Fixes Across FGS, WakeLock, UIDT, WorkManager, Resume & Wait States**:
+  - Fixed `DownloadForegroundService` premature self-stop on initial empty `(0,0)` summary before Room emitted (added 2.5s startup grace + `hasInFlightOrQueuedWorkNow()`) and eliminated duplicate collector leaks on repeated `startOrUpdate`.
+  - Upgraded `DownloadForegroundService` to official Android 14–16 (`targetSdk 36`) `dataSync|mediaProcessing` FGS types, strictly bounded 10-min `PARTIAL_WAKE_LOCK` released immediately on idle/waiting/pause/cancel/`onTimeout`/`onDestroy`, interactive Pause/Cancel notification actions, ANR-safe `onTimeout` handoff, and real awaiting `DownloadRecoveryWorker`.
+  - Added API 34+ **`DownloadTransferJobService`** (`RUN_USER_INITIATED_JOBS`, `setUserInitiated(true)`, `setNotification(...)`, single-owner handoff via `DownloadOrchestrator.runBackgroundRecoveryUntilSettled("UIDT_JOB")`).
+  - Added explicit non-error recoverable states **`RECOVERING`**, **`WAITING_FOR_NETWORK`**, and **`WAITING_FOR_SYSTEM`** strictly separated from user `PAUSED` and terminal `FAILED` (never overriding user pause/cancel; auto-resuming via `ConnectivityManager.NetworkCallback`, WorkManager exponential backoff + jitter, or foreground `onResume`; deferring screen-off hardware codec failures to `WAITING_FOR_SYSTEM` with staging preserved).
+  - Hardened single-stream `DownloadEngine` resume with `.partmeta.json` + **`If-Range` / strong `ETag`** validator checks (clean restart on server version rotation, zero corrupt byte stitching) and added one-shot legal expired-URL (`HTTP 403/410`) re-resolution of the exact same asset via `assetRefresher`.
+  - Added **`BackgroundHealthDiagnostics`** (monotonic-clock lifecycle trail + sanitized power/Doze/network/notification snapshot) and an optional **「背景與熄屏下載穩定性（選用）」** card in Settings (including Samsung One UI guidance, honest battery disclosure, and optional Android Battery / App Info launchers — never forcing exemption).
+
+### Improved (P1 — Cold Extraction Latency, Room v6 & 4-Locale Parity)
+- **RFC 8305 Interleaved Dual-Stack DNS & Single-Fetch Audio Probe**:
+  - Added `InterleavedDualStackDns` wrapping `Dns.SYSTEM` (IPv6-first RFC 8305 interleaving with 120s per-IP connect-failure cooldown & 3-min healthy-IP promotion recorded via `EventListener`; never disables IPv6 or hardcodes external DNS) and fixed `MediaInspector.probeRemoteAudio` double semaphore acquisition / duplicate HTTP range fetch.
+  - Measured live on `7725127792552019593` (3-run median): cold extraction dropped from Beta.8 `82,839 ms` to **`3,359 ms`** (`3,144–4,148 ms`), warm extraction from `3,915 ms` to **`2,425 ms`** (`2,006–2,658 ms`), while honestly noting live CDN IPv6/IPv4 edge variance.
+- **Non-Destructive Room Migration (`v5 → v6`) & Localization**:
+  - Added `MIGRATION_5_6` (`autoRetryCount`, `waitReason`, `nextRetryAtEpochMs`, `lastHttpStatus`, `expectedValidator`, `backgroundEventsJson`; exported schema `6.json`; verified in real `sqlite3` across `v1→v6`, `v2→v6`, `v3→v6`, `v4→v6`, `v5→v6`) and expanded 4-locale parity to **`472 keys × 4`** with zero Simplified Chinese leakage in `zh-TW`.
+- **Honest Verification Status (`Pending Real Device`)**: Real-device hardware `MediaCodec`/GLES OES rendering, super-4K, Samsung Gallery Motion Photo 1.0, and physical screen-off/Doze/Samsung One UI stability tests remain **Pending Real Device (Galaxy S25 Ultra / Tab S9)**.
+
+---
+
 ## [0.1.0-beta.8] - 2026-12-31 (`versionCode: 10008`)
 
 ### Added & Fixed (P0-A — Douyin Live / Motion Photos: `7725308479224946662`)

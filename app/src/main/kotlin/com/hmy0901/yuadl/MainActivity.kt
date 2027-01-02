@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -156,7 +157,9 @@ class MainActivity : AppCompatActivity() {
                     onShareRawMedia = { uriOrPath, mime, _ -> shareRawMediaSafely(uriOrPath, mime) },
                     onOpenOriginalUrl = { url -> openOriginalUrl(url) },
                     onCopyDiagnostics = { report -> copyDiagnosticsToClipboard(report) },
-                    onExportDiagnostics = { name, report -> exportDiagnosticsFile(name, report) }
+                    onExportDiagnostics = { name, report -> exportDiagnosticsFile(name, report) },
+                    onOpenBatterySettings = { openBatteryOptimizationSettings() },
+                    onOpenAppDetailsSettings = { openAppDetailsSettings() }
                 )
             }
         }
@@ -167,7 +170,7 @@ class MainActivity : AppCompatActivity() {
         val appLocales = AppCompatDelegate.getApplicationLocales()
         val activeTag = if (appLocales.isEmpty) "" else appLocales.toLanguageTags().substringBefore(',')
         viewModel.syncLanguageFromSystem(AppLanguage.fromLanguageTag(activeTag))
-        viewModel.refreshStagingCacheSize()
+        viewModel.onAppForegrounded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -306,6 +309,19 @@ class MainActivity : AppCompatActivity() {
         val safeName = suggestedName.ifBlank { "yuadl_diagnostics.txt" }
         exportDiagnosticsLauncher.launch(safeName)
     }
+
+    private fun openBatteryOptimizationSettings() {
+        val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        val opened = runCatching { startActivity(batteryIntent); true }.getOrDefault(false)
+        if (!opened) openAppDetailsSettings()
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+        runCatching { startActivity(intent) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -323,7 +339,9 @@ private fun YuaMainApp(
     onShareRawMedia: (String, String, String) -> Unit,
     onOpenOriginalUrl: (String) -> Unit,
     onCopyDiagnostics: (String) -> Unit,
-    onExportDiagnostics: (String, String) -> Unit
+    onExportDiagnostics: (String, String) -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenAppDetailsSettings: () -> Unit
 ) {
     var currentTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
@@ -335,6 +353,7 @@ private fun YuaMainApp(
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val encoderCapabilities by viewModel.encoderCapabilities.collectAsStateWithLifecycle()
     val stagingCacheBytes by viewModel.stagingCacheBytes.collectAsStateWithLifecycle()
+    val backgroundHealth by viewModel.backgroundHealth.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val enqueuedMsg = stringResource(R.string.home_enqueued_snackbar)
@@ -417,6 +436,9 @@ private fun YuaMainApp(
         it.status == DownloadStatus.RESOLVING.name ||
             it.status == DownloadStatus.PROBING.name ||
             it.status == DownloadStatus.DOWNLOADING.name ||
+            it.status == DownloadStatus.RECOVERING.name ||
+            it.status == DownloadStatus.WAITING_FOR_NETWORK.name ||
+            it.status == DownloadStatus.WAITING_FOR_SYSTEM.name ||
             it.status == DownloadStatus.QUEUED.name ||
             it.status == DownloadStatus.MUXING.name ||
             it.status == DownloadStatus.PACKAGING.name ||
@@ -450,7 +472,10 @@ private fun YuaMainApp(
                             selected = currentTab == tab,
                             onClick = {
                                 currentTab = tab
-                                if (tab == AppTab.SETTINGS) viewModel.refreshStagingCacheSize()
+                                if (tab == AppTab.SETTINGS) {
+                                    viewModel.refreshStagingCacheSize()
+                                    viewModel.refreshBackgroundHealth()
+                                }
                             },
                             label = { Text(stringResource(tab.labelRes)) },
                             icon = { TabIconWithBadge(tab, activeDownloadCount) }
@@ -472,7 +497,10 @@ private fun YuaMainApp(
                             selected = currentTab == tab,
                             onClick = {
                                 currentTab = tab
-                                if (tab == AppTab.SETTINGS) viewModel.refreshStagingCacheSize()
+                                if (tab == AppTab.SETTINGS) {
+                                    viewModel.refreshStagingCacheSize()
+                                    viewModel.refreshBackgroundHealth()
+                                }
                             },
                             label = { Text(stringResource(tab.labelRes)) },
                             icon = { TabIconWithBadge(tab, activeDownloadCount) }
@@ -488,6 +516,7 @@ private fun YuaMainApp(
                         defaultMotionDownloadMode = settings.motionDownloadMode,
                         defaultMotionOutputMode = settings.motionPhotoOutputMode,
                         defaultSlideshowFitMode = settings.effectiveSlideshowFitMode,
+                        defaultSlideshowAutoAspectStrategy = settings.effectiveAutoAspectStrategy,
                         encoderCapabilities = encoderCapabilities,
                         isExpandedScreen = isExpanded || useNavRail,
                         onInputChange = viewModel::updateInputText,
@@ -510,6 +539,7 @@ private fun YuaMainApp(
                         onDownloadAudio = viewModel::downloadAudio,
                         onComposeSlideshow = viewModel::composeLocalSlideshow,
                         onSlideshowFitModeSelected = viewModel::setPreferredSlideshowFitMode,
+                        onSlideshowAutoAspectStrategySelected = viewModel::setPreferredAutoAspectStrategy,
                         onBuildSlideshowPreviewPlan = viewModel::buildSlideshowPreviewPlan,
                         onProbeSlideshowEncoder = viewModel::probeSlideshowEncoderConfigureStart,
                         onConfirmDuplicateDownload = {
@@ -557,6 +587,9 @@ private fun YuaMainApp(
                         accountStatus = accountStatus,
                         updateState = updateState,
                         stagingCacheBytes = stagingCacheBytes,
+                        backgroundHealth = backgroundHealth,
+                        onOpenBatterySettings = onOpenBatterySettings,
+                        onOpenAppDetailsSettings = onOpenAppDetailsSettings,
                         onSelectionStrategyChange = viewModel::setSelectionStrategy,
                         onQualityChange = viewModel::setQualityPreference,
                         onCodecChange = viewModel::setCodecPreference,

@@ -87,6 +87,7 @@ import com.hmy0901.yuadl.core.media.EncoderConstraint
 import com.hmy0901.yuadl.core.media.GifFrameDecoder
 import com.hmy0901.yuadl.core.media.PhotoDimension
 import com.hmy0901.yuadl.core.media.SizeUnsupportedReason
+import com.hmy0901.yuadl.core.media.SlideSourceKind
 import com.hmy0901.yuadl.core.media.SlideshowPlan
 import com.hmy0901.yuadl.core.model.AudioAsset
 import com.hmy0901.yuadl.core.model.AuthContext
@@ -101,6 +102,7 @@ import com.hmy0901.yuadl.core.model.MotionSlideshowPolicy
 import com.hmy0901.yuadl.core.model.MusicLengthPolicy
 import com.hmy0901.yuadl.core.model.PhotoAsset
 import com.hmy0901.yuadl.core.model.Platform
+import com.hmy0901.yuadl.core.model.SlideshowAutoAspectStrategy
 import com.hmy0901.yuadl.core.model.SlideshowBitrateMode
 import com.hmy0901.yuadl.core.model.SlideshowCanvasFitMode
 import com.hmy0901.yuadl.core.model.SlideshowCanvasOrientation
@@ -941,8 +943,10 @@ internal fun SlideshowComposerSheetContent(
     photos: List<PhotoAsset>,
     selectedPhotoVariantIds: Map<String, String>,
     initialFitMode: SlideshowCanvasFitMode,
+    initialAutoAspectStrategy: SlideshowAutoAspectStrategy = SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO,
     encoderCapabilities: DeviceEncoderCapabilities?,
     onFitModeSelected: (SlideshowCanvasFitMode) -> Unit,
+    onAutoAspectStrategySelected: (SlideshowAutoAspectStrategy) -> Unit = {},
     onBuildPreviewPlan: (List<PhotoDimension>, SlideshowComposeOptions, Long?, Triple<Int, Int, String>?) -> SlideshowPlan,
     onProbeRealEncoder: suspend (EncoderConstraint, Int, Int, Int, Int) -> RealEncoderProbeResult,
     onStartCompose: (SlideshowComposeOptions) -> Unit,
@@ -954,6 +958,7 @@ internal fun SlideshowComposerSheetContent(
     var resolutionPreset by remember { mutableStateOf(SlideshowResolutionPreset.ORIGINAL_MAX) }
     var canvasFitMode by remember(initialFitMode) { mutableStateOf(initialFitMode) }
     var orientation by remember { mutableStateOf(SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) }
+    var autoAspectStrategy by remember(initialAutoAspectStrategy) { mutableStateOf(initialAutoAspectStrategy) }
     var videoCodec by remember(hevcAvailable) {
         mutableStateOf(if (hevcAvailable) SlideshowVideoCodecPreference.HEVC else SlideshowVideoCodecPreference.H264)
     }
@@ -987,17 +992,28 @@ internal fun SlideshowComposerSheetContent(
         ((activeConstraint?.maxBitrateBps ?: 100_000_000) / 1_000_000).coerceIn(10, 150)
     }
 
-    val photoDims = remember(photos, selectedPhotoVariantIds) {
+    val photoDims = remember(photos, selectedPhotoVariantIds, motionPolicy) {
+        val playMotion = motionPolicy == MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION
         photos.map { p ->
             val v = selectedPhotoVariantIds[p.id]?.let { vid -> p.variants.firstOrNull { it.id == vid } } ?: p.bestVariant
-            val w = (v?.width ?: p.effectiveWidth ?: 1080).coerceAtLeast(1)
-            val h = (v?.height ?: p.effectiveHeight ?: 1440).coerceAtLeast(1)
-            PhotoDimension(w, h)
+            val bm = if (playMotion && p.motionType == MotionAssetType.LIVE_PHOTO_PAIR) p.bestMotionVariant else null
+            if (bm != null && (bm.width ?: 0) > 0 && (bm.height ?: 0) > 0) {
+                PhotoDimension(
+                    width = bm.width!!.coerceAtLeast(1),
+                    height = bm.height!!.coerceAtLeast(1),
+                    sourceKind = SlideSourceKind.LIVE_PHOTO_VIDEO
+                )
+            } else {
+                val w = (v?.width ?: p.effectiveWidth ?: 1080).coerceAtLeast(1)
+                val h = (v?.height ?: p.effectiveHeight ?: 1440).coerceAtLeast(1)
+                val kind = if (playMotion && p.isAnimatedGif) SlideSourceKind.ANIMATED_GIF else SlideSourceKind.STATIC_IMAGE
+                PhotoDimension(w, h, sourceKind = kind)
+            }
         }
     }
 
     val currentOptions = remember(
-        resolutionPreset, canvasFitMode, orientation, videoCodec, fps, bitrateMode, manualMbps,
+        resolutionPreset, canvasFitMode, orientation, autoAspectStrategy, videoCodec, fps, bitrateMode, manualMbps,
         secondsPerPhoto, musicPolicy, motionPolicy, motionAudioPolicy,
         allowDownscaleFallback, approvedFallbackSize, maxSliderMbps
     ) {
@@ -1008,6 +1024,7 @@ internal fun SlideshowComposerSheetContent(
             resolutionPreset = resolutionPreset,
             canvasFitMode = canvasFitMode,
             canvasOrientation = orientation,
+            autoAspectStrategy = autoAspectStrategy,
             videoCodec = videoCodec,
             bitrateMode = bitrateMode,
             manualBitrateMbps = manualMbps.coerceIn(5, maxSliderMbps),
@@ -1222,6 +1239,37 @@ internal fun SlideshowComposerSheetContent(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        } else if (orientation == SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS) {
+            Text(stringResource(R.string.slideshow_auto_strategy_label), style = MaterialTheme.typography.labelMedium)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(
+                    selected = autoAspectStrategy == SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO,
+                    onClick = {
+                        autoAspectStrategy = SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO
+                        onAutoAspectStrategySelected(SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO)
+                        resetApprovalAndProbe()
+                    },
+                    label = { Text(stringResource(R.string.slideshow_auto_strategy_smart)) }
+                )
+                FilterChip(
+                    selected = autoAspectStrategy == SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING,
+                    onClick = {
+                        autoAspectStrategy = SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING
+                        onAutoAspectStrategySelected(SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING)
+                        resetApprovalAndProbe()
+                    },
+                    label = { Text(stringResource(R.string.slideshow_auto_strategy_legacy)) }
+                )
+            }
+            Text(
+                text = if (autoAspectStrategy == SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO) {
+                    stringResource(R.string.slideshow_auto_strategy_smart_desc)
+                } else {
+                    stringResource(R.string.slideshow_auto_strategy_legacy_desc)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
         // 4. Video Codec (Hardware Capability Queried)
@@ -1410,6 +1458,83 @@ internal fun SlideshowComposerSheetContent(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                previewPlan.autoAspectAnalysis?.let { analysis ->
+                    val totalSlots = (analysis.fullBleedSlotCount + analysis.letterboxedSlotCount).coerceAtLeast(1)
+                    if (analysis.strategyUsed == SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO &&
+                        canvasFitMode != SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.slideshow_preview_auto_ratio,
+                                analysis.selectedLabel,
+                                analysis.fullBleedSlotCount,
+                                totalSlots,
+                                fmtPercent(analysis.avgVisibleAreaRatio)
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    } else if (canvasFitMode != SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS) {
+                        Text(
+                            text = stringResource(
+                                R.string.slideshow_preview_auto_legacy,
+                                fmtPercent(analysis.avgVisibleAreaRatio)
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (analysis.clusters.isNotEmpty()) {
+                        val clusterSummary = analysis.clusters.take(4).joinToString(" · ") { c -> "${c.label} (${c.slotCount})" }
+                        Text(
+                            text = stringResource(R.string.slideshow_preview_auto_clusters, clusterSummary),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = if (analysis.letterboxedSlotCount == 0) {
+                            stringResource(R.string.slideshow_preview_auto_full_bleed_all, totalSlots)
+                        } else {
+                            stringResource(R.string.slideshow_preview_auto_letterbox_note, analysis.letterboxedSlotCount)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if ((analysis.isTie || analysis.hasNoClearMajority) &&
+                        analysis.strategyUsed == SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO &&
+                        canvasFitMode != SlideshowCanvasFitMode.PRESERVE_ORIGINAL_PIXELS
+                    ) {
+                        val quickOptions = analysis.recommendedCandidates.filter { it.orientationPreset != null }.take(4)
+                        if (quickOptions.size > 1) {
+                            Text(
+                                text = stringResource(R.string.slideshow_preview_auto_tie_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                quickOptions.forEach { cand ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            cand.orientationPreset?.let { preset ->
+                                                orientation = preset
+                                                resetApprovalAndProbe()
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                "${cand.label} (${cand.matchingSlotCount}/${cand.totalSlotCount} · ${fmtPercent(cand.avgVisibleAreaRatio)})",
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 val renderedText = if (previewPlan.minRenderedWidth == previewPlan.maxRenderedWidth &&
                     previewPlan.minRenderedHeight == previewPlan.maxRenderedHeight
                 ) {
@@ -1577,6 +1702,55 @@ internal fun SlideshowComposerSheetContent(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+
+                    // Beta.9: Prioritize quality-preserving hardware-supported ratio/strategy alternatives BEFORE downscale!
+                    val ratioAlts = block.qualityPreservingRatioAlternatives.filter {
+                        it.hardwareSupported && (it.orientationPreset != null || it.isLegacyMinEnclosing)
+                    }
+                    if (ratioAlts.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.slideshow_block_keep_quality_ratio_suggestions),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ratioAlts.take(3).forEach { alt ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (alt.isLegacyMinEnclosing) {
+                                            orientation = SlideshowCanvasOrientation.AUTO_MATCH_PHOTOS
+                                            autoAspectStrategy = SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING
+                                            onAutoAspectStrategySelected(SlideshowAutoAspectStrategy.LEGACY_MIN_ENCLOSING)
+                                        } else {
+                                            alt.orientationPreset?.let { orientation = it }
+                                        }
+                                        resetApprovalAndProbe()
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (alt.isLegacyMinEnclosing) {
+                                            stringResource(
+                                                R.string.slideshow_block_switch_legacy_auto,
+                                                alt.canvasWidth.toInt(),
+                                                alt.canvasHeight.toInt()
+                                            )
+                                        } else {
+                                            stringResource(
+                                                R.string.slideshow_block_switch_ratio_alt,
+                                                alt.label,
+                                                alt.canvasWidth.toInt(),
+                                                alt.canvasHeight.toInt(),
+                                                fmtPercent(alt.avgVisibleAreaRatio)
+                                            )
+                                        },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     // 1:1 preserving alternatives (Auto aspect / lower FPS / other codec)

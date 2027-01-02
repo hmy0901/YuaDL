@@ -468,4 +468,46 @@
     <string name="settings_segmented_download">大檔安全分段加速下載（2–4 段，支援 Range／ETag 時啟用）</string>
     <string name="settings_segmented_download_desc">對 ≥8 MB 單檔驗證 206 Range 與強 ETag／If-Range 後啟用分段並發；不支援或檔案變更時自動無縫回退單流，絕不犧牲畫質與完整性。</string>
     <string name="detail_telemetry_summary">傳輸耗時與效能統計</string>
+
+    <!-- Beta.9: Smart Auto Canvas (P0-A) & Background/Screen-Off Recovery (P0-B) -->
+    <string name="status_recovering">自動恢復中</string>
+    <string name="status_waiting_network">等待網路中</string>
+    <string name="status_waiting_system">等待系統排程中</string>
+    <string name="action_resume_now">立即繼續</string>
+    <string name="detail_wait_reason">等待原因</string>
+    <string name="detail_auto_retry_count">自動恢復次數</string>
+    <string name="batch_waiting_summary">等待自動恢復 %1$d</string>
+    <string name="download_recovering_url_refresh">連結逾時，正在重新取得原畫質有效網址並接續任務…</string>
+    <string name="download_wait_network_offline">目前無可用網路，已保留進度並待網路恢復後自動續傳。</string>
+    <string name="download_wait_network_auto_retry">網路暫時中斷，已保留已下載進度並排程自動續傳（第 %1$d/%2$d 次）。</string>
+    <string name="download_wait_system_auto_retry">系統休眠或省電限制中，已保留進度並排程自動恢復（第 %1$d/%2$d 次）。</string>
+    <string name="download_wait_system_timeout">前景傳輸服務達系統時限，已保留進度並交由背景排程自動接續。</string>
+    <string name="download_wait_system_resume">系統暫停背景傳輸工作，已保留進度並將自動接續下載。</string>
+    <string name="download_wait_background_codec">螢幕關閉或背景受限期間無法啟動硬體編碼，已保留暫存原圖，返回前景或解鎖後將自動繼續合片。</string>
+    <string name="slideshow_auto_strategy_label">自動比例判定策略</string>
+    <string name="slideshow_auto_strategy_smart">智慧主要比例（預設）</string>
+    <string name="slideshow_auto_strategy_legacy">舊版最大外接畫布（備援）</string>
+    <string name="slideshow_auto_strategy_smart_desc">依相簿主要素材比例自動選定自然畫布（如 9:16、3:4、3:2），多數同比例圖片與動態相片可自然滿版無多餘黑邊，同時維持 100% 原圖解析度不縮小、不裁切。</string>
+    <string name="slideshow_auto_strategy_legacy_desc">保留舊版 Wmax × Hmax 最小外接畫布演算法（橫豎混排時可能為非標準比例並出現左右或上下黑邊）。</string>
+    <string name="slideshow_preview_auto_ratio">智慧自動比例：%1$s（%2$d/%3$d 格自然滿版 · 平均可視佔比 %4$s）</string>
+    <string name="slideshow_preview_auto_legacy">舊版自動外接畫布（平均可視佔比 %1$s）</string>
+    <string name="slideshow_preview_auto_clusters">素材比例分布：%1$s</string>
+    <string name="slideshow_preview_auto_full_bleed_all">全部 %1$d 格比例一致，預期可自然滿版無黑邊</string>
+    <string name="slideshow_preview_auto_letterbox_note">有 %1$d 格異比例素材將等比縮放並保留必要黑邊（不裁切、不變形、不縮小原圖）</string>
+    <string name="slideshow_preview_auto_tie_hint">相簿各比例張數接近或平手，可點選下列候選比例快速切換：</string>
+    <string name="slideshow_block_keep_quality_ratio_suggestions">優先建議：改用下列硬體支援且保留 100% 原圖畫質不縮小的比例／策略：</string>
+    <string name="slideshow_block_switch_ratio_alt">改用 %1$s（%2$dx%3$d · 保留原畫質 · 平均佔比 %4$s）</string>
+    <string name="slideshow_block_switch_legacy_auto">改用舊版外接畫布 %1$dx%2$d（保留原畫質）</string>
+    <string name="settings_section_bg_stability">背景與熄屏下載穩定性（選用）</string>
+    <string name="settings_bg_stability_desc">YuaDL 預設使用 Android 官方前景服務、使用者啟動資料傳輸與 WorkManager 自動恢復機制，無須特殊權限即可正常下載；若熄屏或休眠時仍遭系統中斷，可依需要檢視下方系統狀態。</string>
+    <string name="settings_bg_battery_opt_unrestricted">電池管理狀態：已設為不受系統休眠限制</string>
+    <string name="settings_bg_battery_opt_managed">電池管理狀態：由系統自動最佳化管理（預設）</string>
+    <string name="settings_bg_restricted_yes">背景限制：系統已限制此程式背景執行（可能導致熄屏下載中斷）</string>
+    <string name="settings_bg_restricted_no">背景限制：允許背景正常運作</string>
+    <string name="settings_bg_notif_enabled">通知權限：已開啟（可正常顯示背景下載進度）</string>
+    <string name="settings_bg_notif_disabled">通知權限：未開啟（可能影響前景服務狀態顯示）</string>
+    <string name="settings_bg_samsung_hint">Samsung One UI 提示：若熄屏數分鐘後下載中斷，可選擇在「應用程式資訊 → 電池」改為「未限制」，並確認未被加入深度休眠清單。</string>
+    <string name="settings_bg_battery_disclosure">說明：此設定完全選用且絕不強制。放寬電池最佳化僅於進行長時間下載時有助降低中斷機率，可能略微增加背景下載期間的耗電量。</string>
+    <string name="action_open_battery_settings">開啟系統電池設定（選用）</string>
+    <string name="action_open_app_info">開啟應用程式資訊（選用）</string>
 </resources>

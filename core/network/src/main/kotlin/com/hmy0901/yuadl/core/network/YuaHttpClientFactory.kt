@@ -3,6 +3,7 @@ package com.hmy0901.yuadl.core.network
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -10,6 +11,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -35,8 +38,85 @@ class HostHealthTracker(
     )
 
     private val states = ConcurrentHashMap<String, HostState>()
+    private val addressCooldownUntilNanos = ConcurrentHashMap<String, Long>()
+    private val lastHealthyIpByHost = ConcurrentHashMap<String, Pair<String, Long>>()
 
     fun extractHost(url: String): String? = url.toHttpUrlOrNull()?.host?.lowercase()
+
+    /**
+     * Records a successful TCP/TLS connection to [ip] for [host], promoting it for fast
+     * subsequent lookups within the same session (short 3-minute TTL) while keeping all other
+     * OS-resolved IPv6/IPv4 addresses intact as fallbacks.
+     */
+    fun recordAddressSuccess(host: String, ip: String) {
+        val normHost = host.lowercase()
+        val key = "$normHost|$ip"
+        addressCooldownUntilNanos.remove(key)
+        lastHealthyIpByHost[normHost] = ip to (clockNanos() + TimeUnit.MINUTES.toNanos(3))
+    }
+
+    /**
+     * Deprioritizes a specific IP address that failed TCP/TLS connect for 120 seconds so OkHttp 4
+     * does not repeatedly stall on a dead edge IP on subsequent calls, while preserving full
+     * dual-stack fallback coverage.
+     */
+    fun recordAddressFailure(host: String, ip: String) {
+        val normHost = host.lowercase()
+        val key = "$normHost|$ip"
+        addressCooldownUntilNanos[key] = clockNanos() + TimeUnit.SECONDS.toNanos(120)
+        val existing = lastHealthyIpByHost[normHost]
+        if (existing?.first == ip) {
+            lastHealthyIpByHost.remove(normHost, existing)
+        }
+    }
+
+    /**
+     * Orders OS-resolved addresses per RFC 8305 Happy Eyeballs interleaving (v6, v4, v6, v4...)
+     * without disabling IPv6 or hardcoding external DNS:
+     * 1. Known-healthy session IP first (if still in OS result and TTL valid)
+     * 2. Interleaved non-cooled IPv6 & IPv4 addresses (IPv6 first per RFC 8305!)
+     * 3. Recently failed/cooled addresses last as fallback (never dropped!)
+     */
+    fun orderInetAddresses(host: String, addresses: List<InetAddress>): List<InetAddress> {
+        if (addresses.size <= 1) return addresses
+        val normHost = host.lowercase()
+        val now = clockNanos()
+
+        val cooled = mutableListOf<InetAddress>()
+        val activeV6 = mutableListOf<InetAddress>()
+        val activeV4 = mutableListOf<InetAddress>()
+        val preferredIp = lastHealthyIpByHost[normHost]?.takeIf { it.second > now }?.first
+        var preferredAddr: InetAddress? = null
+
+        for (addr in addresses) {
+            val ip = addr.hostAddress ?: continue
+            val cd = addressCooldownUntilNanos["$normHost|$ip"] ?: 0L
+            if (cd > now) {
+                cooled += addr
+                continue
+            }
+            if (preferredAddr == null && preferredIp != null && ip == preferredIp) {
+                preferredAddr = addr
+                continue
+            }
+            when (addr) {
+                is Inet6Address -> activeV6 += addr
+                is Inet4Address -> activeV4 += addr
+                else -> activeV4 += addr
+            }
+        }
+
+        val result = ArrayList<InetAddress>(addresses.size)
+        preferredAddr?.let { result += it }
+        var i6 = 0
+        var i4 = 0
+        while (i6 < activeV6.size || i4 < activeV4.size) {
+            if (i6 < activeV6.size) result += activeV6[i6++]
+            if (i4 < activeV4.size) result += activeV4[i4++]
+        }
+        result.addAll(cooled)
+        return result
+    }
 
     fun isInCooldown(url: String): Boolean {
         val host = extractHost(url) ?: return false
@@ -111,6 +191,22 @@ class HostHealthTracker(
 
     fun reset() {
         states.clear()
+        addressCooldownUntilNanos.clear()
+        lastHealthyIpByHost.clear()
+    }
+}
+
+/**
+ * Wraps Android/JVM [Dns.SYSTEM] with RFC 8305 IPv6/IPv4 address interleaving and short-TTL
+ * per-IP reachability memory (never disables IPv6 and never substitutes untrusted DNS servers).
+ */
+class InterleavedDualStackDns(
+    private val delegate: Dns = Dns.SYSTEM,
+    private val tracker: HostHealthTracker = YuaHttpClientFactory.defaultHostHealthTracker
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val raw = delegate.lookup(hostname)
+        return tracker.orderInetAddresses(hostname, raw)
     }
 }
 
@@ -167,7 +263,8 @@ class TransferMetricsCollector {
 }
 
 private class TaggedTransferEventListener(
-    private val collector: TransferMetricsCollector
+    private val collector: TransferMetricsCollector?,
+    private val hostHealthTracker: HostHealthTracker
 ) : EventListener() {
     private var dnsStartNs = 0L
     private var connectStartNs = 0L
@@ -176,7 +273,7 @@ private class TaggedTransferEventListener(
     private var ttfbRecorded = false
 
     override fun callStart(call: Call) {
-        collector.onCallStart()
+        collector?.onCallStart()
     }
 
     override fun dnsStart(call: Call, domainName: String) {
@@ -185,7 +282,7 @@ private class TaggedTransferEventListener(
 
     override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
         if (dnsStartNs > 0L) {
-            collector.addDnsNanos(System.nanoTime() - dnsStartNs)
+            collector?.addDnsNanos(System.nanoTime() - dnsStartNs)
             dnsStartNs = 0L
         }
     }
@@ -200,17 +297,20 @@ private class TaggedTransferEventListener(
 
     override fun secureConnectEnd(call: Call, handshake: Handshake?) {
         if (tlsStartNs > 0L) {
-            collector.addTlsNanos(System.nanoTime() - tlsStartNs)
+            collector?.addTlsNanos(System.nanoTime() - tlsStartNs)
             tlsStartNs = 0L
         }
     }
 
     override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
         if (connectStartNs > 0L) {
-            collector.addConnectNanos(System.nanoTime() - connectStartNs)
+            collector?.addConnectNanos(System.nanoTime() - connectStartNs)
             connectStartNs = 0L
         }
-        collector.recordProtocol(protocol)
+        inetSocketAddress.address?.hostAddress?.let { ip ->
+            hostHealthTracker.recordAddressSuccess(call.request().url.host, ip)
+        }
+        collector?.recordProtocol(protocol)
     }
 
     override fun connectFailed(
@@ -221,8 +321,11 @@ private class TaggedTransferEventListener(
         ioe: IOException
     ) {
         if (connectStartNs > 0L) {
-            collector.addConnectNanos(System.nanoTime() - connectStartNs)
+            collector?.addConnectNanos(System.nanoTime() - connectStartNs)
             connectStartNs = 0L
+        }
+        inetSocketAddress.address?.hostAddress?.let { ip ->
+            hostHealthTracker.recordAddressFailure(call.request().url.host, ip)
         }
     }
 
@@ -236,14 +339,14 @@ private class TaggedTransferEventListener(
 
     override fun responseHeadersStart(call: Call) {
         if (!ttfbRecorded && reqEndNs > 0L) {
-            collector.addTtfbNanos(System.nanoTime() - reqEndNs)
+            collector?.addTtfbNanos(System.nanoTime() - reqEndNs)
             ttfbRecorded = true
         }
     }
 
     override fun responseHeadersEnd(call: Call, response: Response) {
-        collector.recordStatus(response.code)
-        collector.recordProtocol(response.protocol)
+        collector?.recordStatus(response.code)
+        collector?.recordProtocol(response.protocol)
     }
 }
 
@@ -271,9 +374,11 @@ object YuaHttpClientFactory {
 
     val defaultHostHealthTracker: HostHealthTracker by lazy { HostHealthTracker() }
 
+    val defaultDns: Dns by lazy { InterleavedDualStackDns(Dns.SYSTEM, defaultHostHealthTracker) }
+
     private val metricsEventListenerFactory = EventListener.Factory { call ->
         val collector = call.request().tag(TransferMetricsCollector::class.java)
-        if (collector != null) TaggedTransferEventListener(collector) else EventListener.NONE
+        TaggedTransferEventListener(collector, defaultHostHealthTracker)
     }
 
     fun createDefaultClient(
@@ -284,6 +389,7 @@ object YuaHttpClientFactory {
     ): OkHttpClient = OkHttpClient.Builder()
         .connectionPool(sharedConnectionPool)
         .dispatcher(sharedDispatcher)
+        .dns(defaultDns)
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .eventListenerFactory(metricsEventListenerFactory)
         .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)

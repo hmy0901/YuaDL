@@ -468,4 +468,46 @@
     <string name="settings_segmented_download">Safe Segmented Download for Large Files (2–4 segments when Range/ETag supported)</string>
     <string name="settings_segmented_download_desc">Uses 2–4 bounded range segments on >=8 MB files only after verifying HTTP 206 + strong ETag/If-Range; seamlessly falls back to single stream otherwise without sacrificing quality.</string>
     <string name="detail_telemetry_summary">Transfer Telemetry</string>
+
+    <!-- Beta.9: Smart Auto Canvas (P0-A) & Background/Screen-Off Recovery (P0-B) -->
+    <string name="status_recovering">Recovering</string>
+    <string name="status_waiting_network">Waiting for Network</string>
+    <string name="status_waiting_system">Waiting for System</string>
+    <string name="action_resume_now">Resume Now</string>
+    <string name="detail_wait_reason">Wait Reason</string>
+    <string name="detail_auto_retry_count">Auto-Recovery Attempts</string>
+    <string name="batch_waiting_summary">Waiting %1$d</string>
+    <string name="download_recovering_url_refresh">Media URL expired; refreshing original-quality URL and resuming…</string>
+    <string name="download_wait_network_offline">No internet connection. Progress preserved; will auto-resume when network returns.</string>
+    <string name="download_wait_network_auto_retry">Network interrupted. Partial progress preserved; auto-retry scheduled (%1$d/%2$d).</string>
+    <string name="download_wait_system_auto_retry">Device sleeping or power-restricted. Progress preserved; auto-recovery scheduled (%1$d/%2$d).</string>
+    <string name="download_wait_system_timeout">Foreground service reached system time limit. Progress preserved; handed off to background scheduler.</string>
+    <string name="download_wait_system_resume">System paused background transfer job. Progress preserved; will auto-resume.</string>
+    <string name="download_wait_background_codec">Hardware video encoding paused while screen is off or background-restricted. Staged originals are preserved and will auto-resume when unlocked or foregrounded.</string>
+    <string name="slideshow_auto_strategy_label">Auto Aspect Strategy</string>
+    <string name="slideshow_auto_strategy_smart">Smart Dominant Ratio (Default)</string>
+    <string name="slideshow_auto_strategy_legacy">Legacy Min-Enclosing (Backup)</string>
+    <string name="slideshow_auto_strategy_smart_desc">Selects a natural canvas ratio (e.g. 9:16, 3:4, 3:2) from the dominant album aspect so matching photos &amp; Live Photos fill edge-to-edge without extra black bars while preserving 100% original resolution (no downscale or crop).</string>
+    <string name="slideshow_auto_strategy_legacy_desc">Preserves the legacy Wmax × Hmax minimal enclosing canvas (mixed portrait/landscape albums may yield non-standard ratios with black bars).</string>
+    <string name="slideshow_preview_auto_ratio">Smart Auto Ratio: %1$s (%2$d/%3$d natural full-bleed · avg visible area %4$s)</string>
+    <string name="slideshow_preview_auto_legacy">Legacy Auto Enclosing Canvas (avg visible area %1$s)</string>
+    <string name="slideshow_preview_auto_clusters">Album Aspect Breakdown: %1$s</string>
+    <string name="slideshow_preview_auto_full_bleed_all">All %1$d slots share the same ratio; expected natural full-bleed with no black bars</string>
+    <string name="slideshow_preview_auto_letterbox_note">%1$d off-ratio slot(s) will scale isotropically with necessary black bars (no crop, distortion, or downscaling)</string>
+    <string name="slideshow_preview_auto_tie_hint">Aspect counts are close or tied; tap any candidate ratio below to override:</string>
+    <string name="slideshow_block_keep_quality_ratio_suggestions">Recommended first — hardware-supported ratios preserving 100% original quality without downscaling:</string>
+    <string name="slideshow_block_switch_ratio_alt">Switch to %1$s (%2$dx%3$d · full quality · avg area %4$s)</string>
+    <string name="slideshow_block_switch_legacy_auto">Switch to legacy enclosing %1$dx%2$d (full quality)</string>
+    <string name="settings_section_bg_stability">Background &amp; Screen-Off Stability (Optional)</string>
+    <string name="settings_bg_stability_desc">YuaDL uses standard Android Foreground Services, User-Initiated Data Transfers, and WorkManager recovery by default without requiring special exemptions. Inspect system status below only if screen-off downloads are interrupted.</string>
+    <string name="settings_bg_battery_opt_unrestricted">Battery Optimization: Unrestricted</string>
+    <string name="settings_bg_battery_opt_managed">Battery Optimization: System Managed (Default)</string>
+    <string name="settings_bg_restricted_yes">Background Access: Restricted by system (may interrupt screen-off transfers)</string>
+    <string name="settings_bg_restricted_no">Background Access: Allowed</string>
+    <string name="settings_bg_notif_enabled">Notifications: Enabled (shows foreground transfer status)</string>
+    <string name="settings_bg_notif_disabled">Notifications: Disabled (may affect foreground transfer visibility)</string>
+    <string name="settings_bg_samsung_hint">Samsung One UI tip: if downloads pause after several minutes with screen off, you may optionally set App Info → Battery to Unrestricted and exclude YuaDL from Deep Sleeping Apps.</string>
+    <string name="settings_bg_battery_disclosure">Optional &amp; never required: relaxing battery optimization helps reduce long screen-off interruptions but may slightly increase battery usage during active downloads.</string>
+    <string name="action_open_battery_settings">Battery Settings (Optional)</string>
+    <string name="action_open_app_info">App Info (Optional)</string>
 </resources>

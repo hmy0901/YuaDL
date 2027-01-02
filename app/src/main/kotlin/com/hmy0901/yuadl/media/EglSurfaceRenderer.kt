@@ -73,6 +73,15 @@ internal class EglSurfaceRenderer(
     private var oesSamplerHandle: Int = -1
     private var oesTexMatrixHandle: Int = -1
 
+    // Optional GPU Catmull-Rom 16-tap Bicubic OES program (upscaling Live Photo MP4 frames cleanly; falls back to oesProgramId if unsupported)
+    private var oesBicubicProgramId: Int = 0
+    private var oesBicubicPosHandle: Int = -1
+    private var oesBicubicTexHandle: Int = -1
+    private var oesBicubicSamplerHandle: Int = -1
+    private var oesBicubicTexMatrixHandle: Int = -1
+    private var oesBicubicSrcSizeHandle: Int = -1
+    private var oesBicubicUvClampHandle: Int = -1
+
     private val uploadedTiles = mutableListOf<UploadedTile>()
 
     var activeGlLimits: GlSurfaceLimits = GlSurfaceLimits()
@@ -126,6 +135,17 @@ internal class EglSurfaceRenderer(
         oesTexHandle = GLES20.glGetAttribLocation(oesProgramId, "aTexCoord")
         oesSamplerHandle = GLES20.glGetUniformLocation(oesProgramId, "uTexture")
         oesTexMatrixHandle = GLES20.glGetUniformLocation(oesProgramId, "uTexMatrix")
+
+        runCatching {
+            val pid = linkProgram(VERTEX_SHADER, OES_BICUBIC_FRAGMENT_SHADER)
+            oesBicubicProgramId = pid
+            oesBicubicPosHandle = GLES20.glGetAttribLocation(pid, "aPosition")
+            oesBicubicTexHandle = GLES20.glGetAttribLocation(pid, "aTexCoord")
+            oesBicubicSamplerHandle = GLES20.glGetUniformLocation(pid, "uTexture")
+            oesBicubicTexMatrixHandle = GLES20.glGetUniformLocation(pid, "uTexMatrix")
+            oesBicubicSrcSizeHandle = GLES20.glGetUniformLocation(pid, "uSrcSize")
+            oesBicubicUvClampHandle = GLES20.glGetUniformLocation(pid, "uUvClamp")
+        }
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -358,7 +378,8 @@ internal class EglSurfaceRenderer(
 
     /**
      * Renders a Live Photo hardware-decoded video frame from [oesTextureId] onto [destRect] inside
-     * the pure-black (width x height) encoder canvas, applying [srcRect] crop and [texMatrix].
+     * the pure-black (width x height) encoder canvas using the EXACT SAME [SlideshowPlanCalculator.computeUnifiedRenderGeometry]
+     * coordinate system as static photos and animated GIFs (zero double-fit, zero aspect drift).
      */
     fun renderExternalOesFrame(
         oesTextureId: Int,
@@ -367,58 +388,88 @@ internal class EglSurfaceRenderer(
         srcHeight: Int,
         srcRect: SourceRect,
         destRect: DestRect,
-        ptsUs: Long
+        ptsUs: Long,
+        isExact1To1: Boolean = false,
+        isScaledUp: Boolean = !isExact1To1 && (destRect.width > srcRect.width || destRect.height > srcRect.height)
     ) {
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val ndcL = ((2.0 * destRect.left.toDouble() / width.toDouble()) - 1.0).toFloat()
-        val ndcR = ((2.0 * destRect.right.toDouble() / width.toDouble()) - 1.0).toFloat()
-        val ndcT = (1.0 - (2.0 * destRect.top.toDouble() / height.toDouble())).toFloat()
-        val ndcB = (1.0 - (2.0 * destRect.bottom.toDouble() / height.toDouble())).toFloat()
+        val geom = SlideshowPlanCalculator.computeUnifiedRenderGeometry(
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            srcRect = srcRect,
+            destRect = destRect,
+            canvasW = width,
+            canvasH = height
+        )
 
         val quadVerts = floatArrayOf(
-            ndcL, ndcB,
-            ndcR, ndcB,
-            ndcL, ndcT,
-            ndcR, ndcT
+            geom.ndcLeft, geom.ndcBottom,
+            geom.ndcRight, geom.ndcBottom,
+            geom.ndcLeft, geom.ndcTop,
+            geom.ndcRight, geom.ndcTop
         )
         val vBuf = ByteBuffer.allocateDirect(quadVerts.size * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
             .apply { put(quadVerts); position(0) }
 
-        val sw = srcWidth.coerceAtLeast(1).toFloat()
-        val sh = srcHeight.coerceAtLeast(1).toFloat()
-        val u0 = (srcRect.left.toFloat() / sw).coerceIn(0f, 1f)
-        val u1 = (srcRect.right.toFloat() / sw).coerceIn(0f, 1f)
-        // SurfaceTexture texMatrix already maps GL bottom-left (0,0) -> image bottom-left
-        val vBottom = (1f - (srcRect.bottom.toFloat() / sh)).coerceIn(0f, 1f)
-        val vTop = (1f - (srcRect.top.toFloat() / sh)).coerceIn(0f, 1f)
         val tCoords = floatArrayOf(
-            u0, vBottom,
-            u1, vBottom,
-            u0, vTop,
-            u1, vTop
+            geom.u0, geom.glBottomV,
+            geom.u1, geom.glBottomV,
+            geom.u0, geom.glTopV,
+            geom.u1, geom.glTopV
         )
         val tBuf = ByteBuffer.allocateDirect(tCoords.size * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
             .apply { put(tCoords); position(0) }
 
-        GLES20.glUseProgram(oesProgramId)
+        val useOesBicubic = !isExact1To1 && isScaledUp && oesBicubicProgramId != 0
+        val filter = if (isExact1To1 || useOesBicubic) GLES20.GL_NEAREST else GLES20.GL_LINEAR
+
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glUniform1i(oesSamplerHandle, 0)
-        GLES20.glUniformMatrix4fv(oesTexMatrixHandle, 1, false, texMatrix, 0)
-        GLES20.glEnableVertexAttribArray(oesPosHandle)
-        GLES20.glEnableVertexAttribArray(oesTexHandle)
-        GLES20.glVertexAttribPointer(oesPosHandle, 2, GLES20.GL_FLOAT, false, 0, vBuf)
-        GLES20.glVertexAttribPointer(oesTexHandle, 2, GLES20.GL_FLOAT, false, 0, tBuf)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glDisableVertexAttribArray(oesPosHandle)
-        GLES20.glDisableVertexAttribArray(oesTexHandle)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, filter)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, filter)
+
+        if (useOesBicubic) {
+            val sw = srcWidth.coerceAtLeast(1).toFloat()
+            val sh = srcHeight.coerceAtLeast(1).toFloat()
+            val halfX = 0.5f / sw
+            val halfY = 0.5f / sh
+            GLES20.glUseProgram(oesBicubicProgramId)
+            GLES20.glUniform1i(oesBicubicSamplerHandle, 0)
+            GLES20.glUniformMatrix4fv(oesBicubicTexMatrixHandle, 1, false, texMatrix, 0)
+            GLES20.glUniform2f(oesBicubicSrcSizeHandle, sw, sh)
+            GLES20.glUniform4f(
+                oesBicubicUvClampHandle,
+                (geom.u0 + halfX).coerceAtMost(geom.u1),
+                (geom.glBottomV + halfY).coerceAtMost(geom.glTopV),
+                (geom.u1 - halfX).coerceAtLeast(geom.u0),
+                (geom.glTopV - halfY).coerceAtLeast(geom.glBottomV)
+            )
+            GLES20.glEnableVertexAttribArray(oesBicubicPosHandle)
+            GLES20.glEnableVertexAttribArray(oesBicubicTexHandle)
+            GLES20.glVertexAttribPointer(oesBicubicPosHandle, 2, GLES20.GL_FLOAT, false, 0, vBuf)
+            GLES20.glVertexAttribPointer(oesBicubicTexHandle, 2, GLES20.GL_FLOAT, false, 0, tBuf)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(oesBicubicPosHandle)
+            GLES20.glDisableVertexAttribArray(oesBicubicTexHandle)
+        } else {
+            GLES20.glUseProgram(oesProgramId)
+            GLES20.glUniform1i(oesSamplerHandle, 0)
+            GLES20.glUniformMatrix4fv(oesTexMatrixHandle, 1, false, texMatrix, 0)
+            GLES20.glEnableVertexAttribArray(oesPosHandle)
+            GLES20.glEnableVertexAttribArray(oesTexHandle)
+            GLES20.glVertexAttribPointer(oesPosHandle, 2, GLES20.GL_FLOAT, false, 0, vBuf)
+            GLES20.glVertexAttribPointer(oesTexHandle, 2, GLES20.GL_FLOAT, false, 0, tBuf)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(oesPosHandle)
+            GLES20.glDisableVertexAttribArray(oesTexHandle)
+        }
 
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsUs * 1000L)
         require(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
@@ -428,12 +479,13 @@ internal class EglSurfaceRenderer(
 
     fun release() {
         runCatching { clearUploadedTiles() }
-        listOf(programId, bicubicProgramId, oesProgramId).forEach { pid ->
+        listOf(programId, bicubicProgramId, oesProgramId, oesBicubicProgramId).forEach { pid ->
             if (pid != 0) runCatching { GLES20.glDeleteProgram(pid) }
         }
         programId = 0
         bicubicProgramId = 0
         oesProgramId = 0
+        oesBicubicProgramId = 0
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             runCatching {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -694,6 +746,60 @@ internal class EglSurfaceRenderer(
             uniform samplerExternalOES uTexture;
             void main() {
                 gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+
+        /**
+         * Catmull-Rom 16-tap Bicubic External OES shader operating in upright display UV space
+         * BEFORE applying SurfaceTexture uTexMatrix, preserving exact orientation/crop/aspect
+         * across 0/90/180/270-degree rotated Live Photo MP4 streams without border bleed.
+         */
+        private const val OES_BICUBIC_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uTexture;
+            uniform mat4 uTexMatrix;
+            uniform vec2 uSrcSize;
+            uniform vec4 uUvClamp;
+
+            vec4 catmullRomWeights(float f) {
+                float f2 = f * f;
+                float f3 = f2 * f;
+                return vec4(
+                    -0.5 * f3 + f2 - 0.5 * f,
+                     1.5 * f3 - 2.5 * f2 + 1.0,
+                    -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+                     0.5 * f3 - 0.5 * f2
+                );
+            }
+
+            void main() {
+                vec2 invSize = 1.0 / uSrcSize;
+                vec2 coord = vTexCoord * uSrcSize - 0.5;
+                vec2 base = floor(coord);
+                vec2 frac = coord - base;
+                vec4 wx = catmullRomWeights(frac.x);
+                vec4 wy = catmullRomWeights(frac.y);
+
+                vec4 sum = vec4(0.0);
+                for (int j = -1; j <= 2; j++) {
+                    float wj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+                    float py = clamp((base.y + float(j) + 0.5) * invSize.y, uUvClamp.y, uUvClamp.w);
+                    vec4 row = vec4(0.0);
+                    for (int i = -1; i <= 2; i++) {
+                        float wi = (i == -1) ? wx.x : ((i == 0) ? wx.y : ((i == 1) ? wx.z : wx.w));
+                        float px = clamp((base.x + float(i) + 0.5) * invSize.x, uUvClamp.x, uUvClamp.z);
+                        vec2 oesUv = (uTexMatrix * vec4(px, py, 0.0, 1.0)).xy;
+                        row += texture2D(uTexture, oesUv) * wi;
+                    }
+                    sum += row * wj;
+                }
+                gl_FragColor = vec4(clamp(sum.rgb, 0.0, 1.0), 1.0);
             }
         """
     }

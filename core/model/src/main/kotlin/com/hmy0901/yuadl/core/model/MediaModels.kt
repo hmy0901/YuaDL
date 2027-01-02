@@ -65,6 +65,12 @@ enum class SlideshowCanvasFitMode {
 }
 
 @Serializable
+enum class SlideshowAutoAspectStrategy {
+    SMART_DOMINANT_RATIO,
+    LEGACY_MIN_ENCLOSING
+}
+
+@Serializable
 enum class MotionSlideshowPolicy {
     LOOP_OR_TRIM_TO_SLIDE_DURATION,
     USE_STILL_FRAME_ONLY
@@ -92,7 +98,8 @@ data class SlideshowComposeOptions(
     val approvedFallbackCanvasHeight: Int? = null,
     val maxShortEdge: Int = 2160,
     val motionPolicy: MotionSlideshowPolicy = MotionSlideshowPolicy.LOOP_OR_TRIM_TO_SLIDE_DURATION,
-    val motionAudioPolicy: MotionAudioPolicy = MotionAudioPolicy.MUTE_MOTION_KEEP_BGM
+    val motionAudioPolicy: MotionAudioPolicy = MotionAudioPolicy.MUTE_MOTION_KEEP_BGM,
+    val autoAspectStrategy: SlideshowAutoAspectStrategy = SlideshowAutoAspectStrategy.SMART_DOMINANT_RATIO
 )
 
 /**
@@ -696,6 +703,9 @@ enum class DownloadStatus {
     RESOLVING,
     PROBING,
     DOWNLOADING,
+    RECOVERING,
+    WAITING_FOR_NETWORK,
+    WAITING_FOR_SYSTEM,
     PAUSED,
     MUXING,
     PACKAGING,
